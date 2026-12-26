@@ -110,7 +110,8 @@ pub struct Thread {
     pub caps: Caps,
     pub priority: usize,
     pub stopping: bool,       // it has to stop when its core next enters the kernel
-    pub next: Option<usize>,  // next thread in whichever queue holds this one
+    pub next: Option<usize>,  // its neighbours in whichever queue holds it
+    pub prev: Option<usize>,
 }
 
 pub struct Queue {
@@ -1151,6 +1152,7 @@ impl Queue {
         &&& self.tail == (if q.len() > 0 { Some(q.last()) } else { None })
         &&& forall|i: int| 0 <= i < q.len() ==>
             ts[(#[trigger] q[i]) as int].next == (if i + 1 < q.len() { Some(q[i + 1]) } else { None })
+            && ts[q[i] as int].prev == (if i > 0 { Some(q[i - 1]) } else { None })
     }
 }
 
@@ -2676,6 +2678,7 @@ impl Queue {
         let ghost ts0 = ts@;
         proof { reveal(Queue::wf); lemma_push(q, t); }
         ts[t].next = None;
+        ts[t].prev = self.tail;
         match self.tail {
             None => { self.head = Some(t); }
             Some(last) => { ts[last].next = Some(t); }
@@ -2713,7 +2716,10 @@ impl Queue {
             Some(t) => {
                 proof { lemma_drop_first(q); }
                 self.head = ts[t].next;
-                if self.head.is_none() { self.tail = None; }
+                match self.head {
+                    None => { self.tail = None; }
+                    Some(first) => { ts[first].prev = None; }
+                }
                 ts[t].next = None;
                 self.items = Ghost(q.drop_first());
                 proof { lemma_others_kept(ts0, ts@, q); }
@@ -2722,9 +2728,10 @@ impl Queue {
         }
     }
 
-    /// Remove `t`, wherever it is. The others stay in order.
+    /// Remove `t`, wherever it is. The others stay in order. This takes the same
+    /// time for queues of any length.
     pub fn remove(&mut self, ts: &mut [Thread; THREADS], t: usize)
-        requires old(self).wf(old(ts)@), old(ts)@.len() == THREADS,
+        requires old(self).wf(old(ts)@), old(self).items@.contains(t),
         ensures
             final(self).wf(final(ts)@),
             final(self).items@ == without(old(self).items@, t),
@@ -2733,69 +2740,108 @@ impl Queue {
     {
         let ghost q = self.items@;
         let ghost ts0 = ts@;
-        let ghost mut n: int = 0;
-        let mut rest = Queue::empty();
+        let ghost i = q.index_of(t);
         proof {
-            reveal(Queue::wf);
-            reveal(Seq::filter);
-            assert(q.skip(0) =~= q);
-            assert(without(q.take(0), t) =~= Seq::<usize>::empty());
+            assert(q[i] == t);
+            assert(ts0[t as int].prev == (if i > 0 { Some(q[i - 1]) } else { None })
+                && ts0[t as int].next == (if i + 1 < q.len() { Some(q[i + 1]) } else { None })
+                && q.no_duplicates() && t < THREADS && (i > 0 ==> q[i - 1] < THREADS && q[i - 1] != t)
+                && (i + 1 < q.len() ==> q[i + 1] < THREADS && q[i + 1] != t)
+                && (0 < i && i + 1 < q.len() ==> q[i - 1] != q[i + 1])) by { reveal(Queue::wf); }
+            if i > 0 { assert(q.contains(q[i - 1])); }
+            if i + 1 < q.len() { assert(q.contains(q[i + 1])); }
         }
-        while let Some(x) = self.pop(ts)
-            invariant
-                0 <= n <= q.len(), q.no_duplicates(), ts@.len() == THREADS,
-                self.wf(ts@), rest.wf(ts@),
-                self.items@ == q.skip(n), rest.items@ == without(q.take(n), t),
-                only_links_changed(ts0, ts@), others_kept(ts0, ts@, q),
-            ensures n == q.len(),
-            decreases q.len() - n,
-        {
-            proof { lemma_remove_step(q, n, t); }
-            if x != t { rest.push(ts, x); }
-            proof { n = n + 1; }
+        let (prev, next) = (ts[t].prev, ts[t].next);
+        match prev {
+            None => { self.head = next; }
+            Some(a) => { assert(q[i - 1] == a); ts[a].next = next; }
         }
-        assert(q.take(n) =~= q);
-        *self = rest;
+        match next {
+            None => { self.tail = prev; }
+            Some(b) => { assert(q[i + 1] == b); ts[b].prev = prev; }
+        }
+        ts[t].next = None;
+        ts[t].prev = None;
+        self.items = Ghost(q.remove(i));
+        proof {
+            lemma_without_is_remove(q, i);
+            assert(self.wf(ts@)) by { lemma_unlinked(*old(self), *self, ts0, ts@, i); }
+            assert forall|x: int| 0 <= x < THREADS && !q.contains(x as usize) implies
+                #[trigger] ts@[x] == ts0[x] by {}
+            lemma_others_kept(ts0, ts@, q);
+        }
     }
 }
 
-/// Element `n` of `q` moves from the front of the old queue to the new one.
-proof fn lemma_remove_step(q: Seq<usize>, n: int, t: usize)
-    requires 0 <= n < q.len(), q.no_duplicates(),
-    ensures
-        q.skip(n)[0] == q[n], q.skip(n).drop_first() =~= q.skip(n + 1),
-        without(q.take(n + 1), t) == (if q[n] != t { without(q.take(n), t).push(q[n]) }
-            else { without(q.take(n), t) }),
-        !without(q.take(n), t).contains(q[n]),
-        disjoint(without(q.take(n), t), q.skip(n)), disjoint(q.skip(n), without(q.take(n), t)),
-        disjoint(q.skip(n + 1), without(q.take(n + 1), t)),
-        forall|x: usize| #[trigger] q.skip(n).contains(x) ==> q.contains(x),
-        forall|x: usize| #[trigger] without(q.take(n + 1), t).contains(x) ==> q.contains(x),
+/// `new` is `old` without its element `i`, and only the links around it changed.
+proof fn lemma_unlinked(old: Queue, new: Queue, a: Seq<Thread>, b: Seq<Thread>, i: int)
+    requires
+        old.wf(a), a.len() == b.len(), 0 <= i < old.items@.len(),
+        new.items@ == old.items@.remove(i),
+        ({
+            let q = old.items@;
+            let (first, last) = (i == 0, i + 1 == q.len());
+            &&& new.head == (if first { a[q[i] as int].next } else { old.head })
+            &&& new.tail == (if last { a[q[i] as int].prev } else { old.tail })
+            &&& forall|x: int| 0 <= x < a.len() && x != q[i] ==>
+                    (#[trigger] b[x]).next == (
+                        if !first && x == q[i - 1] { a[q[i] as int].next } else { a[x].next })
+                    && b[x].prev == (
+                        if !last && x == q[i + 1] { a[q[i] as int].prev } else { a[x].prev })
+        }),
+    ensures new.wf(b),
+{
+    reveal(Queue::wf);
+    let (q, r) = (old.items@, new.items@);
+    assert forall|j: int| 0 <= j < r.len() implies
+        #[trigger] r[j] == q[if j < i { j } else { j + 1 }] by {}
+    assert(r.no_duplicates());
+    assert forall|j: int| 0 <= j < r.len() implies
+        b[(#[trigger] r[j]) as int].next == (if j + 1 < r.len() { Some(r[j + 1]) } else { None })
+        && b[r[j] as int].prev == (if j > 0 { Some(r[j - 1]) } else { None }) by {
+        let k = if j < i { j } else { j + 1 };
+        assert(r[j] == q[k] && q[k] != q[i] && q[k] < a.len());
+        if i > 0 && k != i - 1 { assert(q[k] != q[i - 1]); }
+        if i + 1 < q.len() && k != i + 1 { assert(q[k] != q[i + 1]); }
+        if j + 1 < r.len() { assert(r[j + 1] == q[if j + 1 < i { j + 1 } else { j + 2 }]); }
+        if j > 0 { assert(r[j - 1] == q[if j - 1 < i { j - 1 } else { j }]); }
+    }
+}
+
+proof fn lemma_without_is_remove(q: Seq<usize>, i: int)
+    requires q.no_duplicates(), 0 <= i < q.len(),
+    ensures without(q, q[i]) == q.remove(i),
+    decreases q.len(),
 {
     reveal(Seq::filter);
-    assert(q.take(n + 1).drop_last() =~= q.take(n));
-    lemma_without(q.take(n), t);
-    lemma_without(q.take(n + 1), t);
-    assert forall|x: usize| #[trigger] q.take(n).contains(x) implies
-        !q.skip(n).contains(x) && q.contains(x) by {
-        let i = q.take(n).index_of(x);
-        assert(q[i] == x);
-        if q.skip(n).contains(x) {
-            let j = q.skip(n).index_of(x);
-            assert(q[n + j] == x);
-        }
+    let rest = q.drop_last();
+    if i == q.len() - 1 {
+        assert(!rest.contains(q[i]));
+        lemma_without_nothing(rest, q[i]);
+        assert(q.remove(i) =~= rest);
+    } else {
+        assert(rest[i] == q[i]);
+        lemma_without_is_remove(rest, i);
+        assert(q.remove(i) =~= rest.remove(i).push(q.last()));
     }
-    assert forall|x: usize| #[trigger] q.take(n + 1).contains(x) implies
-        !q.skip(n + 1).contains(x) && q.contains(x) by {
-        let i = q.take(n + 1).index_of(x);
-        assert(q[i] == x);
-        if q.skip(n + 1).contains(x) {
-            let j = q.skip(n + 1).index_of(x);
-            assert(q[n + 1 + j] == x);
+}
+
+proof fn lemma_without_nothing(q: Seq<usize>, t: usize)
+    requires !q.contains(t),
+    ensures without(q, t) == q,
+    decreases q.len(),
+{
+    reveal(Seq::filter);
+    if q.len() > 0 {
+        let rest = q.drop_last();
+        assert forall|x: usize| rest.contains(x) implies q.contains(x) by {
+            assert(q[rest.index_of(x)] == x);
         }
+        lemma_without_nothing(rest, t);
+        assert(q.last() != t) by { assert(q[q.len() - 1] == q.last()); }
+        assert(rest.push(q.last()) =~= q);
     }
-    assert(q.skip(n)[0] == q[n]);
-    assert(q.skip(n).contains(q[n]));
+    assert(without(q, t) =~= q);
 }
 
 /// What `without` means.
@@ -3047,7 +3093,7 @@ impl Kernel {
     {
         Thread {
             ctx: Context::starting_at(0), state: State::Inactive, space,
-            caps: [None; SLOTS], priority: 0, stopping: false, next: None,
+            caps: [None; SLOTS], priority: 0, stopping: false, next: None, prev: None,
         }
     }
 
@@ -3756,6 +3802,7 @@ impl Kernel {
         match self.threads[t].state {
             State::Ready => {
                 let p = self.threads[t].priority;
+                assert(self@.ready[p as int].contains(t));
                 self.ready[p].remove(&mut self.threads, t);
             }
             State::BlockedSending { endpoint, .. } => {

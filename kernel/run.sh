@@ -3,5 +3,5 @@
 set -e
 cd "$(dirname "$0")"
 ../user/build.sh
-PATH="$PWD/../tools/verus:$PATH" cargo verus build
+PATH="$PWD/../tools/verus:$PATH" cargo verus build -- -V spinoff-all  # see check.sh
 exec ./boot.sh "$@"

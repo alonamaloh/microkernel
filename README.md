@@ -10,8 +10,8 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
 
     tools/get-verus.sh      # once: fetch the exact Verus version we use
     cd kernel
-    ./check.sh              # check our proofs (about 30 seconds)
-    ./run.sh                # verify everything, build and boot (about a minute)
+    ./check.sh              # check our proofs (about a minute)
+    ./run.sh                # verify everything, build and boot (about 2 minutes)
     ./boot.sh               # boot the last build; `./boot.sh tcg` emulates
     MEMORY=4G ./boot.sh     # with more memory: this also runs a 3 GB program
     ./type.sh               # type at the shell, and check its answers

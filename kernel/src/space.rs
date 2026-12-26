@@ -368,7 +368,14 @@ impl Space {
                 } else { Walk::Fault },
             },
     {
-        if 0 <= va < 0x1_0000_0000_0000 { self.lemma_walk_from(mem, 0, 0, va); }
+        if 0 <= va < 0x1_0000_0000_0000 {
+            let n = va / 4096;
+            assert(0 <= n < ALL_PAGES);
+            assert(place_of(0, n) == (Place { level: 0, prefix: 0 })) by {
+                assert(n / 0x800_0000 < 512);
+            }
+            self.lemma_walk_from(mem, 0, 0, va);
+        }
     }
 
     /// Nothing is both writable and executable, and all of it is where physical
@@ -955,6 +962,21 @@ proof fn lemma_same_large_block(large: int, small: int, n: int, m: int)
     }
 }
 
+/// Where a block ends, blocks of the same size and smaller ones can begin.
+proof fn lemma_smaller_boundary(large: int, small: int, n: int)
+    requires 1 <= large <= small <= 3, 0 <= n, n % span(large) == 0,
+    ensures (n + span(large)) % span(small) == 0,
+{
+    if large == 1 {
+        let q = n / 0x4_0000;
+        assert(n == q * 0x4_0000);
+        if small == 1 { assert((n + 0x4_0000) % 0x4_0000 == 0); }
+        else if small == 2 { assert((n + 0x4_0000) % 512 == 0); }
+    } else if large == 2 {
+        if small == 2 { assert((n + 512) % 512 == 0); }
+    }
+}
+
 /// The next block starts at a boundary, and what `fill` requires holds.
 proof fn lemma_next_block(r: Range, n: int)
     requires range_ok(r), in_range(r, n), is_boundary(r, n),
@@ -982,9 +1004,7 @@ proof fn lemma_next_block(r: Range, n: int)
             // Then that block began earlier, and contains `n` too: contradiction.
             let b = next - next % span(l);
             if l >= level {
-                assert(n / span(level) * span(level) == n);
-                assert(next % span(level) == 0);
-                if level == 1 && l == 2 { assert(next % 512 == 0); }
+                lemma_smaller_boundary(level, l, n);
                 assert(false);
             }
             // The last page of our block is in the same block as `next - 1`.
@@ -1501,7 +1521,18 @@ proof fn lemma_same_place(level: int, n: int, m: int)
             place_of(level, n) == place_of(level, m) && index(level, n) == index(level, m),
 {
     let (a, b) = (n / span(level), m / span(level));
-    assert(n <= m < n + span(level) <==> a == b);
+    // One case for each size: dividing by a plain number is easy for the solver.
+    assert(n <= m < n + span(level) <==> a == b) by {
+        if level == 1 {
+            assert(n % 0x4_0000 == 0);
+            assert(n <= m < n + 0x4_0000 <==> n / 0x4_0000 == m / 0x4_0000);
+        } else if level == 2 {
+            assert(n % 512 == 0);
+            assert(n <= m < n + 512 <==> n / 512 == m / 512);
+        } else {
+            assert(a == n && b == m);
+        }
+    }
     assert(a / 512 * 512 + a % 512 == a && b / 512 * 512 + b % 512 == b);
 }
 
