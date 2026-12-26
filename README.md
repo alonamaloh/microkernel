@@ -25,7 +25,7 @@ Ctrl-A followed by X stops QEMU at any time.
 
 ## What is verified
 
-`kernel/src/lib.rs` and the six files it includes are verified:
+`kernel/src/lib.rs` and the seven files it includes are verified:
 
 | File | Contents |
 |---|---|
@@ -33,6 +33,7 @@ Ctrl-A followed by X stops QEMU at any time.
 | `ipc.rs` | Threads, endpoints, capabilities, messages, scheduling |
 | `lock.rs` | The kernel lock, and the one way into the kernel |
 | `context.rs` | Saved registers and system-call decoding |
+| `rings.rs` | Which slots hold capabilities for the same object |
 | `spaces.rs` | All address spaces |
 | `space.rs` | The page tables of one address space |
 
