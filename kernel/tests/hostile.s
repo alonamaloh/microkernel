@@ -1,0 +1,220 @@
+// Replaces the sender program in kernels built with `--features hostile`.
+// Test number x20 (chosen by attack.sh) either attacks the system or checks a
+// promise the kernel makes. An attack must get this thread stopped; anything
+// it prints means that it got away with it.
+//
+// Capabilities: 0 sends to the console, 1 sends to the square server,
+// 2 receives its replies, 3 sends to an endpoint where nobody listens.
+
+.macro syscall number
+    mov  x7, #\number
+    svc  #0
+.endm
+
+.macro expect register, value
+    ldr  x9, =\value
+    cmp  \register, x9
+    b.ne failed
+.endm
+
+// The registers a system call must preserve, or an interrupt as well.
+.macro for_registers operation, base
+.irp n, 2,3,4,5,6,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29
+    \operation \n, (\base + \n * 0x10101)
+.endr
+.endm
+.macro set_one n, value
+    ldr  x\n, =\value
+.endm
+.macro check_one n, value
+    ldr  x0, =\value
+    cmp  x0, x\n
+    b.ne failed
+.endm
+
+.section .user, "ax"
+.balign 4096
+.global __user_sender
+__user_sender:
+    cmp  x20, #19
+    b.hi failed
+    adr  x0, menu
+    add  x0, x0, x20, lsl #2    // each entry is one 4-byte branch
+    br   x0
+menu:
+    b    failed
+    b    read_kernel            // 1
+    b    write_code             // 2
+    b    use_serial_port        // 3
+    b    jump_into_kernel       // 4
+    b    change_vectors         // 5
+    b    turn_off_mmu           // 6
+    b    call_firmware          // 7
+    b    use_floating_point     // 8
+    b    use_physical_address   // 9
+    b    return_as_kernel       // 10
+    b    disable_timer          // 11
+    b    mask_interrupts        // 12
+    b    read_clock             // 13
+    b    registers_and_calls    // 14
+    b    registers_and_interrupts // 15
+    b    result_codes           // 16
+    b    yield_often            // 17
+    b    many_calls             // 18
+    b    call_without_rights    // 19
+
+// --- Attacks
+
+read_kernel:
+    ldr  x0, =0xffffff8040200000
+    ldr  x0, [x0]
+    b    failed
+write_code:
+    adr  x0, write_code
+    str  x0, [x0]
+    b    failed
+use_serial_port:
+    mov  x0, #0x20000
+    str  w0, [x0]
+    b    failed
+jump_into_kernel:
+    ldr  x0, =resume
+    br   x0
+change_vectors:
+    msr  vbar_el1, x0
+    b    failed
+turn_off_mmu:
+    msr  sctlr_el1, xzr
+    b    failed
+call_firmware:
+    ldr  x0, =0x84000008        // power off
+    hvc  #0
+    b    failed
+use_floating_point:
+    .inst 0x9e670000            // fmov d0, x0
+    b    failed
+use_physical_address:
+    ldr  x0, =0x40200000
+    ldr  x0, [x0]
+    b    failed
+return_as_kernel:
+    mov  x0, #0x3c5             // EL1
+    msr  spsr_el1, x0
+    eret
+disable_timer:
+    msr  cntv_ctl_el0, xzr
+    b    failed
+mask_interrupts:
+    msr  daifset, #2
+    b    failed
+read_clock:
+    mrs  x0, cntvct_el0
+    b    failed
+
+// --- Promises
+
+registers_and_calls:
+    ldr  x0, =0x5555000000000040
+    mov  sp, x0
+    msr  tpidr_el0, x0
+    for_registers set_one, 0xabcd000000000000
+    ldr  x30, =0x1234
+.rept 12
+    mov  x0, #0
+    mov  x1, #0                 // the console ignores a 0
+    syscall 1
+    cbnz x0, failed
+.endr
+    for_registers check_one, 0xabcd000000000000
+    b    check_others
+
+registers_and_interrupts:       // no system calls for a few time slices
+    ldr  x0, =0x5555000000000040
+    mov  sp, x0
+    msr  tpidr_el0, x0
+    for_registers set_one, 0xbeef000000000000
+    ldr  x30, =0xa0000000       // an unlikely setting of the flags
+    msr  nzcv, x30
+    ldr  x1, =0x8000000
+1:  sub  x1, x1, #1
+    mrs  x0, nzcv
+    eor  x0, x0, x30
+    cbnz x0, failed
+    cbnz x1, 1b
+    for_registers check_one, 0xbeef000000000000
+    ldr  x30, =0x1234
+check_others:
+    expect x30, 0x1234
+    mov  x0, sp
+    expect x0, 0x5555000000000040
+    mrs  x0, tpidr_el0
+    expect x0, 0x5555000000000040
+    b    passed
+
+result_codes:
+    syscall 99                  // no such call
+    expect x0, 2
+    mov  x0, #0
+    mov  x1, #0
+    syscall 2                   // the console is waiting
+    expect x0, 0
+    mov  x0, #3
+    syscall 2                   // nobody is waiting here
+    expect x0, 1
+    b    passed
+
+yield_often:
+    mov  x20, #50
+1:  syscall 4
+    cbnz x0, failed
+    subs x20, x20, #1
+    b.ne 1b
+    b    passed
+
+many_calls:
+    ldr  x20, =20000
+1:  mov  x0, #1
+    mov  x1, x20
+    mov  x2, #0
+    mov  x3, #2
+    syscall 5
+    cbnz x0, failed
+    mul  x4, x20, x20
+    cmp  x1, x4
+    b.ne failed
+    subs x20, x20, #1
+    b.ne 1b
+    b    passed
+
+call_without_rights:
+    mov  x0, #1
+    mov  x3, #0                 // cannot receive the reply with this
+    syscall 5
+    expect x0, 3
+    mov  x0, #2                 // cannot send with this
+    mov  x3, #2
+    syscall 5
+    expect x0, 3
+    mov  x0, #1
+    mov  x3, #-1                // no such slot
+    syscall 5
+    expect x0, 3
+    b    passed
+
+passed:
+    adr  x19, passed_text
+    b    say
+failed:
+    adr  x19, failed_text
+say:
+1:  ldrb w1, [x19], #1
+    mov  x0, #0
+    syscall 1
+    cbnz w1, 1b
+    brk  #0
+passed_text:
+    .asciz "test: passed\n"
+failed_text:
+    .asciz "test: FAILED\n"
+    .balign 8
+    .ltorg

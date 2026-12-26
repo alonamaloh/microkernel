@@ -13,6 +13,8 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
     ./check.sh              # check our proofs (about 2 seconds)
     ./run.sh                # verify everything, build and boot (about 20 seconds)
     ./boot.sh               # boot the last build; `./boot.sh tcg` emulates
+    ./attack.sh             # run hostile user programs (about 15 seconds)
+    ./stability.sh          # check the proofs under several solver seeds
 
 ## What is verified
 
@@ -25,7 +27,7 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
 | `paging.rs` | Page tables |
 
 Everything else is trusted: `boot.s`, `machine.rs`, `mmu.rs`, `main.rs`, the
-linker script, the compiler and Verus itself. `user.s` holds the demonstration
-programs, which nobody needs to trust.
+linker script, the compiler and Verus itself. The user programs, in
+`user.s` and `user_sender.s`, are demonstrations that nobody needs to trust.
 
 `trial/` is the first experiment with Verus, kept for reference.

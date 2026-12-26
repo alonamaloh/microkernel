@@ -19,6 +19,7 @@ pub const THREADS: usize = 4;
 pub const CORES: usize = 2;
 pub const ENDPOINTS: usize = 4;
 pub const SLOTS: usize = 4;  // capabilities per thread
+pub const LEVELS: usize = 4; // priorities, 0 to 3; higher ones run first
 
 /// Permission to use one endpoint. Threads never see these, only the number
 /// of the slot holding one, so they cannot forge or alter them.
@@ -48,6 +49,7 @@ pub struct Thread {
     pub state: State,
     pub space: usize,         // its address space
     pub caps: Caps,
+    pub priority: usize,
     pub next: Option<usize>,  // next thread in whichever queue holds this one
 }
 
@@ -64,7 +66,7 @@ pub struct Endpoint {
 
 pub struct Kernel {
     pub threads: [Thread; THREADS],
-    pub ready: Queue,
+    pub ready: [Queue; LEVELS],  // one per priority
     pub endpoints: [Endpoint; ENDPOINTS],
     pub current: [Option<usize>; CORES],
 }
@@ -78,7 +80,8 @@ pub struct Abs {
     pub regs: Seq<Regs>,
     pub spaces: Seq<usize>,
     pub caps: Seq<Seq<Option<Cap>>>,
-    pub ready: Seq<usize>,
+    pub priorities: Seq<usize>,
+    pub ready: Seq<Seq<usize>>,
     pub endpoints: Seq<AbsEndpoint>,
     pub current: Seq<Option<usize>>,
 }
@@ -92,6 +95,21 @@ pub struct AbsEndpoint {
 /// The capability in a slot, if the number makes sense and the slot is full.
 pub open spec fn cap_at(caps: Seq<Option<Cap>>, slot: u64) -> Option<Cap> {
     if slot < SLOTS { caps[slot as int] } else { None }
+}
+
+/// The ready queues after `t` joins the back of the one for its priority.
+pub open spec fn enqueue(s: Abs, t: usize) -> Seq<Seq<usize>> {
+    let p = s.priorities[t as int] as int;
+    s.ready.update(p, s.ready[p].push(t))
+}
+
+/// The highest priority below `n` at which a thread is ready.
+pub open spec fn top(ready: Seq<Seq<usize>>, n: int) -> Option<int>
+    decreases n,
+{
+    if n <= 0 { None }
+    else if ready[n - 1].len() > 0 { Some(n - 1) }
+    else { top(ready, n - 1) }
 }
 
 /// The current thread's call returns `v`.
@@ -122,7 +140,7 @@ pub open spec fn wake_spec(s: Abs, e: int) -> Abs {
         endpoints: s.endpoints.update(e, AbsEndpoint {
             waiting: s.endpoints[e].waiting.drop_first(), ..s.endpoints[e]
         }),
-        ready: s.ready.push(b),
+        ready: enqueue(s, b),
         ..s
     }
 }
@@ -229,13 +247,12 @@ pub open spec fn syscall_spec(s: Abs, core: int) -> Abs {
     }
 }
 
-/// The current thread goes to the back of the ready queue: its time is up, or
-/// it asked to.
+/// The current thread goes to the back of the ready queue for its priority.
 pub open spec fn preempt_spec(s: Abs, core: int) -> Abs {
     let a = s.current[core].unwrap();
     Abs {
         states: s.states.update(a as int, State::Ready),
-        ready: s.ready.push(a),
+        ready: enqueue(s, a),
         current: s.current.update(core, None),
         ..s
     }
@@ -252,29 +269,40 @@ pub open spec fn fault_spec(s: Abs, core: int) -> Abs {
 }
 
 pub open spec fn start_spec(
-    s: Abs, t: usize, regs: Regs, space: usize, caps: Seq<Option<Cap>>) -> Abs {
+    s: Abs, t: usize, regs: Regs, space: usize, caps: Seq<Option<Cap>>, priority: usize) -> Abs {
     Abs {
         states: s.states.update(t as int, State::Ready),
         regs: s.regs.update(t as int, regs),
         spaces: s.spaces.update(t as int, space),
         caps: s.caps.update(t as int, caps),
-        ready: s.ready.push(t),
+        priorities: s.priorities.update(t as int, priority),
+        ready: s.ready.update(priority as int, s.ready[priority as int].push(t)),
         ..s
     }
 }
 
-/// An idle core takes the first ready thread, if there is one.
+/// An idle core takes the first ready thread with priority `p`.
+pub open spec fn dispatch_spec(s: Abs, core: int, p: int) -> Abs {
+    let t = s.ready[p][0];
+    Abs {
+        states: s.states.update(t as int, State::Running(core as usize)),
+        ready: s.ready.update(p, s.ready[p].drop_first()),
+        current: s.current.update(core, Some(t)),
+        ..s
+    }
+}
+
+/// Decide who runs next. The current thread continues unless one with a higher
+/// priority is ready.
 pub open spec fn schedule_spec(s: Abs, core: int) -> Abs {
-    if s.current[core] is None && s.ready.len() > 0 {
-        let t = s.ready[0];
-        Abs {
-            states: s.states.update(t as int, State::Running(core as usize)),
-            ready: s.ready.drop_first(),
-            current: s.current.update(core, Some(t)),
-            ..s
-        }
-    } else {
-        s
+    match (top(s.ready, LEVELS as int), s.current[core]) {
+        (None, _) => s,
+        (Some(p), None) => dispatch_spec(s, core, p),
+        (Some(p), Some(a)) => if s.priorities[a as int] < p {
+            dispatch_spec(preempt_spec(s, core), core, p)
+        } else {
+            s
+        },
     }
 }
 
@@ -309,14 +337,15 @@ impl Kernel {
             regs: self.threads@.map_values(|t: Thread| t.ctx@),
             spaces: self.threads@.map_values(|t: Thread| t.space),
             caps: self.threads@.map_values(|t: Thread| t.caps@),
-            ready: self.ready.items@,
+            priorities: self.threads@.map_values(|t: Thread| t.priority),
+            ready: self.ready@.map_values(|q: Queue| q.items@),
             endpoints: self.endpoints@.map_values(|e: Endpoint| e@),
             current: self.current@,
         }
     }
 
     pub open spec fn inv(self) -> bool {
-        &&& self.ready.wf(self.threads@)
+        &&& forall|p: int| 0 <= p < LEVELS ==> (#[trigger] self.ready@[p]).wf(self.threads@)
         &&& forall|e: int| 0 <= e < ENDPOINTS ==>
             (#[trigger] self.endpoints@[e]).waiting.wf(self.threads@)
         &&& self@.inv()
@@ -365,12 +394,15 @@ impl Abs {
         &&& self.states.len() == THREADS && self.regs.len() == THREADS
         &&& self.spaces.len() == THREADS && self.caps.len() == THREADS
         &&& self.current.len() == CORES && self.endpoints.len() == ENDPOINTS
+        &&& self.priorities.len() == THREADS && self.ready.len() == LEVELS
+        &&& forall|t: int| 0 <= t < THREADS ==> #[trigger] self.priorities[t] < LEVELS
         // No thread can ever be resumed with the kernel's privileges.
         &&& forall|t: int| 0 <= t < THREADS ==> user_mode(#[trigger] self.regs[t])
         &&& forall|t: int| 0 <= t < THREADS ==> caps_ok(#[trigger] self.caps[t])
         // A thread is in a queue exactly when its state says so.
-        &&& forall|t: usize| #[trigger] self.ready.contains(t)
-                <==> t < THREADS && self.states[t as int] == State::Ready
+        &&& forall|p: int, t: usize| 0 <= p < LEVELS ==>
+                (#[trigger] self.ready[p].contains(t) <==> t < THREADS
+                    && self.states[t as int] == State::Ready && self.priorities[t as int] == p)
         &&& forall|e: int, t: usize| 0 <= e < ENDPOINTS ==>
                 (#[trigger] self.endpoints[e].waiting.contains(t)
                     <==> t < THREADS && waits_on(self.states[t as int], e))
@@ -408,16 +440,52 @@ pub proof fn theorem_user_code_is_harmless(s: Abs, core: int, regs: Regs)
     }
 }
 
-/// Nobody can hog the processor: each time slice moves every waiting thread one
-/// place forward, and the first one runs.
-pub proof fn theorem_everyone_gets_a_turn(s: Abs, core: int, i: int)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= i < s.ready.len(),
+/// After scheduling, no ready thread has a higher priority than the running
+/// one, and a core is idle only if nobody is ready.
+pub proof fn theorem_highest_priority_runs(s: Abs, core: int, u: int)
+    requires s.inv(), 0 <= core < CORES, 0 <= u < THREADS,
     ensures ({
-        let after = schedule_spec(preempt_spec(s, core), core);
-        if i == 0 { after.current[core] == Some(s.ready[0]) }
-        else { after.ready[i - 1] == s.ready[i] }
+        let after = schedule_spec(s, core);
+        after.states[u] == State::Ready ==> match after.current[core] {
+            Some(t) => after.priorities[u] <= after.priorities[t as int],
+            None => false,
+        }
     }),
 {
+    lemma_top(s.ready, LEVELS as int);
+    let after = schedule_spec(s, core);
+    let level = s.priorities[u] as int;
+    if s.states[u] == State::Ready { assert(s.ready[level].contains(u as usize)); }
+    if let Some(p) = top(s.ready, LEVELS as int) {
+        let t = s.ready[p][0];
+        assert(s.ready[p].contains(t));
+    }
+}
+
+/// Threads of equal priority take turns. If nobody with a higher priority is
+/// ready, each time slice moves every thread waiting at level `p` one place
+/// forward, and the first one runs. (Lower levels have to wait: a busy thread
+/// can starve those below it.)
+pub proof fn theorem_everyone_gets_a_turn(s: Abs, core: int, p: int, i: int)
+    requires
+        s.inv(), 0 <= core < CORES, 0 <= p < LEVELS, 0 <= i < s.ready[p].len(),
+        s.current[core] is Some,
+        s.priorities[s.current[core].unwrap() as int] <= p,
+        forall|q: int| p < q < LEVELS ==> (#[trigger] s.ready[q]).len() == 0,
+    ensures ({
+        let after = schedule_spec(preempt_spec(s, core), core);
+        if i == 0 { after.current[core] == Some(s.ready[p][0]) }
+        else { after.ready[p][i - 1] == s.ready[p][i] }
+    }),
+{
+    let waiting = preempt_spec(s, core);
+    lemma_top(waiting.ready, LEVELS as int);
+    let a = s.current[core].unwrap();
+    assert forall|q: int| p < q < LEVELS implies (#[trigger] waiting.ready[q]).len() == 0 by {
+        assert(s.ready[q].len() == 0);
+    }
+    assert(waiting.ready[p].len() > 0);
+    assert(top(waiting.ready, LEVELS as int) == Some(p));
 }
 
 /// ISOLATION. A system call by thread `a` can touch another thread `t` only if
@@ -495,12 +563,13 @@ proof fn lemma_isolation_send(s: Abs, core: int, slot: u64)
     }
 }
 
-/// No system call changes anyone's capabilities or address space, so nobody can
-/// gain authority they were not given at boot.
+/// No system call changes anyone's capabilities, address space or priority, so
+/// nobody can gain authority they were not given at boot.
 pub proof fn theorem_authority_is_fixed(s: Abs, core: int)
     ensures
         syscall_spec(s, core).caps == s.caps,
         syscall_spec(s, core).spaces == s.spaces,
+        syscall_spec(s, core).priorities == s.priorities,
 {
 }
 
@@ -611,7 +680,7 @@ pub open spec fn only_links_changed(a: Seq<Thread>, b: Seq<Thread>) -> bool {
     &&& a.len() == b.len()
     &&& forall|i: int| 0 <= i < a.len() ==>
         (#[trigger] b[i]).state == a[i].state && b[i].ctx == a[i].ctx && b[i].space == a[i].space
-        && b[i].caps == a[i].caps
+        && b[i].caps == a[i].caps && b[i].priority == a[i].priority
 }
 
 /// Every queue that shares no thread with `members` survives the change.
@@ -712,7 +781,7 @@ pub open spec fn only_thread_changed(a: Seq<Thread>, b: Seq<Thread>, t: int) -> 
 }
 
 pub fn set_program(
-    ts: &mut [Thread; THREADS], t: usize, ctx: Context, space: usize, caps: Caps)
+    ts: &mut [Thread; THREADS], t: usize, ctx: Context, space: usize, caps: Caps, priority: usize)
     requires t < THREADS,
     ensures
         only_thread_changed(old(ts)@, final(ts)@, t as int),
@@ -720,10 +789,12 @@ pub fn set_program(
         final(ts)@[t as int].ctx == ctx,
         final(ts)@[t as int].space == space,
         final(ts)@[t as int].caps == caps,
+        final(ts)@[t as int].priority == priority,
 {
     ts[t].ctx = ctx;
     ts[t].space = space;
     ts[t].caps = caps;
+    ts[t].priority = priority;
     proof { reveal(Queue::wf); }
 }
 
@@ -735,6 +806,7 @@ pub fn set_state(ts: &mut [Thread; THREADS], t: usize, state: State)
         final(ts)@[t as int].ctx == old(ts)@[t as int].ctx,
         final(ts)@[t as int].space == old(ts)@[t as int].space,
         final(ts)@[t as int].caps == old(ts)@[t as int].caps,
+        final(ts)@[t as int].priority == old(ts)@[t as int].priority,
 {
     ts[t].state = state;
     proof { reveal(Queue::wf); }
@@ -748,6 +820,7 @@ pub fn set_message(ts: &mut [Thread; THREADS], t: usize, m: u64, badge: u64)
         final(ts)@[t as int].ctx@ == with_message(old(ts)@[t as int].ctx@, m, badge),
         final(ts)@[t as int].space == old(ts)@[t as int].space,
         final(ts)@[t as int].caps == old(ts)@[t as int].caps,
+        final(ts)@[t as int].priority == old(ts)@[t as int].priority,
 {
     ts[t].ctx.set_message(m, badge);
     proof { reveal(Queue::wf); }
@@ -761,6 +834,7 @@ pub fn set_result(ts: &mut [Thread; THREADS], t: usize, v: u64)
         final(ts)@[t as int].ctx@ == with_result(old(ts)@[t as int].ctx@, v),
         final(ts)@[t as int].space == old(ts)@[t as int].space,
         final(ts)@[t as int].caps == old(ts)@[t as int].caps,
+        final(ts)@[t as int].priority == old(ts)@[t as int].priority,
 {
     ts[t].ctx.set_result(v);
     proof { reveal(Queue::wf); }
@@ -816,25 +890,27 @@ impl Kernel {
             k.inv(),
             k@.states =~= Seq::new(THREADS as nat, |i: int| State::Inactive),
             k@.current =~= Seq::new(CORES as nat, |i: int| None::<usize>),
-            k@.ready.len() == 0,
+            forall|p: int| 0 <= p < LEVELS ==> (#[trigger] k@.ready[p]).len() == 0,
+            top(k@.ready, LEVELS as int) is None,
             forall|e: int| 0 <= e < ENDPOINTS ==> (#[trigger] k@.endpoints[e]).waiting.len() == 0,
     {
         let k = Kernel {
             threads: [Self::unused(), Self::unused(), Self::unused(), Self::unused()],
-            ready: Queue::empty(),
+            ready: [Queue::empty(), Queue::empty(), Queue::empty(), Queue::empty()],
             endpoints: [Self::quiet(), Self::quiet(), Self::quiet(), Self::quiet()],
             current: [None; CORES],
         };
         assert(k@.inv());
+        proof { lemma_top(k@.ready, LEVELS as int); }
         k
     }
 
     fn unused() -> (t: Thread)
-        ensures t.state == State::Inactive, user_mode(t.ctx@), caps_ok(t.caps@),
+        ensures t.state == State::Inactive, user_mode(t.ctx@), caps_ok(t.caps@), t.priority == 0,
     {
         Thread {
             ctx: Context::starting_at(0), state: State::Inactive, space: 0,
-            caps: [None; SLOTS], next: None,
+            caps: [None; SLOTS], priority: 0, next: None,
         }
     }
 
@@ -847,35 +923,79 @@ impl Kernel {
     }
 
     /// Make an inactive thread ready to run.
-    pub fn start(&mut self, t: usize, ctx: Context, space: usize, caps: Caps)
+    pub fn start(&mut self, t: usize, ctx: Context, space: usize, caps: Caps, priority: usize)
         requires
             old(self).inv(), t < THREADS, old(self)@.states[t as int] == State::Inactive,
-            user_mode(ctx@), caps_ok(caps@),
+            user_mode(ctx@), caps_ok(caps@), priority < LEVELS,
         ensures
             final(self).inv(),
-            final(self)@ == start_spec(old(self)@, t, ctx@, space, caps@),
+            final(self)@ == start_spec(old(self)@, t, ctx@, space, caps@, priority),
     {
         proof { self.lemma_queues_disjoint(); self.lemma_not_queued(t); }
-        set_program(&mut self.threads, t, ctx, space, caps);
+        set_program(&mut self.threads, t, ctx, space, caps, priority);
         set_state(&mut self.threads, t, State::Ready);
-        self.ready.push(&mut self.threads, t);
-        assert(self@ =~= start_spec(old(self)@, t, ctx@, space, caps@));
-        proof { lemma_start_inv(old(self)@, t, ctx@, space, caps@); }
+        self.ready[priority].push(&mut self.threads, t);
+        assert(self@ =~= start_spec(old(self)@, t, ctx@, space, caps@, priority));
+        proof { lemma_start_inv(old(self)@, t, ctx@, space, caps@, priority); }
     }
 
-    /// If `core` is idle, give it the first ready thread.
+    /// Decide who runs next on `core`.
     pub fn schedule(&mut self, core: usize)
         requires old(self).inv(), core < CORES,
         ensures final(self).inv(), final(self)@ == schedule_spec(old(self)@, core as int),
     {
-        proof { self.lemma_queues_disjoint(); }
-        if self.current[core].is_none() {
-            if let Some(t) = self.ready.pop(&mut self.threads) {
-                set_state(&mut self.threads, t, State::Running(core));
-                self.current[core] = Some(t);
-            }
+        let Some(p) = self.top() else { return; };
+        if let Some(a) = self.current[core] {
+            assert(self@.priorities[a as int] < LEVELS);
+            if self.threads[a].priority >= p { return; }
+            self.preempt(core);
         }
-        assert(self@ =~= schedule_spec(old(self)@, core as int));
+        self.dispatch(core, p);
+    }
+
+    /// The highest priority at which a thread is ready.
+    fn top(&self) -> (r: Option<usize>)
+        requires self.inv(),
+        ensures match r {
+            None => top(self@.ready, LEVELS as int) is None,
+            Some(p) => p < LEVELS && top(self@.ready, LEVELS as int) == Some(p as int)
+                && self@.ready[p as int].len() > 0,
+        },
+    {
+        let mut n = LEVELS;
+        while n > 0
+            invariant
+                self.inv(), n <= LEVELS,
+                top(self@.ready, LEVELS as int) == top(self@.ready, n as int),
+            decreases n,
+        {
+            assert(self.ready@[n - 1].wf(self.threads@));
+            if !self.ready[n - 1].is_empty(Ghost(self.threads@)) {
+                return Some(n - 1);
+            }
+            n -= 1;
+        }
+        None
+    }
+
+    fn dispatch(&mut self, core: usize, p: usize)
+        requires
+            old(self).inv(), core < CORES, p < LEVELS, old(self)@.current[core as int] is None,
+            old(self)@.ready[p as int].len() > 0,
+        ensures
+            final(self).inv(),
+            final(self)@ == dispatch_spec(old(self)@, core as int, p as int),
+    {
+        proof { self.lemma_queues_disjoint(); }
+        assert(self@.ready[p as int].no_duplicates()) by {
+            reveal(Queue::wf);
+            assert(self.ready@[p as int].wf(self.threads@));
+        }
+        let t = self.ready[p].pop(&mut self.threads).unwrap();
+        set_state(&mut self.threads, t, State::Running(core));
+        self.current[core] = Some(t);
+        assert(self@ =~= dispatch_spec(old(self)@, core as int, p as int));
+        proof { lemma_dispatch_inv(old(self)@, core as int, p as int); }
     }
 
     /// Carry out the system call the thread on `core` has just made.
@@ -925,7 +1045,7 @@ impl Kernel {
         if slot < SLOTS as u64 { self.threads[t].caps[slot as usize] } else { None }
     }
 
-    /// Send the thread on `core` to the back of the ready queue.
+    /// Send the thread on `core` to the back of the ready queue for its priority.
     pub fn preempt(&mut self, core: usize)
         requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
         ensures final(self).inv(), final(self)@ == preempt_spec(old(self)@, core as int),
@@ -933,7 +1053,9 @@ impl Kernel {
         let a = self.current[core].unwrap();
         proof { self.lemma_queues_disjoint(); self.lemma_not_queued(a); }
         set_state(&mut self.threads, a, State::Ready);
-        self.ready.push(&mut self.threads, a);
+        let p = self.threads[a].priority;
+        assert(old(self)@.priorities[a as int] < LEVELS);
+        self.ready[p].push(&mut self.threads, a);
         self.current[core] = None;
         assert(self@ =~= preempt_spec(old(self)@, core as int));
         proof { lemma_preempt_inv(old(self)@, core as int); }
@@ -998,8 +1120,10 @@ impl Kernel {
             assert(self.endpoints@[e as int].waiting.wf(self.threads@));
         }
         let b = self.endpoints[e].waiting.pop(&mut self.threads).unwrap();
+        let p = self.threads[b].priority;
+        assert(old(self)@.priorities[b as int] < LEVELS);
         set_state(&mut self.threads, b, State::Ready);
-        self.ready.push(&mut self.threads, b);
+        self.ready[p].push(&mut self.threads, b);
         assert(self@ =~= wake_spec(old(self)@, e as int));
         proof { lemma_wake_inv(old(self)@, e as int); }
     }
@@ -1044,7 +1168,9 @@ impl Kernel {
         if busy {
             set_state(&mut self.threads, b, State::Ready);
             set_result(&mut self.threads, b, REPLY_BUSY);
-            self.ready.push(&mut self.threads, b);
+            let p = self.threads[b].priority;
+            assert(old(self)@.priorities[b as int] < LEVELS);
+            self.ready[p].push(&mut self.threads, b);
         } else {
             set_state(&mut self.threads, b, State::BlockedReceiving { endpoint: r });
             self.endpoints[r].waiting.push(&mut self.threads, b);
@@ -1153,11 +1279,14 @@ impl Kernel {
             self.inv(), t < THREADS,
             self@.states[t as int] is Running || self@.states[t as int] is Inactive,
         ensures
-            !self.ready.items@.contains(t),
+            forall|p: int| 0 <= p < LEVELS ==> !(#[trigger] self.ready@[p]).items@.contains(t),
             forall|e: int| 0 <= e < ENDPOINTS ==>
                 !(#[trigger] self.endpoints@[e]).waiting.items@.contains(t),
     {
-        assert(!self@.ready.contains(t));
+        assert forall|p: int| 0 <= p < LEVELS implies
+            !(#[trigger] self.ready@[p]).items@.contains(t) by {
+            assert(!self@.ready[p].contains(t));
+        }
         assert forall|e: int| 0 <= e < ENDPOINTS implies
             !(#[trigger] self.endpoints@[e]).waiting.items@.contains(t) by {
             assert(!self@.endpoints[e].waiting.contains(t));
@@ -1168,9 +1297,12 @@ impl Kernel {
     proof fn lemma_queues_disjoint(self)
         requires self.inv(),
         ensures
-            forall|e: int| 0 <= e < ENDPOINTS ==>
-                disjoint(self.ready.items@, (#[trigger] self.endpoints@[e]).waiting.items@)
-                && disjoint(self.endpoints@[e].waiting.items@, self.ready.items@),
+            forall|p: int, e: int| 0 <= p < LEVELS && 0 <= e < ENDPOINTS ==>
+                disjoint((#[trigger] self.ready@[p]).items@,
+                    (#[trigger] self.endpoints@[e]).waiting.items@)
+                && disjoint(self.endpoints@[e].waiting.items@, self.ready@[p].items@),
+            forall|p: int, q: int| 0 <= p < LEVELS && 0 <= q < LEVELS && p != q ==>
+                disjoint((#[trigger] self.ready@[p]).items@, (#[trigger] self.ready@[q]).items@),
             forall|e: int, f: int| 0 <= e < ENDPOINTS && 0 <= f < ENDPOINTS && e != f ==>
                 disjoint((#[trigger] self.endpoints@[e]).waiting.items@,
                     (#[trigger] self.endpoints@[f]).waiting.items@),
@@ -1180,9 +1312,11 @@ impl Kernel {
             t < THREADS && waits_on(self@.states[t as int], e) by {
             assert(self@.endpoints[e].waiting.contains(t));
         }
-        assert forall|t: usize| #[trigger] self.ready.items@.contains(t) implies
-            t < THREADS && self@.states[t as int] == State::Ready by {
-            assert(self@.ready.contains(t));
+        assert forall|p: int, t: usize| 0 <= p < LEVELS
+            && #[trigger] self.ready@[p].items@.contains(t) implies
+            t < THREADS && self@.states[t as int] == State::Ready
+                && self@.priorities[t as int] == p by {
+            assert(self@.ready[p].contains(t));
         }
     }
 }
@@ -1202,16 +1336,19 @@ pub open spec fn may_block(s: Abs, core: int, e: int, state: State) -> bool {
     }
 }
 
-proof fn lemma_start_inv(s: Abs, t: usize, regs: Regs, space: usize, caps: Seq<Option<Cap>>)
+proof fn lemma_start_inv(
+    s: Abs, t: usize, regs: Regs, space: usize, caps: Seq<Option<Cap>>, priority: usize)
     requires
         s.inv(), t < THREADS, s.states[t as int] == State::Inactive,
-        user_mode(regs), caps_ok(caps),
-    ensures start_spec(s, t, regs, space, caps).inv(),
+        user_mode(regs), caps_ok(caps), priority < LEVELS,
+    ensures start_spec(s, t, regs, space, caps, priority).inv(),
 {
-    let s2 = start_spec(s, t, regs, space, caps);
-    lemma_push(s.ready, t);
+    let s2 = start_spec(s, t, regs, space, caps, priority);
+    lemma_push(s.ready[priority as int], t);
+    assert forall|p: int| 0 <= p < LEVELS implies !(#[trigger] s.ready[p]).contains(t) by {}
     assert forall|i: int| 0 <= i < THREADS && i != t implies #[trigger] s2.states[i] == s.states[i]
-        && s2.caps[i] == s.caps[i] && s2.regs[i] == s.regs[i] by {}
+        && s2.caps[i] == s.caps[i] && s2.regs[i] == s.regs[i]
+        && s2.priorities[i] == s.priorities[i] by {}
 }
 
 proof fn lemma_preempt_inv(s: Abs, core: int)
@@ -1220,9 +1357,37 @@ proof fn lemma_preempt_inv(s: Abs, core: int)
 {
     let a = s.current[core].unwrap();
     let s2 = preempt_spec(s, core);
-    lemma_push(s.ready, a);
+    assert(s.priorities[a as int] < LEVELS);
+    lemma_push(s.ready[s.priorities[a as int] as int], a);
     assert forall|i: int| 0 <= i < THREADS && i != a implies
         #[trigger] s2.states[i] == s.states[i] by {}
+}
+
+proof fn lemma_dispatch_inv(s: Abs, core: int, p: int)
+    requires
+        s.inv(), 0 <= core < CORES, 0 <= p < LEVELS, s.current[core] is None,
+        s.ready[p].len() > 0, s.ready[p].no_duplicates(),
+    ensures dispatch_spec(s, core, p).inv(),
+{
+    let t = s.ready[p][0];
+    let s2 = dispatch_spec(s, core, p);
+    assert(s.ready[p].contains(t));
+    lemma_drop_first(s.ready[p]);
+    assert forall|i: int| 0 <= i < THREADS && i != t implies
+        #[trigger] s2.states[i] == s.states[i] by {}
+}
+
+/// What `top` means: that level has someone, and the ones above have nobody.
+proof fn lemma_top(ready: Seq<Seq<usize>>, n: int)
+    requires 0 <= n <= ready.len(),
+    ensures match top(ready, n) {
+        Some(p) => 0 <= p < n && ready[p].len() > 0
+            && forall|q: int| p < q < n ==> (#[trigger] ready[q]).len() == 0,
+        None => forall|q: int| 0 <= q < n ==> (#[trigger] ready[q]).len() == 0,
+    },
+    decreases n,
+{
+    if n > 0 && ready[n - 1].len() == 0 { lemma_top(ready, n - 1); }
 }
 
 proof fn lemma_wake_inv(s: Abs, e: int)
@@ -1233,7 +1398,8 @@ proof fn lemma_wake_inv(s: Abs, e: int)
     let b = s.endpoints[e].waiting[0];
     let s2 = wake_spec(s, e);
     assert(s.endpoints[e].waiting.contains(b));
-    lemma_push(s.ready, b);
+    assert(s.priorities[b as int] < LEVELS);
+    lemma_push(s.ready[s.priorities[b as int] as int], b);
     lemma_drop_first(s.endpoints[e].waiting);
     assert forall|i: int| 0 <= i < THREADS && i != b implies
         #[trigger] s2.states[i] == s.states[i] by {}
@@ -1305,8 +1471,9 @@ pub fn walkthrough() -> (r: (u64, u64))
     let sender = Cap { endpoint: 2, send: true, receive: false, badge: 7 };
     let receiver = Cap { endpoint: 2, send: false, receive: true, badge: 0 };
     let mut k = Kernel::new();
-    k.start(b, Context::starting_at(0), 0, [Some(receiver), None, None, None]);
-    k.start(a, Context::starting_at(0), 0, [Some(sender), None, None, None]);
+    proof { reveal_with_fuel(top, 5); }
+    k.start(b, Context::starting_at(0), 0, [Some(receiver), None, None, None], 1);
+    k.start(a, Context::starting_at(0), 0, [Some(sender), None, None, None], 1);
     k.schedule(0);
     assert(k@.caps[b as int][0] == Some(receiver));
     k.receive(0, 2);

@@ -55,6 +55,9 @@ const SQUARE_CAPS: Caps = [may_receive(TO_SQUARE), may_send(REPLY_TO_SENDER, 0),
 
 #[no_mangle]
 extern "C" fn kmain() -> ! {
+    // Which hostile program to run: attack.sh has QEMU put the number here.
+    #[cfg(feature = "hostile")]
+    let test = unsafe { ((machine::HIGH + 0x4900_0000) as *const u64).read_volatile() };
     let spaces = mmu::build();
     unsafe { machine::use_kernel_tables(mmu::root_address(spaces.kernel)) };
     println!("kernel: core 0 running at EL{}, on verified page tables", machine::exception_level());
@@ -62,11 +65,23 @@ extern "C" fn kmain() -> ! {
     start_core_1(&spaces);
 
     let mut k = Kernel::new();
-    // The busy program goes first, to show that it cannot keep the others out.
-    k.start(BUSY, Context::starting_at(mmu::USER_CODE), spaces.busy, BUSY_CAPS);
-    k.start(CONSOLE, Context::starting_at(mmu::USER_CODE), spaces.console, CONSOLE_CAPS);
-    k.start(SENDER, Context::starting_at(mmu::USER_CODE), spaces.sender, SENDER_CAPS);
-    k.start(SQUARE, Context::starting_at(mmu::USER_CODE), spaces.square, SQUARE_CAPS);
+    // Servers run ahead of their clients, so that they answer at once. The busy
+    // program gets whatever time is left, even though it starts first.
+    let main = Context::starting_at(mmu::USER_CODE);
+    k.start(BUSY, main, spaces.busy, BUSY_CAPS, 0);
+    #[cfg(not(feature = "hostile"))]
+    k.start(SENDER, main, spaces.sender, SENDER_CAPS, 1);
+    #[cfg(feature = "hostile")]
+    {
+        let mut ctx = main;
+        ctx.x[20] = test;
+        let [console, square, reply, _] = SENDER_CAPS;
+        const NOBODY_LISTENS: usize = 3;
+        let caps = [console, square, reply, may_send(NOBODY_LISTENS, 1)];
+        k.start(SENDER, ctx, spaces.sender, caps, 1);
+    }
+    k.start(SQUARE, main, spaces.square, SQUARE_CAPS, 2);
+    k.start(CONSOLE, main, spaces.console, CONSOLE_CAPS, 3);
     unsafe { (*KERNEL.0.get()).write(k) };
     println!("kernel: starting user programs");
     machine::set_up_timer();
@@ -124,11 +139,12 @@ extern "C" fn handle_interrupt() -> ! {
     run_next(core)
 }
 
-/// Continue the current thread, or the next ready one if there is none.
+/// Let the most important thread that is ready continue.
 fn run_next(core: usize) -> ! {
     let k = unsafe { kernel_state() };
-    if k.current[core].is_none() {
-        k.schedule(core);
+    let before = k.current[core];
+    k.schedule(core);
+    if k.current[core] != before {
         machine::start_time_slice(); // whoever is next gets a full one
     }
     let Some(t) = k.current[core] else {
