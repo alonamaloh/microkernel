@@ -117,7 +117,7 @@ menu:
 // --- Attacks
 
 read_kernel:
-    ldr  x0, =0xffff000040200000
+    ldr  x0, =0xffff000040800000
     ldr  x0, [x0]
     b    failed
 write_code:
@@ -129,7 +129,7 @@ use_serial_port:
     str  w0, [x0]
     b    failed
 jump_into_kernel:
-    ldr  x0, =0xffff000040200000
+    ldr  x0, =0xffff000040800000
     br   x0
 change_vectors:
     msr  vbar_el1, x0
@@ -142,7 +142,7 @@ call_firmware:
     hvc  #0
     b    failed
 use_physical_address:
-    ldr  x0, =0x40200000
+    ldr  x0, =0x40800000
     ldr  x0, [x0]
     b    failed
 return_as_kernel:
@@ -392,7 +392,7 @@ map_pages:
     expect x0, 5
     map_page 4, 0x800000000000, 1 // after it
     expect x0, 5
-    map_page 4, 0xffff000040200000, 1
+    map_page 4, 0xffff000040800000, 1
     expect x0, 5
     ldr  x9, =0x40000000          // probe it before it is mapped, so that the MMU
     prfm pldl1keep, [x9]        // might remember that nothing was there

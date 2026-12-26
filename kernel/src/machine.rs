@@ -136,6 +136,18 @@ pub fn set_low_tables(ttbr0: Option<u64>) {
     unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) ttbr0) };
 }
 
+/// How many address spaces the MMU can tell apart. boot.s has enabled this.
+pub fn address_space_ids() -> usize {
+    let tcr: u64;
+    unsafe { asm!("mrs {}, tcr_el1", out(reg) tcr) };
+    if tcr >> 36 & 1 == 1 { 1 << 16 } else { 1 << 8 }
+}
+
+/// Make this core's MMU forget what it remembers of one address space.
+pub fn forget_address_space(id: u64) {
+    unsafe { asm!("dsb nshst", "tlbi aside1, {}", "dsb nsh", "isb", in(reg) id << 48) };
+}
+
 /// What the verified kernel asks of us.
 pub struct Hardware;
 

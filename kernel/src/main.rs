@@ -13,8 +13,9 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kernel::context::Context;
-use kernel::ipc::{Cap, Caps, Event, Kernel, Object, CORES, SLOTS};
+use kernel::ipc::{Cap, Caps, Endpoint, Event, Kernel, Object, Tables, Thread, CORES, SLOTS};
 use kernel::lock::Lock;
+use kernel::space::Space;
 
 const _: &[u8] = include_bytes!("../kernel.ld"); // rebuild when it changes
 
@@ -95,9 +96,8 @@ const fn memory(address: u64, pages: u64, live: bool) -> Option<Cap> {
 }
 /// All the memory that nobody else uses.
 #[cfg(not(feature = "hostile"))]
-fn free_memory(end_of_ram: u64) -> Option<Cap> {
-    let start = symbol!(__user_end);
-    memory(start, (end_of_ram - start) / 4096, false)
+fn free_memory(free: Free) -> Option<Cap> {
+    memory(free.start, (free.end - free.start) / 4096, false)
 }
 /// Control over thread number `t`, which has no program at boot.
 const fn thread(t: usize) -> Option<Cap> {
@@ -136,7 +136,7 @@ struct Program {
 /// Every user program. Servers run ahead of their clients, so that they answer
 /// at once. The busy program gets whatever time is left.
 const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 9 };
-fn programs(#[allow(unused_variables)] end_of_ram: u64) -> [Program; PROGRAMS] {
+fn programs(free: Free) -> [Program; PROGRAMS] {
     let hostile = cfg!(feature = "hostile");
     [
         Program { // console server
@@ -207,9 +207,9 @@ fn programs(#[allow(unused_variables)] end_of_ram: u64) -> [Program; PROGRAMS] {
                 #[cfg(feature = "hostile")]
                 thread(PROGRAMS),
                 #[cfg(feature = "hostile")]
-                memory(symbol!(__user_end), 3, false),
+                memory(free.start, 3, false),
                 #[cfg(feature = "hostile")]
-                memory(symbol!(__user_end) + 3 * 4096, 4, false),
+                memory(free.start + 3 * 4096, 4, false),
             ]),
             priority: 1,
         },
@@ -250,7 +250,7 @@ fn programs(#[allow(unused_variables)] end_of_ram: u64) -> [Program; PROGRAMS] {
                 send(TO_CONSOLE, 4),
                 reply(TO_PARENT),
                 thread(PROGRAMS),
-                free_memory(end_of_ram),
+                free_memory(free),
             ]),
             priority: 1,
         },
@@ -266,23 +266,67 @@ fn programs(#[allow(unused_variables)] end_of_ram: u64) -> [Program; PROGRAMS] {
 
 // ----------------------------------------------------------------------- Boot
 
+/// Memory that nobody uses yet: physical addresses.
+#[derive(Clone, Copy)]
+struct Free {
+    start: u64,
+    end: u64,
+}
+
+impl Free {
+    /// A table for as long as the machine runs.
+    fn table<T>(&mut self, n: usize, element: impl Fn(usize) -> T) -> &'static mut [T] {
+        self.start = self.start.next_multiple_of(core::mem::align_of::<T>() as u64);
+        let first = (machine::HIGH + self.start) as *mut T;
+        self.start += (n * core::mem::size_of::<T>()) as u64;
+        assert!(self.start <= self.end, "not enough memory");
+        for i in 0..n {
+            unsafe { first.add(i).write(element(i)) };
+        }
+        unsafe { core::slice::from_raw_parts_mut(first, n) }
+    }
+}
+
+/// This part of the memory is for the kernel's tables. It decides how many threads there
+/// can be, and as many endpoints.
+const FOR_TABLES: u64 = 64;
+
+fn number_of_threads(ram: u64) -> usize {
+    use core::mem::size_of;
+    let each = size_of::<Thread>() + size_of::<Endpoint>() + size_of::<Option<Space>>()
+        + SLOTS * 2 * size_of::<usize>();
+    ((ram / FOR_TABLES) as usize / each).max(PROGRAMS + 1)
+}
+
 #[no_mangle]
 extern "C" fn kmain() -> ! {
     // Which hostile program to run: attack.sh has QEMU put the number here.
     #[cfg(feature = "hostile")]
     let test = unsafe { ((machine::HIGH + 0x4900_0000) as *const u64).read_volatile() };
     let end_of_ram = device_tree::end_of_ram();
-    let programs = programs(end_of_ram);
+    // The tables come right behind the kernel, and are protected like the kernel itself.
+    let mut free = Free { start: machine::layout().kernel_end, end: end_of_ram };
+    let threads = number_of_threads(end_of_ram - device_tree::RAM);
+    let tables = Tables {
+        threads: free.table(threads, Kernel::unused),
+        endpoints: free.table(threads, |_| Kernel::quiet()),
+        next: free.table(threads * SLOTS, |_| 0),
+        prev: free.table(threads * SLOTS, |_| 0),
+    };
+    let list = free.table(threads, |_| None);
+    free.start = free.start.next_multiple_of(2 << 20); // so that large pages fit
+    let programs = programs(free);
     let kernel_space = mmu::kernel_space(end_of_ram);
     let memory = |p: &Program| mmu::Memory { image: p.image, serial_port: p.serial_port };
-    let spaces = mmu::user_spaces(&programs.each_ref().map(memory));
+    let spaces = mmu::user_spaces(&programs.each_ref().map(memory), list, free.start);
     unsafe { machine::use_kernel_tables(kernel_space.base) };
     println!("kernel: core 0 running at EL{}, on verified page tables, with {} MB of memory",
         machine::exception_level(), (end_of_ram - device_tree::RAM) >> 20);
+    println!("kernel: room for {threads} threads and as many endpoints");
     mmu::compare_with_hardware(&kernel_space, &spaces);
     machine::set_up_shared_interrupts();
 
-    let mut k = Kernel::new(DEVICES, spaces);
+    let mut k = Kernel::new(DEVICES, spaces, tables);
     for (t, p) in programs.into_iter().enumerate() {
         #[allow(unused_mut)]
         let mut ctx = Context::starting_at(p.image.entry());

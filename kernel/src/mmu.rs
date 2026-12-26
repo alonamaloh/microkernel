@@ -5,7 +5,7 @@ use crate::machine::{self, Access};
 use crate::println;
 use core::cell::UnsafeCell;
 use kernel::space::{Perms, Range, Space, ALL_PAGES};
-use kernel::spaces::{Spaces, SPACES};
+use kernel::spaces::Spaces;
 
 /// Memory for the page tables that are made at boot. Later, whoever creates a
 /// program provides it.
@@ -19,8 +19,8 @@ unsafe impl<const N: usize> Sync for Tables<N> {}
 const FOR_PROGRAM: usize = 64;
 static KERNEL: Tables<64> = Tables(UnsafeCell::new([[0; 512]; 64]));
 static TEST: Tables<16> = Tables(UnsafeCell::new([[0; 512]; 16]));
-static PROGRAMS: [Tables<FOR_PROGRAM>; SPACES] =
-    [const { Tables(UnsafeCell::new([[0; 512]; FOR_PROGRAM])) }; SPACES];
+static PROGRAMS: [Tables<FOR_PROGRAM>; crate::PROGRAMS] =
+    [const { Tables(UnsafeCell::new([[0; 512]; FOR_PROGRAM])) }; crate::PROGRAMS];
 
 /// Call this only once for each.
 fn new_space<const N: usize>(tables: &'static Tables<N>) -> Space {
@@ -36,11 +36,21 @@ pub struct Memory {
     pub serial_port: bool,
 }
 
-/// The TTBR0 value for a user address space. The top bits are its ID, which
-/// marks its cached translations so that no other space can use them. When it
-/// gets other page tables, the kernel asks for a flush.
+/// The TTBR0 value for a user address space. The top bits are its ID, which marks its
+/// cached translations so that no other space can use them. When it gets other page
+/// tables, the kernel asks for a flush.
+///
+/// The MMU has only so many IDs. Address spaces with higher numbers share the last one,
+/// so this core has to forget what it remembers of whoever used it before. That makes
+/// switching to them slower, but not wrong. Call this right before using the value,
+/// while no user tables are in use.
 pub fn ttbr0(space: usize, root: u64) -> u64 {
-    root | (space as u64 + 1) << 48
+    let last = machine::address_space_ids() - 1;
+    let id = (space + 1).min(last) as u64;
+    if space + 1 >= last {
+        machine::forget_address_space(id);
+    }
+    root | id << 48
 }
 
 const CODE: Perms = Perms { user: false, write: false, exec: true, device: false };
@@ -60,6 +70,7 @@ pub fn kernel_space(end_of_ram: u64) -> Space {
     let mut s = new_space(&KERNEL);
     let l = machine::layout();
     let uart = (machine::UART, machine::UART + 4096);
+    let log = crate::log::physical_address();
     let regions = [
         (l.kernel_start, l.text_end, CODE),
         (l.text_end, l.rodata_end, CONSTANTS),
@@ -67,7 +78,9 @@ pub fn kernel_space(end_of_ram: u64) -> Space {
         (uart.0, uart.1, DEVICE),
         (machine::GIC_SHARED.0, machine::GIC_SHARED.1, DEVICE),
         (machine::GIC_PER_CORE.0, machine::GIC_PER_CORE.1, DEVICE),
-        // All other memory: programs can provide it for page tables.
+        // The kernel's messages, which the console server can read.
+        (log, log + 4096, DATA),
+        // The kernel's tables, and free memory: programs can provide it for page tables.
         (l.kernel_end, end_of_ram, DATA),
     ];
     for (start, end, perms) in regions {
@@ -91,12 +104,13 @@ const USER_UART: u64 = 0x1f_0000;
 
 /// The address spaces of the programs that are there from the start. The other
 /// threads get theirs from whoever creates a program on them.
-pub fn user_spaces(programs: &[Memory]) -> Spaces {
+pub fn user_spaces(
+    programs: &[Memory], list: &'static mut [Option<Space>], kernel_end: u64) -> Spaces {
     let l = machine::layout();
-    let mut spaces = Spaces {
-        list: [const { None }; SPACES],
+    let spaces = Spaces {
+        list,
         kernel_lo: l.kernel_start,
-        kernel_hi: l.kernel_end,
+        kernel_hi: kernel_end,
     };
     for (i, memory) in programs.iter().enumerate() {
         let mut s = new_space(&PROGRAMS[i]);
@@ -170,7 +184,7 @@ pub fn compare_with_hardware(kernel: &Space, users: &Spaces) {
         }
         // Every page around the kernel, the serial port and the user pages...
         for start in [
-            0u64, 0x0800_0000, 0x0900_0000 - 0x4000, 0x4010_0000, 0x12_3456_0000, 0x12_3ff0_0000,
+            0u64, 0x0800_0000, 0x0900_0000 - 0x4000, 0x4070_0000, 0x12_3456_0000, 0x12_3ff0_0000,
             0x7f_fff0_0000, 0x1234_4010_0000, 0x1234_4070_0000, 0xffff_fff0_0000,
         ] {
             for page in 0..512 {

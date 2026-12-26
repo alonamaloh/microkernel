@@ -10,9 +10,9 @@ use vstd::prelude::*;
 verus! {
 
 #[verifier::reject_recursive_types(K)]
-pub struct Rings<K, const N: usize> {
-    pub next: [usize; N],
-    pub prev: [usize; N],
+pub struct Rings<K> {
+    pub next: &'static mut [usize],
+    pub prev: &'static mut [usize],
     /// Proof-only: the key of each slot that is in a ring.
     pub keys: Ghost<Seq<Option<K>>>,
     /// Proof-only: the members of each ring in order, from an arbitrary one.
@@ -22,14 +22,17 @@ pub struct Rings<K, const N: usize> {
 /// The place after `k` in a ring with `len` members.
 pub open spec fn after(k: int, len: int) -> int { if k + 1 < len { k + 1 } else { 0 } }
 
-impl<K, const N: usize> Rings<K, N> {
+impl<K> Rings<K> {
+    /// How many slots there are.
+    pub open spec fn size(self) -> int { self.next@.len() as int }
+
     pub open spec fn ring(self, key: K) -> Seq<usize> { (self.rings@)(key) }
 
     /// The links between member `k` and the next one are right.
     pub open spec fn member_ok(self, key: K, k: int) -> bool {
         let q = self.ring(key);
         let l = after(k, q.len() as int);
-        &&& q[k] < N && self.keys@[q[k] as int] == Some(key)
+        &&& q[k] < self.size() && self.keys@[q[k] as int] == Some(key)
         &&& self.next@[q[k] as int] == q[l] && self.prev@[q[l] as int] == q[k]
     }
 
@@ -40,18 +43,24 @@ impl<K, const N: usize> Rings<K, N> {
 
     #[verifier::opaque]
     pub open spec fn wf(self) -> bool {
-        &&& self.keys@.len() == N
+        &&& self.keys@.len() == self.size() && self.prev@.len() == self.size()
+        &&& self.size() <= usize::MAX
         &&& forall|key: K| #[trigger] self.ring_ok(key)
-        &&& forall|x: int| 0 <= x < N && (#[trigger] self.keys@[x]) is Some ==>
+        &&& forall|x: int| 0 <= x < self.size() && (#[trigger] self.keys@[x]) is Some ==>
                 self.ring(self.keys@[x].unwrap()).contains(x as usize)
     }
 
-    pub fn empty() -> (r: Self)
-        ensures r.wf(), r.keys@ == Seq::new(N as nat, |x: int| None::<K>),
+    /// It does not matter what these tables contain now.
+    pub fn empty(next: &'static mut [usize], prev: &'static mut [usize]) -> (r: Self)
+        requires old(next)@.len() == old(prev)@.len(),
+        ensures
+            r.wf(), r.size() == old(next)@.len(),
+            r.keys@ == Seq::new(r.size() as nat, |x: int| None::<K>),
     {
+        let _ = next.len();
         let r = Rings {
-            next: [0; N], prev: [0; N],
-            keys: Ghost(Seq::new(N as nat, |x: int| None::<K>)),
+            next, prev,
+            keys: Ghost(Seq::new(old(next)@.len(), |x: int| None::<K>)),
             rings: Ghost(|key: K| Seq::<usize>::empty()),
         };
         proof { reveal(Rings::wf); }
@@ -62,18 +71,19 @@ impl<K, const N: usize> Rings<K, N> {
     pub proof fn lemma_members(self, key: K)
         requires self.wf(),
         ensures
-            self.keys@.len() == N,
+            self.keys@.len() == self.size() && old(self.prev)@.len() == self.size(),
+            self.size() <= usize::MAX,
             self.ring(key).no_duplicates(),
             forall|k: int| 0 <= k < self.ring(key).len() ==>
-                (#[trigger] self.ring(key)[k]) < N
+                (#[trigger] self.ring(key)[k]) < self.size()
                 && self.keys@[self.ring(key)[k] as int] == Some(key),
-            forall|x: int| 0 <= x < N && #[trigger] self.keys@[x] == Some(key) ==>
+            forall|x: int| 0 <= x < self.size() && #[trigger] self.keys@[x] == Some(key) ==>
                 self.ring(key).contains(x as usize),
     {
         reveal(Rings::wf);
         assert(self.ring_ok(key));
         assert forall|k: int| 0 <= k < self.ring(key).len() implies
-            (#[trigger] self.ring(key)[k]) < N
+            (#[trigger] self.ring(key)[k]) < self.size()
             && self.keys@[self.ring(key)[k] as int] == Some(key) by {
             assert(self.member_ok(key, k));
         }
@@ -82,7 +92,7 @@ impl<K, const N: usize> Rings<K, N> {
     /// Whoever comes after member number `k`.
     pub fn next(&self, x: usize, Ghost(key): Ghost<K>, Ghost(k): Ghost<int>) -> (y: usize)
         requires self.wf(), 0 <= k < self.ring(key).len(), self.ring(key)[k] == x,
-        ensures y == self.ring(key)[after(k, self.ring(key).len() as int)], y < N,
+        ensures y == self.ring(key)[after(k, self.ring(key).len() as int)], y < self.size(),
     {
         proof {
             self.lemma_members(key);
@@ -94,12 +104,14 @@ impl<K, const N: usize> Rings<K, N> {
     /// Start a ring, for a key that no other slot has.
     pub fn add_alone(&mut self, x: usize, Ghost(key): Ghost<K>)
         requires
-            old(self).wf(), x < N, old(self).keys@[x as int] is None,
-            forall|y: int| 0 <= y < N ==> #[trigger] old(self).keys@[y] != Some(key),
+            old(self).wf(), x < old(self).size(), old(self).keys@[x as int] is None,
+            forall|y: int| 0 <= y < old(self).size() ==> #[trigger] old(self).keys@[y] != Some(key),
         ensures
+            final(self).size() == old(self).size(),
             final(self).wf(),
             final(self).keys@ == old(self).keys@.update(x as int, Some(key)),
     {
+        proof { self.lemma_members(key); }
         self.next[x] = x;
         self.prev[x] = x;
         proof {
@@ -124,9 +136,10 @@ impl<K, const N: usize> Rings<K, N> {
     /// Add slot `x` to the ring of slot `y`.
     pub fn add_after(&mut self, x: usize, y: usize, Ghost(key): Ghost<K>)
         requires
-            old(self).wf(), x < N, y < N, old(self).keys@[x as int] is None,
+            old(self).wf(), x < old(self).size(), y < old(self).size(), old(self).keys@[x as int] is None,
             old(self).keys@[y as int] == Some(key),
         ensures
+            final(self).size() == old(self).size(),
             final(self).wf(),
             final(self).keys@ == old(self).keys@.update(x as int, Some(key)),
     {
@@ -154,8 +167,9 @@ impl<K, const N: usize> Rings<K, N> {
 
     /// Take slot `x` out of its ring.
     pub fn remove(&mut self, x: usize, Ghost(key): Ghost<K>)
-        requires old(self).wf(), x < N, old(self).keys@[x as int] == Some(key),
+        requires old(self).wf(), x < old(self).size(), old(self).keys@[x as int] == Some(key),
         ensures
+            final(self).size() == old(self).size(),
             final(self).wf(),
             final(self).keys@ == old(self).keys@.update(x as int, None),
             final(self).ring(key).len() + 1 == old(self).ring(key).len(),
@@ -187,8 +201,8 @@ impl<K, const N: usize> Rings<K, N> {
             let q = self.ring(key);
             let (n, x) = (q.len() as int, q[k] as int);
             let before = if k > 0 { k - 1 } else { n - 1 };
-            &&& self.next@[x] == q[after(k, n)] && q[after(k, n)] < N
-            &&& self.prev@[x] == q[before] && q[before] < N
+            &&& old(self.next)@[x] == q[after(k, n)] && q[after(k, n)] < self.size()
+            &&& old(self.prev)@[x] == q[before] && q[before] < self.size()
         }),
     {
         self.lemma_members(key);
@@ -204,14 +218,15 @@ impl<K, const N: usize> Rings<K, N> {
     /// Changing links in one ring does not affect the others.
     proof fn lemma_rest_kept(self, o: Self, key: K, x: usize, y: usize, z: usize)
         requires
-            o.wf(), x < N, y < N, z < N,
+            self.next@.len() == o.next@.len(), self.prev@.len() == o.prev@.len(),
+            o.wf(), x < o.size(), y < o.size(), z < o.size(),
             o.keys@[x as int] is None || o.keys@[x as int] == Some(key),
             y != x ==> o.keys@[y as int] == Some(key), z != x ==> o.keys@[z as int] == Some(key),
             forall|p: K| p != key ==> #[trigger] self.ring(p) == o.ring(p),
-            forall|i: int| 0 <= i < N && i != x ==> #[trigger] self.keys@[i] == o.keys@[i],
-            forall|i: int| 0 <= i < N && i != x && i != y ==>
+            forall|i: int| 0 <= i < self.size() && i != x ==> #[trigger] self.keys@[i] == o.keys@[i],
+            forall|i: int| 0 <= i < self.size() && i != x && i != y ==>
                 #[trigger] self.next@[i] == o.next@[i],
-            forall|i: int| 0 <= i < N && i != x && i != z ==>
+            forall|i: int| 0 <= i < self.size() && i != x && i != z ==>
                 #[trigger] self.prev@[i] == o.prev@[i],
         ensures forall|p: K| p != key ==> #[trigger] self.ring_ok(p),
     {
@@ -228,10 +243,11 @@ impl<K, const N: usize> Rings<K, N> {
 
     proof fn lemma_wf(self, o: Self, key: K, x: usize)
         requires
-            o.wf(), x < N, self.keys@.len() == N,
+            self.next@.len() == o.next@.len(), self.prev@.len() == o.prev@.len(),
+            o.wf(), x < self.size(), self.keys@.len() == self.size(),
             forall|p: K| #[trigger] self.ring_ok(p),
             forall|p: K| p != key ==> #[trigger] self.ring(p) == o.ring(p),
-            forall|i: int| 0 <= i < N && i != x ==> #[trigger] self.keys@[i] == o.keys@[i],
+            forall|i: int| 0 <= i < self.size() && i != x ==> #[trigger] self.keys@[i] == o.keys@[i],
             self.keys@[x as int] matches Some(p) ==> p == key && self.ring(key).contains(x),
             forall|y: usize| y != x && o.ring(key).contains(y) ==>
                 #[trigger] self.ring(key).contains(y),
@@ -244,7 +260,7 @@ impl<K, const N: usize> Rings<K, N> {
     pub open spec fn inserted(self, o: Self, key: K, k: int, x: usize) -> bool {
         let q = o.ring(key);
         let (y, z) = (q[k] as int, q[after(k, q.len() as int)] as int);
-        &&& o.wf() && 0 <= k < q.len() && x < N && o.keys@[x as int] is None
+        &&& o.wf() && 0 <= k < q.len() && x < o.size() && o.keys@[x as int] is None
         &&& self.ring(key) == q.insert(k + 1, x)
         &&& self.keys@ == o.keys@.update(x as int, Some(key))
         &&& self.next@ == o.next@.update(y, x).update(x as int, z as usize)

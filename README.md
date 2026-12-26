@@ -25,7 +25,7 @@ Ctrl-A followed by X stops QEMU at any time.
 
 ## What is verified
 
-`kernel/src/lib.rs` and the seven files it includes are verified:
+`kernel/src/lib.rs` and the eight files it includes are verified:
 
 | File | Contents |
 |---|---|
@@ -33,6 +33,7 @@ Ctrl-A followed by X stops QEMU at any time.
 | `ipc.rs` | Threads, endpoints, capabilities, messages, scheduling |
 | `lock.rs` | The kernel lock, and the one way into the kernel |
 | `context.rs` | Saved registers and system-call decoding |
+| `sizes.rs` | How many threads and endpoints there are: the proofs hold for any number |
 | `rings.rs` | Which slots hold capabilities for the same object |
 | `spaces.rs` | All address spaces |
 | `space.rs` | The page tables of one address space |
@@ -79,7 +80,7 @@ its standard library. Each file in `user/src/bin` is one program, and
 
 To add a program, create `user/src/bin/<name>.rs` and add an entry to
 `programs()` in `kernel/src/main.rs`, which says what it may do. Also raise the
-number `PROGRAMS`: the kernel has room for 16. A program that prints needs
+number `PROGRAMS`. A program that prints needs
 a badge of its own, up to `MAX_BADGE` in `console.rs`. Then use `./run.sh`.
 
 A program that others start is made in another way: add its name to `children` in

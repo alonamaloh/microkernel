@@ -1,6 +1,8 @@
 //! The address spaces of all threads. Portable: everything about Arm's page
 //! tables is in space.rs.
 
+#[allow(unused_imports)] // only proofs use it
+use crate::sizes::*;
 use crate::space::*;
 use vstd::prelude::*;
 #[allow(unused_imports)] // only proofs use it
@@ -8,7 +10,7 @@ use vstd::set_lib::*;
 
 verus! {
 
-pub const SPACES: usize = 16;
+broadcast use group_sizes;
 
 /// Where an address space has its page tables.
 #[verifier::ext_equal]
@@ -19,7 +21,7 @@ pub ghost struct Home {
 
 pub struct Spaces {
     /// Some have no page tables: nothing can be mapped there.
-    pub list: [Option<Space>; SPACES],
+    pub list: &'static mut [Option<Space>],  // one for each thread
     pub kernel_lo: u64,  // the kernel's own memory, which users never see
     pub kernel_hi: u64,
 }
@@ -66,7 +68,7 @@ pub open spec fn grew(a: Map<int, IMap<int, Mapping>>, b: Map<int, IMap<int, Map
 
 impl Spaces {
     pub open spec fn maps(self) -> Map<int, IMap<int, Mapping>> {
-        Map::new(set_int_range(0, SPACES as int), |x: int| map_of(self.list@[x]))
+        Map::new(set_int_range(0, threads()), |x: int| map_of(self.list@[x]))
     }
 
     pub open spec fn homes(self) -> Seq<Option<Home>> {
@@ -74,8 +76,9 @@ impl Spaces {
     }
 
     pub open spec fn inv(self) -> bool {
-        forall|x: int| 0 <= x < SPACES && (#[trigger] self.list@[x]) is Some ==>
-            self.list@[x].unwrap().inv()
+        &&& self.list@.len() == threads()
+        &&& forall|x: int| 0 <= x < threads() && (#[trigger] self.list@[x]) is Some ==>
+                self.list@[x].unwrap().inv()
     }
 
     pub open spec fn same_config(self, o: Spaces) -> bool {
@@ -84,20 +87,20 @@ impl Spaces {
 
     pub proof fn lemma_maps(self)
         ensures
-            forall|x: int| #[trigger] self.maps().contains_key(x) <==> 0 <= x < SPACES,
-            forall|x: int| 0 <= x < SPACES ==> #[trigger] self.maps()[x] == map_of(self.list@[x]),
+            forall|x: int| #[trigger] self.maps().contains_key(x) <==> 0 <= x < threads(),
+            forall|x: int| 0 <= x < threads() ==> #[trigger] self.maps()[x] == map_of(old(self.list)@[x]),
     {
-        lemma_int_range(0, SPACES as int);
+        lemma_int_range(0, threads());
     }
 
     /// Space `x` changed, and the others did not.
     proof fn lemma_one_changed(self, o: Spaces, x: int)
         requires
-            0 <= x < SPACES,
-            forall|y: int| 0 <= y < SPACES && y != x ==> #[trigger] self.list@[y] == o.list@[y],
+            0 <= x < threads(), self.list@.len() == threads(), o.list@.len() == threads(),
+            forall|y: int| 0 <= y < threads() && y != x ==> #[trigger] self.list@[y] == o.list@[y],
         ensures
-            self.maps() =~= o.maps().insert(x, map_of(self.list@[x])),
-            home_of(self.list@[x]) == home_of(o.list@[x]) ==> self.homes() =~= o.homes(),
+            self.maps() =~= o.maps().insert(x, map_of(old(self.list)@[x])),
+            home_of(old(self.list)@[x]) == home_of(old(o.list)@[x]) ==> self.homes() =~= o.homes(),
     {
         self.lemma_maps();
         o.lemma_maps();
@@ -105,7 +108,7 @@ impl Spaces {
 
     /// Map a range. Fails if something is there, or the page tables are full.
     pub fn map_range(&mut self, x: usize, r: Range) -> (ok: bool)
-        requires old(self).inv(), x < SPACES, range_ok(r),
+        requires old(self).inv(), x < threads(), range_ok(r),
         ensures
             final(self).inv(), final(self).same_config(*old(self)),
             final(self).homes() == old(self).homes(),
@@ -148,7 +151,7 @@ impl Spaces {
     /// Undo that.
     pub fn unmap_range(&mut self, x: usize, r: Range)
         requires
-            old(self).inv(), x < SPACES, range_ok(r), 0 < r.pages,
+            old(self).inv(), x < threads(), range_ok(r), 0 < r.pages,
             is_mapped(old(self).maps()[x as int], r),
         ensures
             final(self).inv(), final(self).same_config(*old(self)),
@@ -182,7 +185,7 @@ impl Spaces {
     /// Give an address space that has no page tables some new ones.
     pub fn add_tables(&mut self, x: usize, s: Space)
         requires
-            old(self).inv(), x < SPACES, old(self).homes()[x as int] is None, s.inv(),
+            old(self).inv(), x < threads(), old(self).homes()[x as int] is None, s.inv(),
             s.map() =~= IMap::<int, Mapping>::empty(),
         ensures
             final(self).inv(), final(self).same_config(*old(self)),
@@ -203,7 +206,7 @@ impl Spaces {
     /// Take them away. Nothing may be mapped.
     pub fn remove_tables(&mut self, x: usize)
         requires
-            old(self).inv(), x < SPACES,
+            old(self).inv(), x < threads(),
             old(self).maps()[x as int] =~= IMap::<int, Mapping>::empty(),
         ensures
             final(self).inv(), final(self).same_config(*old(self)),

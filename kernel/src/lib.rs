@@ -8,6 +8,7 @@ pub mod ipc;     // portable: threads, queues, messages, scheduling
 #[allow(dead_code)] // one field is only for proofs
 pub mod lock;    // portable: the kernel lock, and the way into the kernel
 pub mod rings;   // portable: which slots hold capabilities for the same object
+pub mod sizes;   // proofs only: how many threads and endpoints there are
 pub mod space;   // Arm-specific: the page tables of one address space
 pub mod spaces;  // portable: all address spaces
 pub mod system;  // proofs only: the whole machine, and what is true of every run

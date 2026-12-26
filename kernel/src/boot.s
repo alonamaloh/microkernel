@@ -69,6 +69,11 @@ enable_mmu:
     mov  x3, #5
     csel x2, x2, x3, lo
     orr  x1, x1, x2, lsl #32
+    mrs  x2, id_aa64mmfr0_el1   // if it has them, use 16 bits to tell address
+    ubfx x2, x2, #4, #4         // spaces apart, not 8: see mmu.rs
+    cmp  x2, #2
+    cset x2, eq
+    orr  x1, x1, x2, lsl #36
     msr  tcr_el1, x1
     msr  ttbr0_el1, x0
     msr  ttbr1_el1, x0
