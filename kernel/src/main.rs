@@ -33,18 +33,25 @@ const SENDER: usize = 0;
 const CONSOLE: usize = 1;
 const BUSY: usize = 2;
 
-/// The endpoint where the console server listens.
-const CONSOLE_ENDPOINT: usize = 0;
-/// What the server holds, and what each client gets. Clients cannot listen,
-/// and cannot change the badge that identifies them.
-const CONSOLE_SERVER: Cap =
-    Cap { endpoint: CONSOLE_ENDPOINT, send: false, receive: true, badge: 0 };
-const fn console_client(badge: u64) -> Cap {
-    Cap { endpoint: CONSOLE_ENDPOINT, send: true, receive: false, badge }
+const SQUARE: usize = 3;
+
+// Who may talk to whom. Endpoints:
+const TO_CONSOLE: usize = 0;
+const TO_SQUARE: usize = 1;
+const REPLY_TO_SENDER: usize = 2;
+
+const fn may_send(endpoint: usize, badge: u64) -> Option<Cap> {
+    Some(Cap { endpoint, send: true, receive: false, badge })
 }
-const fn only(cap: Cap) -> Caps {
-    [Some(cap), None, None, None]
+const fn may_receive(endpoint: usize) -> Option<Cap> {
+    Some(Cap { endpoint, send: false, receive: true, badge: 0 })
 }
+
+const CONSOLE_CAPS: Caps = [may_receive(TO_CONSOLE), None, None, None];
+const SENDER_CAPS: Caps =
+    [may_send(TO_CONSOLE, 1), may_send(TO_SQUARE, 1), may_receive(REPLY_TO_SENDER), None];
+const BUSY_CAPS: Caps = [may_send(TO_CONSOLE, 2), None, None, None];
+const SQUARE_CAPS: Caps = [may_receive(TO_SQUARE), may_send(REPLY_TO_SENDER, 0), None, None];
 
 #[no_mangle]
 extern "C" fn kmain() -> ! {
@@ -56,9 +63,10 @@ extern "C" fn kmain() -> ! {
 
     let mut k = Kernel::new();
     // The busy program goes first, to show that it cannot keep the others out.
-    k.start(BUSY, Context::starting_at(mmu::USER_CODE), spaces.busy, only(console_client(2)));
-    k.start(CONSOLE, Context::starting_at(mmu::USER_CODE), spaces.console, only(CONSOLE_SERVER));
-    k.start(SENDER, Context::starting_at(mmu::USER_CODE), spaces.sender, only(console_client(1)));
+    k.start(BUSY, Context::starting_at(mmu::USER_CODE), spaces.busy, BUSY_CAPS);
+    k.start(CONSOLE, Context::starting_at(mmu::USER_CODE), spaces.console, CONSOLE_CAPS);
+    k.start(SENDER, Context::starting_at(mmu::USER_CODE), spaces.sender, SENDER_CAPS);
+    k.start(SQUARE, Context::starting_at(mmu::USER_CODE), spaces.square, SQUARE_CAPS);
     unsafe { (*KERNEL.0.get()).write(k) };
     println!("kernel: starting user programs");
     machine::set_up_timer();

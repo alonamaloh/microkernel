@@ -37,7 +37,8 @@ pub enum State {
     Inactive,
     Ready,
     Running(usize),                                 // on which core
-    BlockedSending { endpoint: usize, badge: u64 },
+    /// With `reply`, it will wait there once its message is taken (a call).
+    BlockedSending { endpoint: usize, badge: u64, reply: Option<usize> },
     BlockedReceiving { endpoint: usize },
     Faulted,                                        // never runs again
 }
@@ -126,6 +127,39 @@ pub open spec fn wake_spec(s: Abs, e: int) -> Abs {
     }
 }
 
+/// Are threads queued to send to `r`? Then nobody can wait there for a reply.
+pub open spec fn reply_busy(s: Abs, r: int) -> bool {
+    s.endpoints[r].waiting.len() > 0 && !s.endpoints[r].receivers
+}
+
+/// The message of the first sender waiting on `e` has been taken. A plain
+/// sender becomes ready. A caller goes straight on to wait for its reply.
+pub open spec fn release_spec(s: Abs, e: int) -> Abs {
+    let b = s.endpoints[e].waiting[0];
+    let popped = Abs {
+        endpoints: s.endpoints.update(e, AbsEndpoint {
+            waiting: s.endpoints[e].waiting.drop_first(), ..s.endpoints[e]
+        }),
+        ..s
+    };
+    match s.states[b as int]->BlockedSending_reply {
+        None => wake_spec(s, e),
+        Some(r) => if reply_busy(popped, r as int) {
+            let s2 = wake_spec(s, e);
+            Abs { regs: s2.regs.update(b as int, with_result(s2.regs[b as int], REPLY_BUSY)), ..s2 }
+        } else {
+            Abs {
+                states: s.states.update(b as int, State::BlockedReceiving { endpoint: r }),
+                endpoints: popped.endpoints.update(r as int, AbsEndpoint {
+                    waiting: popped.endpoints[r as int].waiting.push(b),
+                    receivers: true,
+                }),
+                ..s
+            }
+        },
+    }
+}
+
 pub open spec fn message_spec(s: Abs, t: usize, m: u64, badge: u64) -> Abs {
     Abs { regs: s.regs.update(t as int, with_message(s.regs[t as int], m, badge)), ..s }
 }
@@ -136,9 +170,26 @@ pub open spec fn send_spec(s: Abs, core: int, e: usize, badge: u64, msg: u64, wa
         wake_spec(message_spec(result_spec(s, core, OK), ep.waiting[0], msg, badge), e as int)
     } else if wait {
         block_spec(result_spec(s, core, OK), core, e as int,
-            State::BlockedSending { endpoint: e, badge })
+            State::BlockedSending { endpoint: e, badge, reply: None })
     } else {
         result_spec(s, core, WOULD_BLOCK)
+    }
+}
+
+/// Send to `e`, then wait on `r`, with no moment in between when a reply could
+/// find nobody waiting.
+pub open spec fn call_spec(s: Abs, core: int, e: usize, badge: u64, msg: u64, r: usize) -> Abs {
+    let ep = s.endpoints[e as int];
+    if ep.waiting.len() > 0 && ep.receivers {
+        let sent = send_spec(s, core, e, badge, msg, true);
+        if reply_busy(sent, r as int) {
+            result_spec(sent, core, REPLY_BUSY)
+        } else {
+            block_spec(sent, core, r as int, State::BlockedReceiving { endpoint: r })
+        }
+    } else {
+        block_spec(result_spec(s, core, OK), core, e as int,
+            State::BlockedSending { endpoint: e, badge, reply: Some(r) })
     }
 }
 
@@ -147,7 +198,7 @@ pub open spec fn receive_spec(s: Abs, core: int, e: usize) -> Abs {
     let ep = s.endpoints[e as int];
     if ep.waiting.len() > 0 && !ep.receivers {
         let b = ep.waiting[0] as int;
-        wake_spec(message_spec(result_spec(s, core, OK), a,
+        release_spec(message_spec(result_spec(s, core, OK), a,
             message(s.regs[b]), s.states[b]->BlockedSending_badge), e as int)
     } else {
         block_spec(result_spec(s, core, OK), core, e as int,
@@ -168,6 +219,12 @@ pub open spec fn syscall_spec(s: Abs, core: int) -> Abs {
             _ => result_spec(s, core, NO_CAPABILITY),
         },
         Request::Yield => preempt_spec(result_spec(s, core, OK), core),
+        Request::Call { slot, msg, reply_slot } =>
+            match (cap_at(s.caps[a], slot), cap_at(s.caps[a], reply_slot)) {
+                (Some(c), Some(r)) if c.send && r.receive =>
+                    call_spec(s, core, c.endpoint, c.badge, msg, r.endpoint),
+                _ => result_spec(s, core, NO_CAPABILITY),
+            },
         Request::Unknown => result_spec(s, core, BAD_CALL),
     }
 }
@@ -290,6 +347,10 @@ pub open spec fn may_receive(caps: Seq<Option<Cap>>, e: usize) -> bool {
         && caps[i].unwrap().endpoint == e && caps[i].unwrap().receive
 }
 
+pub open spec fn may_wait_for_reply(caps: Seq<Option<Cap>>, reply: Option<usize>) -> bool {
+    reply is Some ==> reply.unwrap() < ENDPOINTS && may_receive(caps, reply.unwrap())
+}
+
 /// Is a thread in this state waiting on endpoint `e`?
 pub open spec fn waits_on(state: State, e: int) -> bool {
     match state {
@@ -315,9 +376,10 @@ impl Abs {
                     <==> t < THREADS && waits_on(self.states[t as int], e))
         // Whoever waits is allowed to, and waits in the endpoint's direction.
         &&& forall|t: int| 0 <= t < THREADS ==> match #[trigger] self.states[t] {
-                State::BlockedSending { endpoint, badge } => endpoint < ENDPOINTS
+                State::BlockedSending { endpoint, badge, reply } => endpoint < ENDPOINTS
                     && !self.endpoints[endpoint as int].receivers
-                    && may_send(self.caps[t], endpoint, badge),
+                    && may_send(self.caps[t], endpoint, badge)
+                    && may_wait_for_reply(self.caps[t], reply),
                 State::BlockedReceiving { endpoint } => endpoint < ENDPOINTS
                     && self.endpoints[endpoint as int].receivers
                     && may_receive(self.caps[t], endpoint),
@@ -375,10 +437,16 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int)
                 || after.states[t] == State::Ready && exists|b: u64|
                     #[trigger] may_send(s.caps[a], endpoint, b)
                     && after.regs[t] == with_message(s.regs[t], message(s.regs[a]), b),
-            // It was waiting to send: only a permitted receiver can wake it.
-            State::BlockedSending { endpoint, .. } => untouched
-                || after.states[t] == State::Ready && after.regs[t] == s.regs[t]
-                    && may_receive(s.caps[a], endpoint),
+            // It was waiting to send: only a permitted receiver can take the
+            // message. Then it continues, or waits for its reply as it asked.
+            State::BlockedSending { endpoint, reply, .. } => untouched
+                || may_receive(s.caps[a], endpoint) && match after.states[t] {
+                    State::Ready => after.regs[t] == s.regs[t] || reply is Some
+                        && after.regs[t] == with_result(s.regs[t], REPLY_BUSY),
+                    State::BlockedReceiving { endpoint: r } => reply == Some(r)
+                        && after.regs[t] == s.regs[t],
+                    _ => false,
+                },
             // Otherwise, nothing can touch it.
             _ => untouched,
         }
@@ -387,37 +455,43 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int)
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]));
     match request(s.regs[a]) {
-        Request::Send { slot, msg, wait } => {
-            if let Some(c) = cap_at(s.caps[a], slot) {
-                let ep = s.endpoints[c.endpoint as int];
-                if c.send && ep.waiting.len() > 0 && ep.receivers {
-                    let b = ep.waiting[0];
-                    assert(ep.waiting.contains(b));
-                    assert(s.caps[a][slot as int] == Some(c));
-                    assert(may_send(s.caps[a], c.endpoint, c.badge));
-                    if t == b {
-                        assert(s.states[t] == State::BlockedReceiving { endpoint: c.endpoint });
-                        assert(with_message(s.regs[t], message(s.regs[a]), c.badge)
-                            == syscall_spec(s, core).regs[t]);
-                    }
-                }
-            }
-        }
+        Request::Send { slot, .. } => { lemma_isolation_send(s, core, slot); }
+        Request::Call { slot, .. } => { lemma_isolation_send(s, core, slot); }
         Request::Receive { slot } => {
             if let Some(c) = cap_at(s.caps[a], slot) {
                 let ep = s.endpoints[c.endpoint as int];
                 if c.receive && ep.waiting.len() > 0 && !ep.receivers {
-                    let b = ep.waiting[0];
-                    assert(ep.waiting.contains(b));
+                    assert(ep.waiting.contains(ep.waiting[0]));
                     assert(s.caps[a][slot as int] == Some(c));
                     assert(may_receive(s.caps[a], c.endpoint));
-                    if t == b {
-                        assert(may_send(s.caps[t], c.endpoint, s.states[t]->BlockedSending_badge));
-                    }
                 }
             }
         }
         _ => {}
+    }
+}
+
+/// The first half of a send or a call: whom it can wake.
+proof fn lemma_isolation_send(s: Abs, core: int, slot: u64)
+    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    ensures
+        match cap_at(s.caps[s.current[core].unwrap() as int], slot) {
+            Some(c) if c.send => {
+                let ep = s.endpoints[c.endpoint as int];
+                &&& may_send(s.caps[s.current[core].unwrap() as int], c.endpoint, c.badge)
+                &&& ep.waiting.len() > 0 && ep.receivers ==> ep.waiting[0] < THREADS
+                    && s.states[ep.waiting[0] as int]
+                        == (State::BlockedReceiving { endpoint: c.endpoint })
+            },
+            _ => true,
+        },
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]));
+    if let Some(c) = cap_at(s.caps[a], slot) {
+        assert(s.caps[a][slot as int] == Some(c));
+        let ep = s.endpoints[c.endpoint as int];
+        if ep.waiting.len() > 0 { assert(ep.waiting.contains(ep.waiting[0])); }
     }
 }
 
@@ -430,13 +504,23 @@ pub proof fn theorem_authority_is_fixed(s: Abs, core: int)
 {
 }
 
+/// Is some thread, whose message the caller may receive, making a call with
+/// its reply expected on `e`?
+pub open spec fn call_in_progress(s: Abs, a: int, e: usize) -> bool {
+    exists|t: int| 0 <= t < THREADS && (#[trigger] s.states[t]) is BlockedSending
+        && s.states[t]->BlockedSending_reply == Some(e)
+        && may_receive(s.caps[a], s.states[t]->BlockedSending_endpoint)
+}
+
 /// ISOLATION, for endpoints: one for which the caller has no capability at all
-/// is exactly as it was.
+/// is exactly as it was. (Unless the caller receives a message from a thread
+/// making a call: that thread then starts to wait on its own reply endpoint.)
 pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, e < ENDPOINTS,
         !may_receive(s.caps[s.current[core].unwrap() as int], e),
         forall|b: u64| !may_send(s.caps[s.current[core].unwrap() as int], e, b),
+        !call_in_progress(s, s.current[core].unwrap() as int, e),
     ensures syscall_spec(s, core).endpoints[e as int] == s.endpoints[e as int],
 {
     let a = s.current[core].unwrap() as int;
@@ -448,14 +532,72 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize)
                 if c.send { assert(may_send(s.caps[a], c.endpoint, c.badge)); }
             }
         }
+        Request::Call { slot, reply_slot, .. } => {
+            if let (Some(c), Some(r)) = (cap_at(s.caps[a], slot), cap_at(s.caps[a], reply_slot)) {
+                assert(s.caps[a][slot as int] == Some(c));
+                assert(s.caps[a][reply_slot as int] == Some(r));
+                if c.send { assert(may_send(s.caps[a], c.endpoint, c.badge)); }
+                if r.receive { assert(may_receive(s.caps[a], r.endpoint)); }
+            }
+        }
         Request::Receive { slot } => {
             if let Some(c) = cap_at(s.caps[a], slot) {
                 assert(s.caps[a][slot as int] == Some(c));
-                if c.receive { assert(may_receive(s.caps[a], c.endpoint)); }
+                if c.receive {
+                    assert(may_receive(s.caps[a], c.endpoint));
+                    let ep = s.endpoints[c.endpoint as int];
+                    if ep.waiting.len() > 0 && !ep.receivers {
+                        let b = ep.waiting[0];
+                        assert(ep.waiting.contains(b));
+                        assert(s.states[b as int]->BlockedSending_endpoint == c.endpoint);
+                    }
+                }
             }
         }
         _ => {}
     }
+}
+
+/// NO LOST REPLIES. Once a server has taken a caller's message, a reply that
+/// the server sends without waiting always reaches the caller, provided that
+/// nobody else is using the reply endpoint.
+pub proof fn theorem_reply_is_not_lost(
+    s: Abs, core: int, e: usize, r: usize, badge: u64, reply: u64)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, e < ENDPOINTS, r < ENDPOINTS,
+        e != r, s.endpoints[r as int].waiting.len() == 0,
+        // The first thread in the server's queue is making a call.
+        s.endpoints[e as int].waiting.len() > 0, !s.endpoints[e as int].receivers,
+        s.states[s.endpoints[e as int].waiting[0] as int] is BlockedSending,
+        s.states[s.endpoints[e as int].waiting[0] as int]->BlockedSending_reply == Some(r),
+    ensures ({
+        let caller = s.endpoints[e as int].waiting[0] as int;
+        let served = receive_spec(s, core, e);
+        let after = send_spec(served, core, r, badge, reply, false);
+        &&& after.states[caller] == State::Ready
+        &&& message(after.regs[caller]) == reply
+    }),
+{
+    let ep = s.endpoints[e as int];
+    let caller = ep.waiting[0];
+    assert(ep.waiting.contains(caller));
+    assert(s.states[caller as int] is BlockedSending);
+    let served = receive_spec(s, core, e);
+    let a = s.current[core].unwrap();
+    assert(a != caller);
+    let taken = message_spec(result_spec(s, core, OK), a, message(s.regs[caller as int]),
+        s.states[caller as int]->BlockedSending_badge);
+    assert(served == release_spec(taken, e as int));
+    assert(taken.endpoints == s.endpoints && taken.states == s.states);
+    assert(!reply_busy(taken, r as int));
+    assert(served.endpoints[r as int].waiting =~= seq![caller]);
+    assert(served.endpoints[r as int].receivers);
+    // The server is still running, so its reply finds the caller waiting.
+    assert(served.current[core] == Some(a));
+    let after = send_spec(served, core, r, badge, reply, false);
+    assert(after.regs[caller as int]
+        == with_message(served.regs[caller as int], reply, badge));
+    assert(served.regs[caller as int].x == s.regs[caller as int].x);
 }
 
 // --------------------------------------------------------------- 5. Queue
@@ -486,6 +628,14 @@ impl Queue {
         let q = Queue { head: None, tail: None, items: Ghost(Seq::empty()) };
         proof { reveal(Queue::wf); }
         q
+    }
+
+    pub fn is_empty(&self, Ghost(ts): Ghost<Seq<Thread>>) -> (r: bool)
+        requires self.wf(ts),
+        ensures r == (self.items@.len() == 0),
+    {
+        proof { reveal(Queue::wf); }
+        self.head.is_none()
     }
 
     /// Add `t` at the back.
@@ -754,6 +904,16 @@ impl Kernel {
                 self.finish(core, OK);
                 self.preempt(core);
             }
+            Request::Call { slot, msg, reply_slot } => {
+                match (self.lookup(a, slot), self.lookup(a, reply_slot)) {
+                    (Some(c), Some(r)) if c.send && r.receive => {
+                        assert(self@.caps[a as int][slot as int] == Some(c));
+                        assert(self@.caps[a as int][reply_slot as int] == Some(r));
+                        self.call(core, c.endpoint, c.badge, msg, r.endpoint)
+                    }
+                    _ => self.finish(core, NO_CAPABILITY),
+                }
+            }
             Request::Unknown => self.finish(core, BAD_CALL),
         }
     }
@@ -844,6 +1004,80 @@ impl Kernel {
         proof { lemma_wake_inv(old(self)@, e as int); }
     }
 
+    fn is_reply_busy(&self, r: usize) -> (b: bool)
+        requires self.inv(), r < ENDPOINTS,
+        ensures b == reply_busy(self@, r as int),
+    {
+        let first = self.first_waiter(r);
+        first.is_some() && !self.endpoints[r].receivers
+    }
+
+    /// The first sender waiting on `e` has had its message taken.
+    fn release(&mut self, e: usize)
+        requires
+            old(self).inv(), e < ENDPOINTS, old(self)@.endpoints[e as int].waiting.len() > 0,
+            !old(self)@.endpoints[e as int].receivers,
+        ensures final(self).inv(), final(self)@ == release_spec(old(self)@, e as int),
+    {
+        let b = self.first_waiter(e).unwrap();
+        assert(self@.states[b as int] is BlockedSending);
+        let reply = match self.threads[b].state {
+            State::BlockedSending { reply, .. } => reply,
+            _ => None,  // proved impossible
+        };
+        let Some(r) = reply else {
+            self.wake(e);
+            return;
+        };
+        proof {
+            self.lemma_queues_disjoint();
+            assert(self@.endpoints[e as int].waiting.no_duplicates()) by {
+                reveal(Queue::wf);
+                assert(self.endpoints@[e as int].waiting.wf(self.threads@));
+            }
+        }
+        let _ = self.endpoints[e].waiting.pop(&mut self.threads);
+        assert forall|f: int| 0 <= f < ENDPOINTS implies
+            (#[trigger] self.endpoints@[f]).waiting.wf(self.threads@) by {}
+        let busy = !self.endpoints[r].receivers
+            && !self.endpoints[r].waiting.is_empty(Ghost(self.threads@));
+        if busy {
+            set_state(&mut self.threads, b, State::Ready);
+            set_result(&mut self.threads, b, REPLY_BUSY);
+            self.ready.push(&mut self.threads, b);
+        } else {
+            set_state(&mut self.threads, b, State::BlockedReceiving { endpoint: r });
+            self.endpoints[r].waiting.push(&mut self.threads, b);
+            self.endpoints[r].receivers = true;
+        }
+        assert(self@ =~= release_spec(old(self)@, e as int));
+        proof { lemma_release_inv(old(self)@, e as int); }
+    }
+
+    fn call(&mut self, core: usize, e: usize, badge: u64, msg: u64, r: usize)
+        requires
+            old(self).inv(), core < CORES, e < ENDPOINTS, r < ENDPOINTS,
+            old(self)@.current[core as int] is Some,
+            may_send(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], e, badge),
+            may_receive(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], r),
+        ensures
+            final(self).inv(),
+            final(self)@ == call_spec(old(self)@, core as int, e, badge, msg, r),
+    {
+        let receiver = self.first_waiter(e);
+        if receiver.is_some() && self.endpoints[e].receivers {
+            self.send(core, e, badge, msg, true);
+            if self.is_reply_busy(r) {
+                self.finish(core, REPLY_BUSY);
+            } else {
+                self.block(core, r, State::BlockedReceiving { endpoint: r });
+            }
+        } else {
+            self.finish(core, OK);
+            self.block(core, e, State::BlockedSending { endpoint: e, badge, reply: Some(r) });
+        }
+    }
+
     fn first_waiter(&self, e: usize) -> (r: Option<usize>)
         requires self.inv(), e < ENDPOINTS,
         ensures match r {
@@ -876,7 +1110,7 @@ impl Kernel {
             _ => {
                 if wait {
                     self.finish(core, OK);
-                    self.block(core, e, State::BlockedSending { endpoint: e, badge });
+                    self.block(core, e, State::BlockedSending { endpoint: e, badge, reply: None });
                 } else {
                     self.finish(core, WOULD_BLOCK);
                 }
@@ -904,7 +1138,7 @@ impl Kernel {
                 };
                 self.finish(core, OK);
                 self.deliver(a, msg, badge);
-                self.wake(e);
+                self.release(e);
             }
             _ => {
                 self.finish(core, OK);
@@ -961,8 +1195,8 @@ pub open spec fn may_block(s: Abs, core: int, e: int, state: State) -> bool {
     &&& s.endpoints[e].waiting.len() == 0
             || s.endpoints[e].receivers == (state is BlockedReceiving)
     &&& match state {
-        State::BlockedSending { endpoint, badge } =>
-            endpoint == e && may_send(caps, endpoint, badge),
+        State::BlockedSending { endpoint, badge, reply } =>
+            endpoint == e && may_send(caps, endpoint, badge) && may_wait_for_reply(caps, reply),
         State::BlockedReceiving { endpoint } => endpoint == e && may_receive(caps, endpoint),
         _ => false,
     }
@@ -1003,6 +1237,33 @@ proof fn lemma_wake_inv(s: Abs, e: int)
     lemma_drop_first(s.endpoints[e].waiting);
     assert forall|i: int| 0 <= i < THREADS && i != b implies
         #[trigger] s2.states[i] == s.states[i] by {}
+}
+
+proof fn lemma_release_inv(s: Abs, e: int)
+    requires
+        s.inv(), 0 <= e < ENDPOINTS, s.endpoints[e].waiting.len() > 0,
+        !s.endpoints[e].receivers, s.endpoints[e].waiting.no_duplicates(),
+    ensures release_spec(s, e).inv(),
+{
+    let b = s.endpoints[e].waiting[0];
+    assert(s.endpoints[e].waiting.contains(b));
+    let s2 = release_spec(s, e);
+    lemma_wake_inv(s, e);
+    lemma_drop_first(s.endpoints[e].waiting);
+    if let Some(r) = s.states[b as int]->BlockedSending_reply {
+        let rest = s.endpoints[e].waiting.drop_first();
+        let before = if r == e { rest } else { s.endpoints[r as int].waiting };
+        lemma_push(before, b);
+        lemma_nobody_waiting(s, r as int);
+        assert forall|i: int| 0 <= i < THREADS && i != b implies
+            #[trigger] s2.states[i] == s.states[i] by {}
+        if r == e && rest.len() == 0 {
+            assert forall|i: int| 0 <= i < THREADS && i != b implies
+                !waits_on(#[trigger] s.states[i], e) by {
+                assert(!rest.contains(i as usize));
+            }
+        }
+    }
 }
 
 proof fn lemma_block_inv(s: Abs, core: int, e: int, state: State)

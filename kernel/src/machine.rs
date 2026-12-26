@@ -86,6 +86,7 @@ pub struct Layout {
     pub user_sender: u64,
     pub user_console: u64,
     pub user_busy: u64,
+    pub user_square: u64,
 }
 
 pub fn layout() -> Layout {
@@ -109,6 +110,7 @@ pub fn layout() -> Layout {
         user_sender: symbol!(__user_sender),
         user_console: symbol!(__user_console),
         user_busy: symbol!(__user_busy),
+        user_square: symbol!(__user_square),
     }
 }
 

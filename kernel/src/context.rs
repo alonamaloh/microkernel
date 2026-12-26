@@ -27,23 +27,27 @@ pub struct Regs {
 }
 
 // The system-call convention:
-//   going in:    x7 which call, x0 which capability, x1 the message
+//   going in:    x7 which call, x0 which capability, x1 the message,
+//                x3 which capability to receive the reply with (CALL only)
 //   coming out:  x0 the result, x1 the message, x2 the sender's badge
 pub const SEND: u64 = 1;
 pub const TRY_SEND: u64 = 2;
 pub const RECEIVE: u64 = 3;
 pub const YIELD: u64 = 4;
+pub const CALL: u64 = 5;  // send, then wait for the reply, in one step
 
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
 pub const BAD_CALL: u64 = 2;
 pub const NO_CAPABILITY: u64 = 3;
+pub const REPLY_BUSY: u64 = 4;  // sent, but others are sending to our reply endpoint
 
 #[derive(Clone, Copy)]
 pub enum Request {
     Send { slot: u64, msg: u64, wait: bool },
     Receive { slot: u64 },
     Yield,
+    Call { slot: u64, msg: u64, reply_slot: u64 },
     Unknown,
 }
 
@@ -52,6 +56,7 @@ pub open spec fn request(r: Regs) -> Request {
     else if r.x[7] == TRY_SEND { Request::Send { slot: r.x[0], msg: r.x[1], wait: false } }
     else if r.x[7] == RECEIVE { Request::Receive { slot: r.x[0] } }
     else if r.x[7] == YIELD { Request::Yield }
+    else if r.x[7] == CALL { Request::Call { slot: r.x[0], msg: r.x[1], reply_slot: r.x[3] } }
     else { Request::Unknown }
 }
 
@@ -67,7 +72,7 @@ pub open spec fn with_result(r: Regs, v: u64) -> Regs { Regs { x: r.x.update(0, 
 
 /// Restoring this state enters user mode (EL0), never the kernel's EL1, and
 /// with interrupts on (bit 7 clear), so the timer can always take over.
-pub open spec fn user_mode(r: Regs) -> bool { r.pstate & 0x9f == 0 }
+pub open spec fn user_mode(r: Regs) -> bool { r.x.len() == 31 && r.pstate & 0x9f == 0 }
 
 impl Context {
     pub open spec fn view(self) -> Regs {
@@ -91,6 +96,7 @@ impl Context {
         else if self.x[7] == TRY_SEND { Request::Send { slot, msg, wait: false } }
         else if self.x[7] == RECEIVE { Request::Receive { slot } }
         else if self.x[7] == YIELD { Request::Yield }
+        else if self.x[7] == CALL { Request::Call { slot, msg, reply_slot: self.x[3] } }
         else { Request::Unknown }
     }
 

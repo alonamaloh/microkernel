@@ -20,6 +20,7 @@ pub struct Spaces {
     pub sender: usize,
     pub console: usize,
     pub busy: usize,
+    pub square: usize,
 }
 
 fn tables() -> *mut PageTables {
@@ -95,6 +96,7 @@ pub fn build() -> Spaces {
     let mut space = || t.new_space().expect("no room for address spaces");
     let s = Spaces {
         kernel: space(), test: space(), sender: space(), console: space(), busy: space(),
+        square: space(),
     };
     let page = |frame, perms| Mapping { frame, perms };
     let uart = Perms { device: true, ..user(true, false) };
@@ -102,6 +104,7 @@ pub fn build() -> Spaces {
         .and_then(|_| map_test_pages(t, s.test))
         .and_then(|_| t.map(s.sender, USER_CODE, page(l.user_sender, user(false, true))))
         .and_then(|_| t.map(s.busy, USER_CODE, page(l.user_busy, user(false, true))))
+        .and_then(|_| t.map(s.square, USER_CODE, page(l.user_square, user(false, true))))
         .and_then(|_| t.map(s.console, USER_CODE, page(l.user_console, user(false, true))))
         .and_then(|_| t.map(s.console, USER_UART, page(machine::UART, uart)));
     if built.is_err() {
@@ -140,7 +143,7 @@ pub fn compare_with_hardware(s: &Spaces) {
         }
     };
 
-    for space in [s.kernel, s.test, s.sender, s.console, s.busy] {
+    for space in [s.kernel, s.test, s.sender, s.console, s.busy, s.square] {
         if space != s.kernel {
             machine::set_low_tables(Some(ttbr0(space)));
         }
