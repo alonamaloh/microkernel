@@ -396,6 +396,32 @@ impl Threads {
     }
 }
 
+/// A capability for so many endpoints that nobody uses yet.
+#[derive(Clone, Copy, Debug)]
+pub struct Endpoints {
+    pub slot: u64,
+    pub count: usize,
+}
+
+impl Endpoints {
+    /// Make one of them usable, with a capability in slot `into` that allows everything.
+    /// Whoever gets a copy from us sends with this badge. This always leaves one.
+    pub fn open(&mut self, into: u64, badge: u64) -> Result<Receiver, Error> {
+        cut(self.slot, self.count - 1, into)?;
+        self.count -= 1;
+        page_call(21, into, badge, 0)?;
+        Ok(Receiver(into))
+    }
+
+    /// Return the one that we have opened last. Nobody may have a copy any more.
+    pub fn close(&mut self, endpoint: Receiver) -> Result<(), Error> {
+        page_call(22, endpoint.0, 0, 0)?;
+        page_call(18, self.slot, endpoint.0, 0)?;
+        self.count += 1;
+        Ok(())
+    }
+}
+
 /// Control over another thread: an empty shell with slots and an address space. Which
 /// one: the slot of the capability, and in the upper half, which of its threads.
 #[derive(Clone, Copy)]

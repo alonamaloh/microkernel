@@ -3,19 +3,27 @@
 #![no_std]
 #![no_main]
 
-use user::{exit, println, Error, Gift, Loaded, Memory, Receiver, Thread, Threads, LAST_WORDS, NEWS, SEND};
+use user::{exit, println, Endpoints, Error, Gift, Loaded, Memory, Receiver, Thread, Threads, LAST_WORDS, NEWS, SEND};
 
 const FROM_CHILD: Receiver = Receiver(1);
 const THREADS: u64 = 2;
 const MEMORY: u64 = 3;
-const EMPTY_SLOTS: [u64; 9] = [4, 5, 6, 7, 8, 9, 10, 11, 12];
+const ENDPOINTS: u64 = 4;
+const EMPTY_SLOTS: [u64; 9] = [5, 6, 7, 8, 9, 10, 11, 12, 13];
+const ONE_MORE: u64 = 14;
 
 static CHILD: &[u8] = include_bytes!("../../target/images/child");
 static GIANT: &[u8] = include_bytes!("../../target/images/giant");
 static SIEVE: &[u8] = include_bytes!("../../target/images/sieve");
 
 fn start(thread: Thread, program: &[u8], memory: Memory, argument: u64) -> Loaded {
-    let to_us = Gift { slot: FROM_CHILD.0, rights: SEND };
+    start_with(FROM_CHILD, thread, program, memory, argument)
+}
+
+/// The child sends its answer to this endpoint.
+fn start_with(
+    answers: Receiver, thread: Thread, program: &[u8], memory: Memory, argument: u64) -> Loaded {
+    let to_us = Gift { slot: answers.0, rights: SEND };
     thread.give(to_us, 0).unwrap();
     thread.give(to_us, LAST_WORDS).unwrap();
     thread.load(program, memory, &EMPTY_SLOTS, 0, argument, 1).unwrap()
@@ -23,7 +31,11 @@ fn start(thread: Thread, program: &[u8], memory: Memory, argument: u64) -> Loade
 
 /// What the child sends us. It must not be a signal that an earlier child has ended.
 fn answer() -> u64 {
-    let message = FROM_CHILD.receive().unwrap();
+    answer_from(FROM_CHILD)
+}
+
+fn answer_from(child: Receiver) -> u64 {
+    let message = child.receive().unwrap();
     assert!(message.badge != NEWS, "somebody ended whom I did not wait for");
     message.value
 }
@@ -33,7 +45,8 @@ fn wait_until_it_ends() {
 }
 
 #[no_mangle]
-extern "C" fn main(free_pages: usize, first_page: usize, threads: usize) -> ! {
+extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoints: usize) -> ! {
+    let mut endpoints = Endpoints { slot: ENDPOINTS, count: endpoints };
     let threads = Threads { slot: THREADS, count: threads };
     let thread = threads.get(0);
     let mut memory = Memory { slot: MEMORY, pages: free_pages, first: first_page };
@@ -41,12 +54,16 @@ extern "C" fn main(free_pages: usize, first_page: usize, threads: usize) -> ! {
     for n in 2..2 + TIMES {
         // Each on another thread, if there are enough.
         let thread = threads.get(n as usize % threads.count);
-        let loaded = start(thread, CHILD, memory, n);
-        assert_eq!(answer(), n * n);
-        wait_until_it_ends();
+        // Its answer comes through an endpoint that did not exist before.
+        let from_child = endpoints.open(ONE_MORE, n).unwrap();
+        let loaded = start_with(from_child, thread, CHILD, memory, n);
+        assert_eq!(answer_from(from_child), n * n);
+        while from_child.receive().unwrap().badge != NEWS {}
         memory = thread.clean_up(loaded).unwrap();
+        endpoints.close(from_child).unwrap();
     }
-    println!("created and destroyed {TIMES} programs, on {} threads", threads.count.min(TIMES as usize));
+    println!("created and destroyed {TIMES} programs, on {} threads, each with a new endpoint",
+        threads.count.min(TIMES as usize));
 
     let loaded = start(thread, CHILD, memory, 1);
     wait_until_it_ends();

@@ -9,7 +9,7 @@
 // 4 is a page of memory that we own, 5 another one, which is live, 6 is a page
 // that we can only read, 7 sends to victim.rs, 8 controls two threads that have no
 // program, 9 is three pages that we own, and
-// 10 four more. The others are empty.
+// 10 four more. 11 is two spare endpoints. The others are empty.
 
 .macro syscall number
     mov  x7, #\number
@@ -471,6 +471,30 @@ move_pages:
     syscall 15
     expect x0, \result
 .endm
+.macro open slot, badge, result // make a spare endpoint usable
+    mov  x0, #\slot
+    ldr  x1, =\badge
+    syscall 21
+    expect x0, \result
+.endm
+.macro close slot, result
+    mov  x0, #\slot
+    syscall 22
+    expect x0, \result
+.endm
+.macro signal slot, result
+    mov  x0, #\slot
+    syscall 11
+    expect x0, \result
+.endm
+.macro pass_to_thread slot, rights, into, result
+    mov  x0, #8
+    mov  x4, #(\slot + 1)
+    mov  x5, #\rights
+    mov  x6, #(\into + 1)
+    syscall 12
+    expect x0, \result
+.endm
 .macro take_from_thread into, result
     mov  x0, #8
     mov  x1, #0
@@ -566,6 +590,24 @@ threads:
     pass_page 7, 13, 4, 6       // a thread cannot be lent
     merge 8, 13, 0
     stop_thread 0x100000008, 0
+    open 11, 5, 6               // two spare endpoints at once
+    open 9, 5, 6                // pages
+    open 12, 5, 3
+    signal 11, 3                // a spare one cannot be used
+    split 11, 1, 13, 0
+    open 13, 0xffffffffffffffff, 6 // the badge that is only for news
+    open 13, 5, 0
+    signal 13, 0                // now it can
+    open 13, 5, 6               // it is open already
+    merge 11, 13, 6
+    close 0, 6                  // the console: not ours
+    close 11, 6
+    pass_to_thread 13, 1, 5, 0  // let the other thread send there
+    close 13, 6                 // so it is still in use
+    revoke 13, 1, 0
+    close 13, 0
+    signal 13, 3
+    merge 11, 13, 0
     mov  x0, #8                 // move our page to its slot 0
     mov  x4, #5
     mov  x5, #8

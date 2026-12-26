@@ -297,11 +297,14 @@ pub open spec fn is_closed(policy: Policy) -> bool {
         #[trigger] policy(x, to) && #[trigger] policy(t, from) && #[trigger] policy(x, d)
             && to.send && from.receive && to.object is Endpoint && to.object == from.object
             && d.grant && #[trigger] weaker(c, d) ==> policy(t, c)
+    // Whoever may have a spare endpoint may also use it.
+    &&& forall|x: int, d: Cap, c: Cap|
+        #[trigger] policy(x, d) && #[trigger] converts(d, c) ==> policy(x, c)
 }
 
 /// Does this policy let `x` hold `k`, which allows controlling thread `t`?
 pub open spec fn controls(policy: Policy, x: int, k: Cap, t: int) -> bool {
-    policy(x, k) && k.own && k.object == (Object::Threads { first: t as usize, count: 1 }) && 0 <= t < threads()
+    policy(x, k) && k.own && k.object == (Object::Range { of: Kind::Threads, first: t as usize, count: 1 }) && 0 <= t < threads()
 }
 
 /// By this policy, can `a` ever influence `v`? That is, by exchanging messages,
@@ -381,7 +384,8 @@ pub proof fn theorem_policy(states: Seq<System>, steps: Seq<Step>, i: int, polic
 }
 
 /// If nobody may pass on anything at boot, then what threads have at boot is
-/// already such a policy: nobody ever gains anything.
+/// already such a policy: nobody ever gains anything. (Owners of endpoints can close
+/// them and open them again: see `is_form_of`.)
 pub proof fn theorem_nothing_to_grant(s: Abs)
     requires
         forall|t: int, i: int| 0 <= t < threads() && 0 <= i < SLOTS
@@ -389,6 +393,17 @@ pub proof fn theorem_nothing_to_grant(s: Abs)
     ensures allows(held_in(s), s), is_closed(held_in(s)),
 {
     let policy = held_in(s);
+    assert forall|x: int, d: Cap, c: Cap|
+        #[trigger] policy(x, d) && #[trigger] converts(d, c) implies policy(x, c) by {
+        if exists|i: int| 0 <= i < SLOTS && #[trigger] holds(s, x, i, d) {
+            let i = choose|i: int| 0 <= i < SLOTS && #[trigger] holds(s, x, i, d);
+            assert(is_form_of(c, d));
+        } else {
+            let (i, e) = choose|i: int, e: Cap| 0 <= i < SLOTS && #[trigger] holds(s, x, i, e)
+                && #[trigger] is_form_of(d, e);
+            assert(is_form_of(c, e));
+        }
+    }
     assert forall|t: int, u: int, c: Cap| 0 <= t < threads() && 0 <= u < threads()
         && (#[trigger] s.spaces[t]) == #[trigger] s.spaces[u]
         && #[trigger] policy(t, c) && c.object is Memory implies policy(u, c) by {
@@ -408,11 +423,22 @@ pub proof fn theorem_nothing_to_grant(s: Abs)
     }
 }
 
+/// Does `c` control the same endpoint as `d`, but opened, closed, or with another badge?
+pub open spec fn is_form_of(c: Cap, d: Cap) -> bool {
+    let spare = if d.object is Endpoint { closed(d) } else {
+        Cap { send: false, receive: false, badge: 0, ..d }
+    };
+    (d.object is Endpoint && d.own || is_spare(d.object))
+        && (c == spare || c.badge != NEWS_BADGE && c == opened(spare, c.badge))
+}
+
 /// The policy that allows exactly what threads have in this state: capabilities,
 /// memory, and what others in the same address space could map there.
 pub open spec fn held_in(s: Abs) -> Policy {
     |t: int, c: Cap| 0 <= t < threads() && {
         ||| exists|i: int| 0 <= i < SLOTS && #[trigger] holds(s, t, i, c)
+        ||| exists|i: int, d: Cap| 0 <= i < SLOTS && #[trigger] holds(s, t, i, d)
+                && #[trigger] is_form_of(c, d)
         ||| exists|n: int| #[trigger] s.maps[s.spaces[t] as int].contains_key(n)
                 && c == cap_of(s.maps[s.spaces[t] as int][n])
         ||| c.object is Memory && exists|u: int, i: int| 0 <= u < threads() && 0 <= i < SLOTS
@@ -738,7 +764,7 @@ proof fn lemma_controls(k: Abs, policy: Policy, a: int, t: usize) -> (c: Cap)
 {
     let i = choose|i: int| 0 <= i < SLOTS && (#[trigger] k.caps[a][i]) is Some
         && has_thread(k.caps[a][i].unwrap().object, t) && k.caps[a][i].unwrap().own;
-    let c = thread_unit(k.caps[a][i].unwrap(), t);
+    let c = range_unit(k.caps[a][i].unwrap(), t);
     assert(holds(k, a, i, c));
     c
 }
@@ -768,13 +794,13 @@ proof fn lemma_policy_take_back(s: System, policy: Policy, a: int, v: int)
         };
         assert(caps_ok(k.caps[a]) && caps_ok(k.caps[u]));
         // The same if it is about threads.
-        let t = if c.object is Threads && c.object->Threads_first < d.object->Threads_first {
-            d.object->Threads_first
+        let t = if c.object is Range && c.object->Range_first < d.object->Range_first {
+            d.object->Range_first
         } else {
-            c.object->Threads_first
+            c.object->Range_first
         };
-        let (x, y) = if c.object is Threads {
-            (thread_unit(c, t), thread_unit(d, t))
+        let (x, y) = if c.object is Range {
+            (range_unit(c, t), range_unit(d, t))
         } else {
             (unit_at(c, frame), unit_at(d, frame))
         };
@@ -933,32 +959,40 @@ proof fn lemma_step_policy(s: System, s2: System, step: Step, policy: Policy)
             theorem_authority_needs_permission(ran, core, t, i, u, room);
             assert(k2.caps == syscall_spec(ran, core, room).caps);
             let c = u;
-            assert(may_be_given(ran, t, c));
-            let x = choose|x: int| 0 <= x < threads() && #[trigger] can_pass(ran, x, t)
-                && may_give(k.caps[x], c);
-            let (g, d) = choose|g: int, d: Cap| 0 <= g < SLOTS && (#[trigger] k.caps[x][g]) is Some
-                && k.caps[x][g].unwrap().grant && #[trigger] unit_of(d, k.caps[x][g].unwrap())
-                && weaker(c, d);
-            assert(holds(k, x, g, d));
-            assert(policy(x, d) && weaker(c, d) && d.grant);
-            if may_control(k.caps[x], t as usize) {
-                let h = lemma_controls(k, policy, x, t as usize);
-                assert(controls(policy, x, h, t));
-            } else if may_control(k.caps[t], x as usize) {
-                let h = lemma_controls(k, policy, t, x as usize);
-                assert(controls(policy, t, h, x));
+            if may_be_made(k.caps[t], c) {
+                let d = choose|d: Cap| #[trigger] has_unit(k.caps[t], d) && converts(d, c);
+                let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] k.caps[t][j]) is Some
+                    && unit_of(d, k.caps[t][j].unwrap());
+                assert(holds(k, t, j, d));
+                assert(policy(t, c));
             } else {
-                let (e, b) = choose|e: usize, b: u64|
-                    #[trigger] may_send(k.caps[x], e, b) && may_receive(k.caps[t], e);
-                let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] k.caps[x][j]) is Some
-                    && k.caps[x][j].unwrap().object == Object::Endpoint(e)
-                    && k.caps[x][j].unwrap().send;
-                let l = choose|l: int| 0 <= l < SLOTS && (#[trigger] k.caps[t][l]) is Some
-                    && k.caps[t][l].unwrap().object == Object::Endpoint(e)
-                    && k.caps[t][l].unwrap().receive;
-                let (to, from) = (full(k.caps[x][j].unwrap()), full(k.caps[t][l].unwrap()));
-                assert(holds(k, x, j, to) && holds(k, t, l, from));
-                assert(policy(x, to) && policy(t, from));
+                assert(may_be_given(ran, t, c));
+                let x = choose|x: int| 0 <= x < threads() && #[trigger] can_pass(ran, x, t)
+                    && may_give(k.caps[x], c);
+                let (g, d) = choose|g: int, d: Cap| 0 <= g < SLOTS && (#[trigger] k.caps[x][g]) is Some
+                    && k.caps[x][g].unwrap().grant && #[trigger] unit_of(d, k.caps[x][g].unwrap())
+                    && weaker(c, d);
+                assert(holds(k, x, g, d));
+                assert(policy(x, d) && weaker(c, d) && d.grant);
+                if may_control(k.caps[x], t as usize) {
+                    let h = lemma_controls(k, policy, x, t as usize);
+                    assert(controls(policy, x, h, t));
+                } else if may_control(k.caps[t], x as usize) {
+                    let h = lemma_controls(k, policy, t, x as usize);
+                    assert(controls(policy, t, h, x));
+                } else {
+                    let (e, b) = choose|e: usize, b: u64|
+                        #[trigger] may_send(k.caps[x], e, b) && may_receive(k.caps[t], e);
+                    let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] k.caps[x][j]) is Some
+                        && k.caps[x][j].unwrap().object == Object::Endpoint(e)
+                        && k.caps[x][j].unwrap().send;
+                    let l = choose|l: int| 0 <= l < SLOTS && (#[trigger] k.caps[t][l]) is Some
+                        && k.caps[t][l].unwrap().object == Object::Endpoint(e)
+                        && k.caps[t][l].unwrap().receive;
+                    let (to, from) = (full(k.caps[x][j].unwrap()), full(k.caps[t][l].unwrap()));
+                    assert(holds(k, x, j, to) && holds(k, t, l, from));
+                    assert(policy(x, to) && policy(t, from));
+                }
             }
         }
     }

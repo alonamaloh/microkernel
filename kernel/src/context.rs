@@ -92,6 +92,8 @@ pub const SPLIT: u64 = 17;
 pub const MERGE: u64 = 18;
 pub const FURNISH: u64 = 19;
 pub const STRIP: u64 = 20;
+pub const OPEN: u64 = 21;    // make a spare endpoint usable
+pub const CLOSE: u64 = 22;   // undo that
 
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
@@ -134,6 +136,8 @@ pub enum Request {
     Merge { slot: u64, other: u64 },
     Furnish { thread: u64, slot: u64 },
     Strip { thread: u64, slot: u64 },
+    Open { slot: u64, badge: u64 },
+    Close { slot: u64 },
     Unknown,
 }
 
@@ -203,6 +207,8 @@ pub open spec fn request(r: Regs) -> Request {
     else if r.x[7] == MERGE { Request::Merge { slot, other: msg } }
     else if r.x[7] == FURNISH { Request::Furnish { thread: slot, slot: msg } }
     else if r.x[7] == STRIP { Request::Strip { thread: slot, slot: msg } }
+    else if r.x[7] == OPEN { Request::Open { slot, badge: msg } }
+    else if r.x[7] == CLOSE { Request::Close { slot } }
     else { Request::Unknown }
 }
 
@@ -293,6 +299,8 @@ impl Context {
         else if self.x[7] == MERGE { Request::Merge { slot, other: msg } }
         else if self.x[7] == FURNISH { Request::Furnish { thread: slot, slot: msg } }
         else if self.x[7] == STRIP { Request::Strip { thread: slot, slot: msg } }
+        else if self.x[7] == OPEN { Request::Open { slot, badge: msg } }
+        else if self.x[7] == CLOSE { Request::Close { slot } }
         else { Request::Unknown }
     }
 

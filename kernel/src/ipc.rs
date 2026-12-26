@@ -41,6 +41,20 @@ pub const NEWS_BADGE: u64 = 0xffff_ffff_ffff_ffff;
 /// The endpoint's device has interrupted. The other bits are for threads.
 pub const DEVICE_BIT: u64 = 0x8000_0000_0000_0000;
 
+#[derive(Clone, Copy, PartialEq, Eq, Structural)]
+#[verifier::ext_equal]
+pub enum Kind {
+    /// Control over these threads, and over their address spaces.
+    Threads,
+    /// Endpoints that nobody can use yet: see `opened`.
+    Endpoints,
+}
+
+/// How many of them there are.
+pub open spec fn all_of(k: Kind) -> int {
+    match k { Kind::Threads => threads(), Kind::Endpoints => endpoints() }
+}
+
 #[derive(Clone, Copy)]
 pub enum Object {
     Endpoint(usize),
@@ -48,10 +62,10 @@ pub enum Object {
     /// read them while another writes to them. If not, whoever reads them knows
     /// that they are not changing: see `compatible`.
     Memory { frame: u64, pages: u64, live: bool },
-    /// Control over so many threads, from number `first`, and over their address
-    /// spaces. Only one capability for each thread exists: it can move, and be split,
-    /// but not be copied. System calls say which of them they mean: see `pick`.
-    Threads { first: usize, count: usize },
+    /// So many of these things, from number `first`. Only one capability for each
+    /// exists: it can move, and be split, but not be copied. System calls say which of
+    /// them they mean: see `pick`.
+    Range { of: Kind, first: usize, count: usize },
 }
 
 /// Permission to use one object. Threads never see these, only the number of
@@ -281,7 +295,7 @@ pub open spec fn thread_right(caps: Seq<Option<Cap>>, who: u64) -> Option<usize>
     let (slot, index) = pick(who);
     match cap_at(caps, slot) {
         Some(c) => match c.object {
-            Object::Threads { first, count } =>
+            Object::Range { of: Kind::Threads, first, count } =>
                 if c.own && index < count { Some((first + index) as usize) } else { None },
             _ => None,
         },
@@ -294,7 +308,12 @@ pub open spec fn thread_right(caps: Seq<Option<Cap>>, who: u64) -> Option<usize>
 pub open spec fn pick(who: u64) -> (u64, u64) { (who % 0x1_0000_0000, who / 0x1_0000_0000) }
 
 pub open spec fn has_thread(o: Object, t: usize) -> bool {
-    o matches Object::Threads { first, count } && first <= t < first + count
+    o matches Object::Range { of: Kind::Threads, first, count } && first <= t < first + count
+}
+
+/// Is this a range of spare endpoints that contains `e`?
+pub open spec fn has_endpoint(o: Object, e: usize) -> bool {
+    o matches Object::Range { of: Kind::Endpoints, first, count } && first <= e < first + count
 }
 
 /// Do these ranges have nothing in common?
@@ -326,7 +345,7 @@ pub open spec fn apart(f: u64, p: u64, g: u64, q: u64) -> bool {
 pub open spec fn size(o: Object) -> int {
     match o {
         Object::Memory { pages, .. } => pages as int,
-        Object::Threads { count, .. } => count as int,
+        Object::Range { count, .. } => count as int,
         _ => 0,
     }
 }
@@ -350,8 +369,10 @@ pub open spec fn compatible(c: Cap, d: Cap) -> bool {
             &&& !(c.send && d.send)
             &&& live || !(c.send && d.receive) && !(d.send && c.receive)
         },
-        (Object::Threads { first: f, count: p }, Object::Threads { first: g, count: q }) =>
-            disjoint_ranges(f, p, g, q),
+        (Object::Range { of: k, first: f, count: p }, Object::Range { of: l, first: g, count: q }) =>
+            k != l || disjoint_ranges(f, p, g, q),
+        (Object::Endpoint(e), Object::Range { .. }) => !has_endpoint(d.object, e),
+        (Object::Range { .. }, Object::Endpoint(e)) => !has_endpoint(c.object, e),
         (Object::Endpoint(e), Object::Endpoint(f)) => e != f || !(c.own && d.own),
         _ => true,
     }
@@ -371,7 +392,7 @@ pub open spec fn share(c: Cap, p: Pass) -> Option<(Option<Cap>, Cap)> {
                 Some((Some(c),
                     Cap { send: c.send && p.send, receive: c.receive && p.receive, ..copy }))
             },
-            Object::Threads { .. } => if p.whole { Some((None, c)) } else { None },
+            Object::Range { .. } => if p.whole { Some((None, c)) } else { None },
             Object::Memory { live, .. } => if p.whole {
                 if c.mapped is None { Some((None, c)) } else { None }
             } else if p.send {
@@ -802,8 +823,8 @@ pub open spec fn same_object(a: Object, b: Object) -> bool {
         (Object::Endpoint(e), Object::Endpoint(f)) => e == f,
         (Object::Memory { frame: f, pages: p, .. }, Object::Memory { frame: g, pages: q, .. }) =>
             !apart(f, p, g, q),
-        (Object::Threads { first: f, count: p }, Object::Threads { first: g, count: q }) =>
-            !disjoint_ranges(f, p, g, q),
+        (Object::Range { of: k, first: f, count: p }, Object::Range { of: l, first: g, count: q }) =>
+            k == l && !disjoint_ranges(f, p, g, q),
         _ => false,
     }
 }
@@ -865,10 +886,11 @@ pub open spec fn parts(c: Cap, at: u64) -> (Cap, Cap) {
                 ..c
             },
         ),
-        Object::Threads { first, count } => (
-            Cap { object: Object::Threads { first, count: at as usize }, ..c },
+        Object::Range { of, first, count } => (
+            Cap { object: Object::Range { of, first, count: at as usize }, ..c },
             Cap {
-                object: Object::Threads {
+                object: Object::Range {
+                    of,
                     first: (first + at) as usize, count: (count - at) as usize,
                 },
                 ..c
@@ -902,11 +924,11 @@ pub open spec fn joined(c: Cap, d: Cap) -> Option<Cap> {
             }, p) == (c, d) {
                 Some(Cap { object: Object::Memory { frame: f, pages: (p + q) as u64, live }, ..c })
             } else { None },
-        (Object::Threads { first: f, count: p }, Object::Threads { count: q, .. }) =>
+        (Object::Range { of, first: f, count: p }, Object::Range { count: q, .. }) =>
             if p + q <= usize::MAX && parts(Cap {
-                object: Object::Threads { first: f, count: (p + q) as usize }, ..c
+                object: Object::Range { of, first: f, count: (p + q) as usize }, ..c
             }, p as u64) == (c, d) {
-                Some(Cap { object: Object::Threads { first: f, count: (p + q) as usize }, ..c })
+                Some(Cap { object: Object::Range { of, first: f, count: (p + q) as usize }, ..c })
             } else { None },
         _ => None,
     }
@@ -961,6 +983,47 @@ pub open spec fn strip_spec(s: Abs, core: int, t: usize, slot: u64) -> Abs {
             && is_outside(s, c.object->Memory_frame as int, size(c.object))
             && has_nothing_mapped(s.caps[t as int]) {
             result_spec(stripped_spec(s, a, slot as int, c, t), core, OK)
+        } else {
+            result_spec(s, core, IN_USE)
+        },
+        None => result_spec(s, core, NO_CAPABILITY),
+    }
+}
+
+/// A spare endpoint, ready for use: its owner may do everything with it.
+pub open spec fn opened(c: Cap, badge: u64) -> Cap {
+    Cap { object: Object::Endpoint(c.object->Range_first), send: true, receive: true, badge, ..c }
+}
+
+/// The reverse.
+pub open spec fn closed(c: Cap) -> Cap {
+    let object = Object::Range { of: Kind::Endpoints, first: c.object->Endpoint_0, count: 1 };
+    Cap { object, send: false, receive: false, badge: 0, ..c }
+}
+
+pub open spec fn is_spare(o: Object) -> bool {
+    o matches Object::Range { of: Kind::Endpoints, count, .. } && count == 1
+}
+
+/// Nothing that was signalled there before is left.
+pub open spec fn open_spec(s: Abs, core: int, slot: u64, badge: u64) -> Abs {
+    let a = s.current[core].unwrap() as int;
+    match cap_at(s.caps[a], slot) {
+        Some(c) => if is_spare(c.object) && badge != NEWS_BADGE {
+            result_spec(set_spec(pending_spec(s, c.object->Range_first as int, 0),
+                a, slot as int, Some(opened(c, badge))), core, OK)
+        } else {
+            result_spec(s, core, IN_USE)
+        },
+        None => result_spec(s, core, NO_CAPABILITY),
+    }
+}
+
+pub open spec fn close_spec(s: Abs, core: int, slot: u64) -> Abs {
+    let a = s.current[core].unwrap() as int;
+    match cap_at(s.caps[a], slot) {
+        Some(c) => if c.own && c.object is Endpoint && !is_lent(s.caps, c.object) {
+            result_spec(set_spec(s, a, slot as int, Some(closed(c))), core, OK)
         } else {
             result_spec(s, core, IN_USE)
         },
@@ -1089,6 +1152,8 @@ pub open spec fn syscall_spec(s: Abs, core: int, room: bool) -> Abs {
             Some(t) => strip_spec(s, core, t, slot),
             None => result_spec(s, core, NO_CAPABILITY),
         },
+        Request::Open { slot, badge } => open_spec(s, core, slot, badge),
+        Request::Close { slot } => close_spec(s, core, slot),
         Request::Revoke { slot, force } => revoke_spec(s, core, slot, force),
         Request::Unknown => result_spec(s, core, BAD_CALL),
     }
@@ -1297,8 +1362,9 @@ pub open spec fn caps_ok(caps: Seq<Option<Cap>>) -> bool {
 
 pub open spec fn cap_ok(c: Cap) -> bool {
     &&& c.object matches Object::Endpoint(e) ==> e < endpoints() && c.mapped is None
-    &&& c.object matches Object::Threads { first, count } ==>
-            0 < count && first + count <= threads() && c.mapped is None
+    &&& c.object matches Object::Range { of, first, count } ==>
+            0 < count && first + count <= all_of(of) && c.mapped is None
+            && c.own && !c.send && !c.receive && c.badge == 0
     &&& c.object is Memory ==> (c.send ==> c.receive) && (!c.own ==> c.receive)
     &&& c.object matches Object::Memory { frame, pages, .. } ==>
             frame % 4096 == 0 && 0 < pages && frame + pages * 4096 <= 0x1_0000_0000_0000
@@ -1325,7 +1391,7 @@ pub open spec fn may_receive(caps: Seq<Option<Cap>>, e: usize) -> bool {
 /// Is the size of this object possible?
 pub open spec fn object_ok(o: Object) -> bool {
     &&& o matches Object::Memory { frame, pages, .. } ==> frame + pages * 4096 <= 0x1_0000_0000_0000
-    &&& o matches Object::Threads { first, count } ==> first + count <= threads()
+    &&& o matches Object::Range { of, first, count } ==> first + count <= all_of(of)
 }
 
 /// Do these capabilities allow controlling thread `t`?
@@ -1378,15 +1444,16 @@ pub open spec fn unit_of(u: Cap, c: Cap) -> bool {
     match c.object {
         Object::Memory { .. } => u.object is Memory && covers(c.object, u.object->Memory_frame)
             && u == unit_at(c, u.object->Memory_frame),
-        Object::Threads { .. } => u.object is Threads && has_thread(c.object, u.object->Threads_first)
-            && u == thread_unit(c, u.object->Threads_first),
+        Object::Range { of, first, count } => u.object is Range
+            && first <= u.object->Range_first < first + count
+            && u == range_unit(c, u.object->Range_first),
         _ => u == full(c),
     }
 }
 
-/// Control over just this thread.
-pub open spec fn thread_unit(c: Cap, t: usize) -> Cap {
-    Cap { object: Object::Threads { first: t, count: 1 }, ..full(c) }
+/// Just this one of the things in a range.
+pub open spec fn range_unit(c: Cap, n: usize) -> Cap {
+    Cap { object: Object::Range { of: c.object->Range_of, first: n, count: 1 }, ..full(c) }
 }
 
 pub open spec fn has_unit(caps: Seq<Option<Cap>>, u: Cap) -> bool {
@@ -1957,13 +2024,24 @@ pub open spec fn may_be_given(s: Abs, t: int, c: Cap) -> bool {
     exists|x: int| 0 <= x < threads() && #[trigger] can_pass(s, x, t) && may_give(s.caps[x], c)
 }
 
+/// Whoever has `d` can turn it into `u`.
+pub open spec fn converts(d: Cap, u: Cap) -> bool {
+    ||| is_spare(d.object) && u.badge != NEWS_BADGE && u == opened(d, u.badge)
+    ||| d.object is Endpoint && d.own && u == closed(d)
+}
+
+pub open spec fn may_be_made(caps: Seq<Option<Cap>>, u: Cap) -> bool {
+    exists|d: Cap| #[trigger] has_unit(caps, d) && converts(d, u)
+}
+
 /// The calls that send nothing, and take nothing back.
 pub open spec fn is_quiet(r: Request) -> bool {
     match r {
         Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. }
         | Request::Give { .. } | Request::Take { .. } | Request::Start { .. }
         | Request::Stop { .. } | Request::Split { .. } | Request::Merge { .. }
-        | Request::Furnish { .. } | Request::Strip { .. } => true,
+        | Request::Furnish { .. } | Request::Strip { .. }
+        | Request::Open { .. } | Request::Close { .. } => true,
         _ => false,
     }
 }
@@ -1989,6 +2067,7 @@ proof fn lemma_quiet_isolation(s: Abs, core: int, t: int, room: bool)
         Request::Give { thread, .. } => { lemma_whom(s, a, Some(thread)); }
         Request::Take { thread, .. } => { lemma_whom(s, a, Some(thread)); }
         Request::Start { thread, .. } => { lemma_whom(s, a, Some(thread)); }
+        Request::Open { .. } | Request::Close { .. } => { lemma_convert_isolation(s, core, t, room); }
         Request::Stop { thread } => { lemma_rights(s.caps[a], thread); }
         _ => {}
     }
@@ -2015,6 +2094,7 @@ pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: in
             }
         &&& after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
                 has_unit(s.caps[t], u) || may_be_given(s, t, u)
+                    || may_be_made(s.caps[t], u)
     }),
 {
     let a = s.current[core].unwrap() as int;
@@ -2114,6 +2194,52 @@ proof fn lemma_page_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: b
     }
 }
 
+proof fn lemma_convert_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: bool)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < SLOTS,
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Open { .. } | Request::Close { .. } => true,
+            _ => false,
+        },
+    ensures ({
+        let after = syscall_spec(s, core, room);
+        after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
+                has_unit(s.caps[t], u) || may_be_made(s.caps[t], u)
+    }),
+{
+    let a = s.current[core].unwrap() as int;
+    let after = syscall_spec(s, core, room);
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    lemma_same_unit(s.caps[t], i, after.caps[t][i], u);
+    let slot = match request(s.regs[a]) {
+        Request::Open { slot, .. } => slot,
+        Request::Close { slot } => slot,
+        _ => 0,
+    };
+    if t == a && i == slot && after.caps[t][i] != s.caps[t][i] {
+        let c = s.caps[a][slot as int].unwrap();
+        assert(cap_at(s.caps[a], slot) == Some(c) && cap_ok(c));
+        if after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) {
+            assert(unit_of(full(c), c));
+            assert(has_unit(s.caps[t], full(c)) && converts(full(c), u));
+        }
+    }
+}
+
+proof fn lemma_convert_isolation(s: Abs, core: int, t: int, room: bool)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), t != s.current[core].unwrap(),
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Open { .. } | Request::Close { .. } => true,
+            _ => false,
+        },
+    ensures ({
+        let after = syscall_spec(s, core, room);
+        after.states[t] == s.states[t] && after.regs[t] == s.regs[t] && after.caps[t] == s.caps[t]
+    }),
+{
+}
+
 proof fn lemma_quiet_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: bool)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < SLOTS,
@@ -2122,6 +2248,7 @@ proof fn lemma_quiet_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: 
         let after = syscall_spec(s, core, room);
         after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
                 has_unit(s.caps[t], u) || may_be_given(s, t, u)
+                    || may_be_made(s.caps[t], u)
     }),
 {
     let a = s.current[core].unwrap() as int;
@@ -2133,6 +2260,9 @@ proof fn lemma_quiet_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: 
         Request::Split { .. } | Request::Merge { .. } => { lemma_cut_authority(s, core, t, i, u, room); }
         Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. } => {
             lemma_page_authority(s, core, t, i, u, room);
+        }
+        Request::Open { .. } | Request::Close { .. } => {
+            lemma_convert_authority(s, core, t, i, u, room);
         }
         _ => {
             lemma_same_unit(s.caps[t], i, syscall_spec(s, core, room).caps[t][i], u);
@@ -2255,7 +2385,7 @@ proof fn lemma_gift(
         if t == y && i == m.to && unit_of(u, m.new) {
             let d = match u.object {
                 Object::Memory { frame, .. } => unit_at(c, frame),
-                Object::Threads { first, .. } => thread_unit(c, first),
+                Object::Range { first, .. } => range_unit(c, first),
                 _ => full(c),
             };
             assert(unit_of(d, c) && weaker(u, d));
@@ -2589,6 +2719,13 @@ pub open spec fn call_in_progress(s: Abs, a: int, e: usize) -> bool {
         && may_receive(s.caps[a], s.states[t]->BlockedSending_endpoint)
 }
 
+/// Is the current thread opening this endpoint, which nobody can use before?
+pub open spec fn opens(s: Abs, core: int, e: usize) -> bool {
+    let a = s.current[core].unwrap() as int;
+    request(s.regs[a]) matches Request::Open { slot, .. }
+        && (cap_at(s.caps[a], slot) matches Some(c) && has_endpoint(c.object, e))
+}
+
 /// ISOLATION, for endpoints: one for which the caller has no capability at all
 /// is exactly as it was. (Unless the caller receives a message from a thread
 /// making a call: that thread then starts to wait on its own reply endpoint.)
@@ -2599,6 +2736,7 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize, ro
         forall|b: u64| !may_send(s.caps[s.current[core].unwrap() as int], e, b),
         !call_in_progress(s, s.current[core].unwrap() as int, e),
         !takes_back(s, core, Object::Endpoint(e)),
+        !opens(s, core, e),
         // The caller controls nobody who waits there.
         forall|t: usize| t < threads() && #[trigger] may_control(
             s.caps[s.current[core].unwrap() as int], t) ==> !waits_on(s.states[t as int], e as int),
@@ -4098,6 +4236,8 @@ impl Kernel {
                 Some(t) => self.strip(core, t, slot),
                 None => self.finish(core, NO_CAPABILITY),
             },
+            Request::Open { slot, badge } => self.open(core, slot, badge),
+            Request::Close { slot } => self.close(core, slot),
             Request::Revoke { slot, force } => self.revoke(core, slot, force),
             Request::Unknown => self.finish(core, BAD_CALL),
         }
@@ -4149,7 +4289,7 @@ impl Kernel {
         proof { lemma_rights(self@.caps[a as int], who); }
         let (slot, index) = (who % 0x1_0000_0000, who / 0x1_0000_0000);
         match self.lookup(a, slot) {
-            Some(Cap { object: Object::Threads { first, count }, own, .. }) =>
+            Some(Cap { object: Object::Range { of: Kind::Threads, first, count }, own, .. }) =>
                 if own && index < count as u64 { Some(first + index as usize) } else { None },
             _ => None,
         }
@@ -4509,10 +4649,73 @@ impl Kernel {
     {
         let can_be = match c.object {
             Object::Memory { .. } => c.send && c.receive,
-            Object::Threads { .. } => true,
+            Object::Range { .. } => true,
             Object::Endpoint(_) => false,
         };
         c.own && can_be && c.mapped.is_none() && !self.is_lent(t, i)
+    }
+
+    /// Make a spare endpoint usable.
+    fn open(&mut self, core: usize, slot: u64, badge: u64)
+        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        ensures
+            final(self).inv(), final(self)@ == open_spec(old(self)@, core as int, slot, badge),
+    {
+        let a = self.current[core].unwrap();
+        assert(caps_ok(self@.caps[a as int]));
+        let Some(c) = self.lookup(a, slot) else { return self.finish(core, NO_CAPABILITY); };
+        let e = match c.object {
+            Object::Range { of: Kind::Endpoints, first, count } if count == 1 => first,
+            _ => return self.finish(core, IN_USE),
+        };
+        if badge == NEWS_BADGE { return self.finish(core, IN_USE); }
+        let new = Cap { object: Object::Endpoint(e), send: true, receive: true, badge, ..c };
+        assert(new == opened(c, badge));
+        self.set_pending(e, 0);
+        proof { lemma_convert_inv(self@, a as int, slot as int, c, new); }
+        self.convert(a, slot as usize, Ghost(c), new);
+        self.finish(core, OK);
+    }
+
+    /// Undo that.
+    fn close(&mut self, core: usize, slot: u64)
+        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        ensures final(self).inv(), final(self)@ == close_spec(old(self)@, core as int, slot),
+    {
+        let a = self.current[core].unwrap();
+        assert(caps_ok(self@.caps[a as int]));
+        let Some(c) = self.lookup(a, slot) else { return self.finish(core, NO_CAPABILITY); };
+        let Object::Endpoint(e) = c.object else { return self.finish(core, IN_USE); };
+        if !c.own || self.is_lent(a, slot as usize) { return self.finish(core, IN_USE); }
+        let object = Object::Range { of: Kind::Endpoints, first: e, count: 1 };
+        let new = Cap { object, send: false, receive: false, badge: 0, ..c };
+        assert(new == closed(c));
+        proof { lemma_convert_inv(self@, a as int, slot as int, c, new); }
+        self.convert(a, slot as usize, Ghost(c), new);
+        self.finish(core, OK);
+    }
+
+    /// The only capability for something becomes one for something else.
+    fn convert(&mut self, a: usize, i: usize, Ghost(c): Ghost<Cap>, new: Cap)
+        requires
+            old(self).inv(), a < threads(), i < SLOTS,
+            old(self)@.caps[a as int][i as int] == Some(c), c.object != new.object,
+            forall|u: int, j: int| 0 <= u < threads() && 0 <= j < SLOTS ==>
+                key_of(#[trigger] old(self)@.caps[u][j]) != Some(new.object),
+            set_spec(old(self)@, a as int, i as int, Some(new)).inv(),
+        ensures
+            final(self).inv(),
+            final(self)@ == set_spec(old(self)@, a as int, i as int, Some(new)),
+    {
+        let ghost caps = self@.caps;
+        proof { assert(caps_ok(caps[a as int])); }
+        unlink(&mut self.rings, a, i, Ghost(caps));
+        let ghost caps = with_cap(caps, a as int, i as int, None);
+        link_first(&mut self.rings, a, i, Ghost(caps), Ghost(new));
+        let ghost caps = with_cap(caps, a as int, i as int, Some(new));
+        set_cap(self.threads, a, i, Some(new));
+        assert(self@.caps =~= caps) by { assert(self@.caps[a as int] =~= caps[a as int]); }
+        assert(self@ =~= set_spec(old(self)@, a as int, i as int, Some(new)));
     }
 
     fn split(&mut self, core: usize, slot: u64, at: u64, into: Option<usize>)
@@ -4536,9 +4739,9 @@ impl Kernel {
                 Object::Memory { frame, pages: at, live },
                 Object::Memory { frame: frame + at * 4096, pages: pages - at, live },
             ),
-            Object::Threads { first, count } if 0 < at && at < count as u64 => (
-                Object::Threads { first, count: at as usize },
-                Object::Threads { first: first + at as usize, count: count - at as usize },
+            Object::Range { of, first, count } if 0 < at && at < count as u64 => (
+                Object::Range { of, first, count: at as usize },
+                Object::Range { of, first: first + at as usize, count: count - at as usize },
             ),
             _ => return self.finish(core, IN_USE),
         };
@@ -5156,11 +5359,21 @@ fn join(c: &Cap, d: &Cap) -> (r: Option<Cap>)
             if alike && f + p * 4096 == g && live == l {
                 Some(Cap { object: Object::Memory { frame: f, pages: p + q, live }, ..*c })
             } else { None },
-        (Object::Threads { first: f, count: p }, Object::Threads { first: g, count: q }) =>
-            if alike && f + p == g {
-                Some(Cap { object: Object::Threads { first: f, count: p + q }, ..*c })
+        (Object::Range { of, first: f, count: p }, Object::Range { of: k, first: g, count: q }) =>
+            if alike && is_same_kind(of, k) && f + p == g {
+                Some(Cap { object: Object::Range { of, first: f, count: p + q }, ..*c })
             } else { None },
         _ => None,
+    }
+}
+
+fn is_same_kind(a: Kind, b: Kind) -> (r: bool)
+    ensures r == (a == b),
+{
+    match (a, b) {
+        (Kind::Threads, Kind::Threads) => true,
+        (Kind::Endpoints, Kind::Endpoints) => true,
+        _ => false,
     }
 }
 
@@ -5171,8 +5384,8 @@ fn is_equal_object(a: Object, b: Object) -> (r: bool)
         (Object::Endpoint(e), Object::Endpoint(f)) => e == f,
         (Object::Memory { frame: f, pages: p, live: l }, Object::Memory { frame: g, pages: q, live: m })
             => f == g && p == q && l == m,
-        (Object::Threads { first: f, count: p }, Object::Threads { first: g, count: q }) =>
-            f == g && p == q,
+        (Object::Range { of: k, first: f, count: p }, Object::Range { of: l, first: g, count: q }) =>
+            is_same_kind(k, l) && f == g && p == q,
         _ => false,
     }
 }
@@ -5187,8 +5400,11 @@ fn are_compatible(c: &Cap, d: &Cap) -> (r: bool)
             f == g && p == q && live == l && !(c.own && d.own) && !(c.send && d.send)
                 && (live || !(c.send && d.receive) && !(d.send && c.receive))
         },
-        (Object::Threads { first: f, count: p }, Object::Threads { first: g, count: q }) =>
-            f as u64 + p as u64 <= g as u64 || g as u64 + q as u64 <= f as u64,
+        (Object::Range { of: k, first: f, count: p }, Object::Range { of: l, first: g, count: q }) =>
+            !is_same_kind(k, l) || f as u64 + p as u64 <= g as u64 || g as u64 + q as u64 <= f as u64,
+        (Object::Endpoint(e), Object::Range { of, first, count })
+        | (Object::Range { of, first, count }, Object::Endpoint(e)) =>
+            !(is_same_kind(of, Kind::Endpoints) && first <= e && ((e - first) as usize) < count),
         (Object::Endpoint(e), Object::Endpoint(f)) => e != f || !(c.own && d.own),
         _ => true,
     }
@@ -5203,7 +5419,7 @@ fn do_share(c: Cap, p: Pass) -> (r: Option<(Option<Cap>, Cap)>)
         Object::Endpoint(_) => if p.whole { None } else {
             Some((Some(c), Cap { send: c.send && p.send, receive: c.receive && p.receive, ..copy }))
         },
-        Object::Threads { .. } => if p.whole { Some((None, c)) } else { None },
+        Object::Range { .. } => if p.whole { Some((None, c)) } else { None },
         Object::Memory { live, .. } => if p.whole {
             if c.mapped.is_none() { Some((None, c)) } else { None }
         } else if p.send {
@@ -5795,10 +6011,12 @@ proof fn lemma_place_free(
 proof fn lemma_set_inv(s: Abs, t: int, i: int, new: Option<Cap>)
     requires
         s.inv(), 0 <= t < threads(), 0 <= i < SLOTS,
-        s.caps[t][i] is Some ==> s.caps[t][i].unwrap().mapped is None
-            && !(s.caps[t][i].unwrap().object is Endpoint),
-        new is Some ==> new.unwrap().mapped is None && !(new.unwrap().object is Endpoint)
-            && cap_ok(new.unwrap()),
+        s.caps[t][i] is Some ==> s.caps[t][i].unwrap().mapped is None,
+        new is Some ==> new.unwrap().mapped is None && cap_ok(new.unwrap()),
+        !is_waiting(s.states[t]) || {
+            &&& s.caps[t][i] is Some ==> !(s.caps[t][i].unwrap().object is Endpoint)
+            &&& new is Some ==> !(new.unwrap().object is Endpoint)
+        },
         forall|u: int, j: int| 0 <= u < threads() && 0 <= j < SLOTS && !(u == t && j == i) ==>
             coexist(new, s.spaces[t], #[trigger] s.caps[u][j], s.spaces[u]),
     ensures set_spec(s, t, i, new).inv(),
@@ -6004,6 +6222,7 @@ proof fn lemma_alone(s: Abs, t: int, i: int, c: Cap, u: int, j: int)
         0 <= u < threads(), 0 <= j < SLOTS, !(u == t && j == i), s.caps[u][j] is Some,
     ensures
         !same_object(s.caps[u][j].unwrap().object, c.object),
+        compatible(c, s.caps[u][j].unwrap()),
         cap_ok(s.caps[u][j].unwrap()), cap_ok(c),
 {
     assert(caps_ok(s.caps[u]) && caps_ok(s.caps[t]));
@@ -6011,6 +6230,32 @@ proof fn lemma_alone(s: Abs, t: int, i: int, c: Cap, u: int, j: int)
         reveal(all_compatible);
     }
     assert(!is_copy(s.caps, u, j, c.object));
+}
+
+/// A running thread turns a spare endpoint that it has into a real one, or the reverse.
+proof fn lemma_convert_inv(s: Abs, a: int, i: int, c: Cap, new: Cap)
+    requires
+        s.inv(), 0 <= a < threads(), 0 <= i < SLOTS, s.caps[a][i] == Some(c),
+        !is_waiting(s.states[a]),
+        is_spare(c.object) && new.badge != NEWS_BADGE && new == opened(c, new.badge)
+            || c.own && c.object is Endpoint && !is_lent(s.caps, c.object) && new == closed(c),
+    ensures
+        set_spec(s, a, i, Some(new)).inv(), c.object != new.object,
+        forall|u: int, j: int| 0 <= u < threads() && 0 <= j < SLOTS ==>
+            key_of(#[trigger] s.caps[u][j]) != Some(new.object),
+{
+    assert(caps_ok(s.caps[a]) && cap_ok(c));
+    assert forall|u: int, j: int| 0 <= u < threads() && 0 <= j < SLOTS && !(u == a && j == i)
+        implies coexist(Some(new), s.spaces[a], #[trigger] s.caps[u][j], s.spaces[u])
+            && key_of(s.caps[u][j]) != Some(new.object) by {
+        assert(caps_ok(s.caps[u]));
+        assert(coexist(s.caps[a][i], s.spaces[a], s.caps[u][j], s.spaces[u])
+            && coexist(s.caps[u][j], s.spaces[u], s.caps[a][i], s.spaces[a])) by {
+            reveal(all_compatible);
+        }
+        if c.object is Endpoint { assert(!is_copy(s.caps, u, j, c.object)); }
+    }
+    lemma_set_inv(s, a, i, Some(new));
 }
 
 proof fn lemma_split_inv(s: Abs, t: int, i: int, c: Cap, at: u64, j: int)
@@ -6925,6 +7170,45 @@ proof fn lemma_memory_call_inv(s: Abs, core: int, room: bool)
     }
 }
 
+proof fn lemma_convert_call_inv(s: Abs, core: int, room: bool)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Open { .. } | Request::Close { .. } => true,
+            _ => false,
+        },
+    ensures syscall_spec(s, core, room).inv(),
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]) && s.states[a] is Running);
+    lemma_result_inv(s, core, NO_CAPABILITY);
+    lemma_result_inv(s, core, IN_USE);
+    match request(s.regs[a]) {
+        Request::Open { slot, badge } => {
+            if let Some(c) = cap_at(s.caps[a], slot) {
+                assert(s.caps[a][slot as int] == Some(c));
+                if is_spare(c.object) && badge != NEWS_BADGE {
+                    let e = c.object->Range_first as int;
+                    let s1 = pending_spec(s, e, 0);
+                    lemma_pending_inv(s, e, 0);
+                    lemma_convert_inv(s1, a, slot as int, c, opened(c, badge));
+                    lemma_result_inv(set_spec(s1, a, slot as int, Some(opened(c, badge))), core, OK);
+                }
+            }
+        }
+        Request::Close { slot } => {
+            if let Some(c) = cap_at(s.caps[a], slot) {
+                assert(s.caps[a][slot as int] == Some(c));
+                if c.own && c.object is Endpoint && !is_lent(s.caps, c.object) {
+                    lemma_convert_inv(s, a, slot as int, c, closed(c));
+                    lemma_result_inv(set_spec(s, a, slot as int, Some(closed(c))), core, OK);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The calls about other threads.
 proof fn lemma_thread_call_inv(s: Abs, core: int, room: bool)
     requires
@@ -7070,6 +7354,9 @@ proof fn lemma_syscall_inv(s: Abs, core: int, room: bool)
         | Request::Stop { .. } | Request::Split { .. } | Request::Merge { .. }
         | Request::Furnish { .. } | Request::Strip { .. } => {
             lemma_thread_call_inv(s, core, room);
+        }
+        Request::Open { .. } | Request::Close { .. } => {
+            lemma_convert_call_inv(s, core, room);
         }
         Request::Exit => { lemma_end_inv(s, core, State::Inactive); }
         Request::Yield => { lemma_preempt_inv(result_spec(s, core, OK), core); }

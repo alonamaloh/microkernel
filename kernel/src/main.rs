@@ -13,7 +13,7 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kernel::context::Context;
-use kernel::ipc::{Cap, Caps, Endpoint, Event, Kernel, Object, Tables, Thread, CORES, SLOTS};
+use kernel::ipc::{Cap, Caps, Endpoint, Event, Kernel, Kind, Object, Tables, Thread, CORES, SLOTS};
 use kernel::lock::Lock;
 use kernel::space::Space;
 
@@ -59,6 +59,9 @@ const TO_PRODUCER: usize = 10;
 #[cfg(not(feature = "hostile"))]
 const TO_PARENT: usize = 11;
 
+/// The others are spare.
+const USED_ENDPOINTS: usize = 12;
+
 const DEVICES: &[usize] = &[KEYBOARD];
 
 /// The rights that are left out below.
@@ -101,7 +104,13 @@ fn free_memory(free: Free) -> Option<Cap> {
 }
 /// Control over so many threads, which have no program at boot.
 const fn spare_threads(first: usize, count: usize) -> Option<Cap> {
-    Some(Cap { object: Object::Threads { first, count }, grant: true, own: true, ..NOTHING })
+    let object = Object::Range { of: Kind::Threads, first, count };
+    Some(Cap { object, grant: true, own: true, ..NOTHING })
+}
+/// So many endpoints that nobody uses yet.
+const fn spare_endpoints(first: usize, count: usize) -> Option<Cap> {
+    let object = Object::Range { of: Kind::Endpoints, first, count };
+    Some(Cap { object, grant: true, own: true, ..NOTHING })
 }
 /// The kernel's messages, for the console server to print. The kernel writes
 /// them, so nobody else may.
@@ -210,6 +219,8 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
                 memory(free.start, 3, false),
                 #[cfg(feature = "hostile")]
                 memory(free.start + 3 * 4096, 4, false),
+                #[cfg(feature = "hostile")]
+                spare_endpoints(USED_ENDPOINTS, 2),
             ]),
             priority: 1,
         },
@@ -251,6 +262,7 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
                 reply(TO_PARENT),
                 spare_threads(PROGRAMS, threads - PROGRAMS),
                 free_memory(free),
+                spare_endpoints(USED_ENDPOINTS, threads - USED_ENDPOINTS),
             ]),
             priority: 1,
         },
@@ -295,7 +307,7 @@ fn number_of_threads(ram: u64) -> usize {
     use core::mem::size_of;
     let each = size_of::<Thread>() + size_of::<Endpoint>() + size_of::<Option<Space>>()
         + SLOTS * 2 * size_of::<usize>();
-    ((ram / FOR_TABLES) as usize / each).max(PROGRAMS + 2)
+    ((ram / FOR_TABLES) as usize / each).max(USED_ENDPOINTS + 2)
 }
 
 #[no_mangle]
@@ -336,13 +348,17 @@ extern "C" fn kmain() -> ! {
         }
         // The first two arguments: how many pages of memory a program has in slot 3,
         // and which. It needs that only to see where large pages fit. The third: how
-        // many threads it controls in slot 2.
+        // many threads it controls in slot 2. The fourth: how many endpoints it can make
+        // from what is in slot 4.
         if let Some(Cap { object: Object::Memory { frame, pages, .. }, .. }) = p.caps[3] {
             ctx.x[0] = pages;
             ctx.x[1] = frame / 4096;
         }
-        if let Some(Cap { object: Object::Threads { count, .. }, .. }) = p.caps[2] {
+        if let Some(Cap { object: Object::Range { count, .. }, .. }) = p.caps[2] {
             ctx.x[2] = count as u64;
+        }
+        if let Some(Cap { object: Object::Range { count, .. }, .. }) = p.caps[4] {
+            ctx.x[3] = count as u64;
         }
         let ok = k.start(t, ctx, t, p.caps, p.priority);
         assert!(ok, "program {t} has a page that somebody else has too");
