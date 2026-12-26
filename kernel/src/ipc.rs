@@ -71,6 +71,24 @@ pub struct Kernel {
     pub current: [Option<usize>; CORES],
 }
 
+/// Why a core entered the kernel.
+#[derive(Clone, Copy)]
+pub enum Event {
+    SystemCall,
+    Fault,
+    TimeUp,
+    Nothing,  // only look again at who should run
+}
+
+/// What a core must do after leaving the kernel's state.
+pub struct Next {
+    pub space: Option<usize>,      // continue in this address space, or else idle
+    pub changed: bool,             // is it a different thread from before?
+    pub interrupt: Option<usize>,  // a core that should look at who should run
+    pub stopped: Option<usize>,    // a thread that was stopped for a fault
+    pub finished: bool,            // no core has anything to run
+}
+
 // ---------------------------------------------------------------- 2. Spec
 
 /// The kernel as a specification sees it: no links, only sequences.
@@ -307,10 +325,33 @@ pub open spec fn schedule_spec(s: Abs, core: int) -> Abs {
 }
 
 /// The current thread ran for a while in user mode: its registers can now
-/// hold anything, but nothing else has changed. The entry code in boot.s is
-/// trusted to do exactly this.
+/// hold anything, but nothing else has changed.
 pub open spec fn user_ran(s: Abs, core: int, regs: Regs) -> Abs {
     Abs { regs: s.regs.update(s.current[core].unwrap() as int, regs), ..s }
+}
+
+/// ONE KERNEL ENTRY. All a core ever does to the kernel's state, in one step.
+/// `regs` are the registers with which its thread stopped running.
+pub open spec fn handle_spec(s: Abs, core: int, regs: Regs, event: Event) -> Abs {
+    let handled = if s.current[core] is None { s } else {
+        let s = user_ran(s, core, regs);
+        match event {
+            Event::SystemCall => syscall_spec(s, core),
+            Event::Fault => fault_spec(s, core),
+            Event::TimeUp => preempt_spec(s, core),
+            Event::Nothing => s,
+        }
+    };
+    schedule_spec(handled, core)
+}
+
+/// Is a ready thread more important than what `core` is doing?
+pub open spec fn outranked(s: Abs, core: int) -> bool {
+    match (top(s.ready, LEVELS as int), s.current[core]) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(p), Some(t)) => s.priorities[t as int] < p,
+    }
 }
 
 // ----------------------------------------------------------- 3. Invariant
@@ -460,6 +501,21 @@ pub proof fn theorem_highest_priority_runs(s: Abs, core: int, u: int)
         let t = s.ready[p][0];
         assert(s.ready[p].contains(t));
     }
+}
+
+/// The same for all cores together: unless `whom_to_interrupt` names a core, no
+/// ready thread has a higher priority than any running one.
+pub proof fn theorem_no_core_is_outranked(s: Abs, u: int, core: int)
+    requires
+        s.inv(), 0 <= core < CORES, 0 <= u < THREADS, s.states[u] == State::Ready,
+        !outranked(s, core),
+    ensures
+        s.current[core] is Some,
+        s.priorities[u] <= s.priorities[s.current[core].unwrap() as int],
+{
+    lemma_top(s.ready, LEVELS as int);
+    assert(s.priorities[u] < LEVELS);
+    assert(s.ready[s.priorities[u] as int].contains(u as usize));
 }
 
 /// Threads of equal priority take turns. If nobody with a higher priority is
@@ -812,6 +868,20 @@ pub fn set_state(ts: &mut [Thread; THREADS], t: usize, state: State)
     proof { reveal(Queue::wf); }
 }
 
+pub fn set_context(ts: &mut [Thread; THREADS], t: usize, ctx: Context)
+    requires t < THREADS,
+    ensures
+        only_thread_changed(old(ts)@, final(ts)@, t as int),
+        final(ts)@[t as int].ctx == ctx,
+        final(ts)@[t as int].state == old(ts)@[t as int].state,
+        final(ts)@[t as int].space == old(ts)@[t as int].space,
+        final(ts)@[t as int].caps == old(ts)@[t as int].caps,
+        final(ts)@[t as int].priority == old(ts)@[t as int].priority,
+{
+    ts[t].ctx = ctx;
+    proof { reveal(Queue::wf); }
+}
+
 pub fn set_message(ts: &mut [Thread; THREADS], t: usize, m: u64, badge: u64)
     requires t < THREADS,
     ensures
@@ -920,6 +990,133 @@ impl Kernel {
             forall|ts: Seq<Thread>| #[trigger] e.waiting.wf(ts),
     {
         Endpoint { waiting: Queue::empty(), receivers: false }
+    }
+
+    /// Do everything that one kernel entry does. Returns `None`, having changed
+    /// nothing, if the event makes no sense: that would be a bug in the
+    /// unverified code that called us.
+    pub fn handle(&mut self, core: usize, ctx: &mut Context, event: Event) -> (r: Option<Next>)
+        requires old(self).inv(), core < CORES,
+        ensures
+            final(self).inv(),
+            match r {
+                None => final(self)@ == old(self)@,
+                Some(next) => {
+                    let after = final(self)@;
+                    &&& after == handle_spec(old(self)@, core as int, old(ctx)@, event)
+                    &&& match after.current[core as int] {
+                        None => next.space is None,
+                        Some(t) => next.space == Some(after.spaces[t as int])
+                            && final(ctx)@ == after.regs[t as int] && user_mode(final(ctx)@),
+                    }
+                    &&& next.interrupt is None ==>
+                        forall|c: int| 0 <= c < CORES ==> !#[trigger] outranked(after, c)
+                    &&& next.finished ==>
+                        forall|c: int| 0 <= c < CORES ==> #[trigger] after.current[c] is None
+                },
+            },
+    {
+        let before = self.current[core];
+        let mut stopped = None;
+        match before {
+            Some(t) => {
+                if !ctx.is_user_mode() { return None; }
+                self.save(core, *ctx);
+                match event {
+                    Event::SystemCall => self.syscall(core),
+                    Event::Fault => {
+                        self.fault(core);
+                        stopped = Some(t);
+                    }
+                    Event::TimeUp => self.preempt(core),
+                    Event::Nothing => {}
+                }
+            }
+            None => {}
+        }
+        self.schedule(core);
+        let interrupt = self.whom_to_interrupt();
+        let finished = self.is_finished();
+        match self.current[core] {
+            Some(t) => {
+                assert(user_mode(self@.regs[t as int]));
+                *ctx = self.threads[t].ctx;
+                let changed = match before { Some(b) => b != t, None => true };
+                Some(Next {
+                    space: Some(self.threads[t].space), changed, interrupt, stopped, finished,
+                })
+            }
+            None => Some(Next { space: None, changed: true, interrupt, stopped, finished }),
+        }
+    }
+
+    /// The thread on `core` has been running, and left these registers.
+    fn save(&mut self, core: usize, ctx: Context)
+        requires
+            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+            user_mode(ctx@),
+        ensures
+            final(self).inv(),
+            final(self)@ == user_ran(old(self)@, core as int, ctx@),
+    {
+        let t = self.current[core].unwrap();
+        set_context(&mut self.threads, t, ctx);
+        assert(self@ =~= user_ran(old(self)@, core as int, ctx@));
+        proof { theorem_user_code_is_harmless(old(self)@, core as int, ctx@); }
+    }
+
+    /// A core whose thread is less important than a ready one, if any: the
+    /// one doing the least important thing.
+    fn whom_to_interrupt(&self) -> (r: Option<usize>)
+        requires self.inv(),
+        ensures match r {
+            None => forall|c: int| 0 <= c < CORES ==> !#[trigger] outranked(self@, c),
+            Some(c) => c < CORES && outranked(self@, c as int),
+        },
+    {
+        let Some(p) = self.top() else { return None; };
+        let mut victim: Option<usize> = None;
+        let mut lowest = p;  // the victim's priority; only lower ones qualify
+        let mut c = 0;
+        while c < CORES
+            invariant
+                self.inv(), c <= CORES, lowest <= p < LEVELS,
+                top(self@.ready, LEVELS as int) == Some(p as int),
+                match victim {
+                    None => lowest == p
+                        && forall|d: int| 0 <= d < c ==> !#[trigger] outranked(self@, d),
+                    Some(v) => v < CORES && outranked(self@, v as int),
+                },
+            decreases CORES - c,
+        {
+            match self.current[c] {
+                None => return Some(c),
+                Some(t) => {
+                    assert(self@.current[c as int] == Some(t));
+                    if self.threads[t].priority < lowest {
+                        lowest = self.threads[t].priority;
+                        victim = Some(c);
+                    }
+                }
+            }
+            c += 1;
+        }
+        victim
+    }
+
+    fn is_finished(&self) -> (r: bool)
+        ensures r ==> forall|c: int| 0 <= c < CORES ==> #[trigger] self@.current[c] is None,
+    {
+        let mut c = 0;
+        while c < CORES
+            invariant
+                c <= CORES, forall|d: int| 0 <= d < c ==> #[trigger] self@.current[d] is None,
+            decreases CORES - c,
+        {
+            if self.current[c].is_some() { return false; }
+            c += 1;
+        }
+        true
     }
 
     /// Make an inactive thread ready to run.

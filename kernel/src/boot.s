@@ -15,7 +15,7 @@ _start:                         // core 0 starts here, with the MMU off
     msr  cpacr_el1, xzr         // floating point is off, for user code too
     ldr  x0, =__stack0_top
     mov  sp, x0
-    msr  tpidr_el1, x0          // this core's private data: its kernel stack
+    msr  tpidr_el1, x0          // remember where its kernel stack starts
     ldr  x0, =__bss_start       // Rust expects zeroed statics
     ldr  x1, =__bss_end
 2:  cmp  x0, x1
@@ -125,9 +125,14 @@ empty_table:
 
 .section .text, "ax"
 
-// While user code runs, SP_EL1 points at its thread's Context (see context.rs
-// for the layout). Save everything there, then switch stacks.
+// While user code runs, this core's kernel stack is empty. The first thing any
+// exception does is to save the user's registers there, as a Context (see
+// context.rs for the layout). Only this core uses its stack, so no lock is
+// needed until the kernel looks at anything else.
+.equ CONTEXT_SIZE, 288
+
 .macro save_context
+    sub  sp, sp, #CONTEXT_SIZE
     stp  x0,  x1,  [sp, #0]
     stp  x2,  x3,  [sp, #16]
     stp  x4,  x5,  [sp, #32]
@@ -150,8 +155,7 @@ empty_table:
     stp  x0,  x1,  [sp, #256]
     mrs  x0, tpidr_el0
     str  x0,       [sp, #272]
-    mrs  x0, tpidr_el1          // switch to this core's empty kernel stack
-    mov  sp, x0
+    mov  x0, sp                 // first argument: the saved Context
 .endm
 
 // 16 entries of 128 bytes: 4 origins, times 4 kinds of exception.
@@ -164,14 +168,16 @@ vectors:
 
 // From user code, synchronous: a system call or a fault.
     save_context
-    mrs  x0, esr_el1            // why we are here
-    mrs  x1, far_el1            // and, for a memory fault, which address
-    b    handle_trap            // never returns: it ends in `resume`
+    mrs  x1, esr_el1            // why we are here
+    mrs  x2, far_el1            // and, for a memory fault, which address
+    bl   handle_trap
+    b    leave
     .balign 128
 
 // From user code, an interrupt.
     save_context
-    b    handle_interrupt       // never returns either
+    bl   handle_interrupt
+    b    leave
     .balign 128
 
 .rept 6                         // kinds we never turn on, and 32-bit code
@@ -189,12 +195,19 @@ unexpected:                     // the old stack may be the problem: switch
 5:  wfe
     b    5b
 
-// resume(x0 = the thread's Context, x1 = its TTBR0 value)
-.global resume
-resume:
-    msr  ttbr0_el1, x1          // low addresses are now this thread's
-    isb
-    mov  sp, x0                 // where the next exception will save
+// Start running user threads on this core. Never returns.
+.global run_threads
+run_threads:
+    mrs  x0, tpidr_el1          // empty the stack: nothing on it matters now
+    mov  sp, x0
+    sub  sp, sp, #CONTEXT_SIZE
+    mov  x0, sp
+    bl   first_thread           // fills in the Context
+    // continue into `leave`
+
+// Continue the user thread whose Context is on the stack. Its address space is
+// already in place.
+leave:
     ldr  x0,       [sp, #272]
     msr  tpidr_el0, x0
     ldp  x0,  x1,  [sp, #256]
@@ -217,4 +230,5 @@ resume:
     ldp  x26, x27, [sp, #208]
     ldp  x28, x29, [sp, #224]
     ldp  x0,  x1,  [sp, #0]     // last: we were using these
+    add  sp, sp, #CONTEXT_SIZE  // the stack is empty again
     eret

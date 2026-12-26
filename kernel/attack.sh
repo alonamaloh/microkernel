@@ -3,28 +3,37 @@
 # attacks are stopped and promises kept. Takes about 15 seconds.
 #   ./attack.sh        on the Mac's own cores (hvf)
 #   ./attack.sh tcg    emulated
+#   ./attack.sh hvf 20 run every test 20 times: concurrency bugs are rare
 # This tests the unverified parts, so it skips the proofs: use ./check.sh too.
 cd "$(dirname "$0")"
 bin=$(rustup run 1.100.1 rustc --print sysroot)/bin
 PATH="$bin:$PATH" cargo build -q --features hostile --target-dir target/hostile || exit 1
 
-export accel="${1:-hvf}" kernel=target/hostile/aarch64-unknown-none-softfloat/debug/kernel
+export accel="${1:-hvf}" times="${2:-1}" kernel=target/hostile/aarch64-unknown-none-softfloat/debug/kernel
 run() {
+    for ((i = 0; i < times; i++)); do run_once "$@" || return; done
+    echo "ok      $1 $2: $3"
+}
+run_once() {
     kind=$1 number=$2 name=$3
     output=$(perl -e 'alarm 40; exec @ARGV' ./boot.sh "$accel" "$kernel" \
         -device loader,addr=0x49000000,data="$number",data-len=8 </dev/null 2>&1)
     ok=no
-    if grep -q 'stopping thread 0' <<<"$output" && grep -q 'powering off' <<<"$output"; then
+    # Two threads must have been stopped: the hostile one and the busy one.
+    if [ "$(grep -c 'stops its thread' <<<"$output")" = 2 ] && grep -q 'powering off' <<<"$output"; then
         case $kind in
             attack) grep -q 'test:' <<<"$output" || ok=yes ;;
             promise) grep -q 'test: passed' <<<"$output" && ok=yes ;;
         esac
+        # The 20000 calls involve two programs, so both cores should be busy.
+        if [ "$number" = 18 ] &&
+            ! grep -qE 'core 0 entered the kernel [0-9]{4,} times, core 1 [0-9]{4,} times' <<<"$output"
+        then ok=no; fi
     fi
-    if [ $ok = yes ]; then echo "ok      $kind $number: $name"
-    else printf 'FAILED  %s %s: %s\n%s\n' "$kind" "$number" "$name" "$output"; exit 1; fi
+    [ $ok = yes ] || { printf 'FAILED  %s %s: %s\n%s\n' "$kind" "$number" "$name" "$output"; return 1; }
 }
-export -f run
-xargs -P 3 -L 1 bash -c 'run "$@"' _ <<'TESTS' && echo "all hostile tests passed"
+export -f run run_once
+xargs -P 3 -L 1 bash -c 'run "$@" || exit 1' _ <<'TESTS' && echo "all hostile tests passed"
 attack 1 "read kernel memory"
 attack 2 "write its own code"
 attack 3 "use the serial port directly"
@@ -42,6 +51,6 @@ promise 14 "registers survive system calls"
 promise 15 "registers survive interrupts"
 promise 16 "result codes are right"
 promise 17 "yield works"
-promise 18 "20000 calls get the right reply"
+promise 18 "20000 calls get the right reply, using both cores"
 promise 19 "calls need both capabilities"
 TESTS

@@ -3,7 +3,7 @@
 
 use core::arch::{asm, global_asm};
 use core::fmt;
-use kernel::context::Context;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 global_asm!(include_str!("boot.s"));
 #[cfg(not(feature = "hostile"))]
@@ -30,20 +30,24 @@ impl fmt::Write for Console {
     }
 }
 
-#[macro_export]
-macro_rules! print {
-    ($($arg:tt)*) => {{
-        use core::fmt::Write;
-        let _ = write!($crate::machine::Console, $($arg)*);
-    }};
+/// Print one line. Cores take turns, but do not wait forever: a core that
+/// failed while printing must not silence the other.
+pub fn print_line(line: fmt::Arguments) {
+    use fmt::Write;
+    static PRINTING: AtomicBool = AtomicBool::new(false);
+    for _ in 0..10_000_000 {
+        if !PRINTING.swap(true, Ordering::Acquire) {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let _ = writeln!(Console, "{line}");
+    PRINTING.store(false, Ordering::Release);
 }
 
 #[macro_export]
 macro_rules! println {
-    ($($arg:tt)*) => {{
-        use core::fmt::Write;
-        let _ = writeln!($crate::machine::Console, $($arg)*);
-    }};
+    ($($arg:tt)*) => { $crate::machine::print_line(format_args!($($arg)*)) };
 }
 
 /// Call the firmware (PSCI), which QEMU implements itself.
@@ -129,18 +133,20 @@ pub unsafe fn use_kernel_tables(root: u64) {
     use_kernel_tables(root);
 }
 
-/// Use other tables for low addresses, and forget old translations.
-/// `None` means that no low address is valid.
+/// Use other tables for low addresses. `None` means that no low address is
+/// valid. The kernel itself never uses low addresses, so this cannot hurt it.
+/// Cached translations can stay: they are marked with their address space.
 pub fn set_low_tables(ttbr0: Option<u64>) {
     extern "C" {
         static empty_table: u8;
     }
     let ttbr0 = ttbr0.unwrap_or(&raw const empty_table as u64 - HIGH);
-    // The kernel itself never uses low addresses, so this cannot hurt it.
-    unsafe {
-        asm!("dsb ish", "msr ttbr0_el1, {}", "isb",
-             "tlbi vmalle1", "dsb nsh", "isb", in(reg) ttbr0);
-    }
+    unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) ttbr0) };
+}
+
+/// Forget all cached translations on this core.
+pub fn flush_translations() {
+    unsafe { asm!("dsb ish", "tlbi vmalle1", "dsb nsh", "isb") };
 }
 
 /// The interrupt controller (a GICv3), as physical address ranges: one part
@@ -150,6 +156,8 @@ pub const GIC_PER_CORE: (u64, u64) = (0x080a_0000, 0x080e_0000);
 
 /// The interrupt number of each core's own ("virtual") timer.
 const TIMER: u64 = 27;
+/// The interrupt one core sends another (numbers 0 to 15 are for this).
+const RESCHEDULE: u64 = 0;
 const TIME_SLICE_MS: u64 = 10;
 
 fn device_write(physical: u64, value: u32) {
@@ -162,19 +170,25 @@ fn device_read(physical: u64) -> u32 {
     v
 }
 
-/// Let this core receive timer interrupts. Interrupts stay off inside the
-/// kernel; they arrive only while user code runs.
-pub fn set_up_timer() {
-    // Shared part: route by core (bit 4), and enable normal interrupts (bit 1).
+/// Set up the part of the interrupt controller that all cores share: route by
+/// core (bit 4), and enable normal interrupts (bit 1).
+pub fn set_up_shared_interrupts() {
     device_write(GIC_SHARED.0, 0x12);
-    // This core's part: wake it, then enable the timer's interrupt.
+}
+
+/// Let this core receive interrupts from its timer and from other cores. They
+/// stay off inside the kernel, and arrive only while user code runs.
+pub fn set_up_interrupts() {
+    // Wake this core's part, then enable the two interrupts.
     let mine = GIC_PER_CORE.0 + core_id() * 0x2_0000;
     device_write(mine + 0x14, device_read(mine + 0x14) & !2);
     while device_read(mine + 0x14) & 4 != 0 {}
     let private = mine + 0x1_0000;
-    device_write(private + 0x80, 1 << TIMER); // a normal interrupt
+    let both = 1 << TIMER | 1 << RESCHEDULE;
+    device_write(private + 0x80, both); // normal interrupts
     device_write(private + 0x400 + (TIMER & !3), 0x8080_8080); // middle priority
-    device_write(private + 0x100, 1 << TIMER); // enable
+    device_write(private + 0x400 + (RESCHEDULE & !3), 0x8080_8080);
+    device_write(private + 0x100, both); // enable
     unsafe {
         asm!("msr icc_sre_el1, {on}", "isb", // use the registers below
              "msr icc_pmr_el1, {all}",       // accept every priority
@@ -182,7 +196,6 @@ pub fn set_up_timer() {
              "msr cntkctl_el1, xzr",         // user code may not touch the timer
              "isb", on = in(reg) 1u64, all = in(reg) 0xffu64);
     }
-    start_time_slice();
 }
 
 /// Interrupt this core one time slice from now.
@@ -194,32 +207,51 @@ pub fn start_time_slice() {
     }
 }
 
-/// Which interrupt is this? Returns whether it was the timer, and starts the
-/// next time slice if so.
-pub fn acknowledge_interrupt() -> bool {
-    let id: u64;
-    unsafe { asm!("mrs {}, icc_iar1_el1", "dsb sy", out(reg) id) };
-    if id >= 1020 {
-        return false; // it went away before we looked
-    }
-    if id != TIMER {
-        panic!("unexpected interrupt {id}");
-    }
-    start_time_slice(); // also withdraws the current request
-    unsafe { asm!("msr icc_eoir1_el1, {}", "isb", in(reg) id) };
-    true
+pub fn stop_timer() {
+    unsafe { asm!("msr cntv_ctl_el0, xzr", "isb") };
 }
 
-/// Leave the kernel and continue a user thread.
-///
-/// # Safety
-/// `ctx` must be the context of this core's current thread, and stay in place
-/// while it runs: the next exception saves the thread's registers there.
-pub unsafe fn resume(ctx: *mut Context, ttbr0: u64) -> ! {
+/// Make another core enter the kernel, to look at who should run.
+pub fn interrupt_core(core: usize) {
+    let request = RESCHEDULE << 24 | 1 << core;
+    unsafe { asm!("dsb ish", "msr icc_sgi1r_el1, {}", "isb", in(reg) request) };
+}
+
+/// Sleep until there is an interrupt. It stays pending, because interrupts are
+/// off inside the kernel: `acknowledge_interrupt` then says what it is.
+pub fn wait_for_interrupt() {
+    unsafe { asm!("dsb sy", "wfi") };
+}
+
+pub enum Interrupt {
+    Timer,
+    Reschedule,
+    None,
+}
+
+/// Which interrupt is this? If it is the timer, start the next time slice.
+pub fn acknowledge_interrupt() -> Interrupt {
+    let id: u64;
+    unsafe { asm!("mrs {}, icc_iar1_el1", "dsb sy", out(reg) id) };
+    let interrupt = match id {
+        1020.. => return Interrupt::None, // it went away before we looked
+        TIMER => {
+            start_time_slice(); // also withdraws the current request
+            Interrupt::Timer
+        }
+        RESCHEDULE => Interrupt::Reschedule,
+        _ => panic!("unexpected interrupt {id}"),
+    };
+    unsafe { asm!("msr icc_eoir1_el1, {}", "isb", in(reg) id) };
+    interrupt
+}
+
+/// Let this core run user threads from now on.
+pub fn run_threads() -> ! {
     extern "C" {
-        fn resume(ctx: *mut Context, ttbr0: u64) -> !;
+        fn run_threads() -> !;
     }
-    resume(ctx, ttbr0)
+    unsafe { run_threads() }
 }
 
 #[derive(Clone, Copy)]

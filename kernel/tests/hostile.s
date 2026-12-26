@@ -78,7 +78,7 @@ use_serial_port:
     str  w0, [x0]
     b    failed
 jump_into_kernel:
-    ldr  x0, =resume
+    ldr  x0, =run_threads
     br   x0
 change_vectors:
     msr  vbar_el1, x0

@@ -1,0 +1,98 @@
+//! The kernel lock. All kernel state sits behind it, and `enter` is the only
+//! way in: one kernel entry is one step of the specification, whatever the
+//! other cores are doing.
+
+use crate::context::*;
+use crate::ipc::*;
+use vstd::atomic_ghost::*;
+use vstd::cell::pcell::{PCell, PointsTo};
+#[allow(unused_imports)] // only proofs use it
+use vstd::modes::*;
+use vstd::prelude::*;
+
+verus! {
+
+struct_with_invariants! {
+    /// `state` can be touched only with its permission, of which there is just
+    /// one. While nobody holds the lock, the permission is stored in `held`.
+    pub struct Lock {
+        state: PCell<Kernel>,
+        held: AtomicBool<_, Option<PointsTo<Kernel>>, _>,
+    }
+
+    pub closed spec fn wf(&self) -> bool {
+        invariant on held with (state) is (held: bool, permission: Option<PointsTo<Kernel>>) {
+            match permission {
+                None => held,
+                Some(p) => !held && p.id() == state.id() && p.value().inv(),
+            }
+        }
+    }
+}
+
+impl Lock {
+    pub fn new(k: Kernel) -> (lock: Lock)
+        requires k.inv(),
+        ensures lock.wf(),
+    {
+        let (state, Tracked(permission)) = PCell::new(k);
+        let held = AtomicBool::new(Ghost(state), false, Tracked(Some(permission)));
+        Lock { state, held }
+    }
+
+    /// Wait until nobody holds the lock, and take it.
+    #[verifier::exec_allows_no_decreases_clause]
+    fn acquire(&self) -> (permission: Tracked<PointsTo<Kernel>>)
+        requires self.wf(),
+        ensures permission@.id() == self.state.id(), permission@.value().inv(),
+    {
+        loop
+            invariant self.wf(),
+        {
+            let tracked mut taken: Option<PointsTo<Kernel>> = None;
+            let result = atomic_with_ghost!(
+                &self.held => compare_exchange(false, true);
+                returning result;
+                ghost permission => {
+                    if result is Ok {
+                        tracked_swap(&mut permission, &mut taken);
+                    }
+                }
+            );
+            if result.is_ok() {
+                return Tracked(taken.tracked_unwrap());
+            }
+        }
+    }
+
+    /// Give the lock back, with the kernel's invariant restored.
+    fn release(&self, permission: Tracked<PointsTo<Kernel>>)
+        requires
+            self.wf(),
+            permission@.id() == self.state.id(), permission@.value().inv(),
+    {
+        let Tracked(permission) = permission;
+        atomic_with_ghost!(
+            &self.held => store(false);
+            ghost stored => {
+                stored = Some(permission);
+            }
+        );
+    }
+
+    /// Handle one event on `core`, whose user registers were `ctx`. Afterwards
+    /// `ctx` holds the registers of the thread to continue. See
+    /// `Kernel::handle` for exactly what this does.
+    pub fn enter(&self, core: usize, ctx: &mut Context, event: Event) -> (r: Option<Next>)
+        requires self.wf(), core < CORES,
+        ensures r is Some && r.unwrap().space is Some ==> user_mode(final(ctx)@),
+    {
+        let Tracked(mut permission) = self.acquire();
+        let k = self.state.borrow_mut(Tracked(&mut permission));
+        let r = k.handle(core, ctx, event);
+        self.release(Tracked(permission));
+        r
+    }
+}
+
+} // verus!

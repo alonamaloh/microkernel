@@ -88,6 +88,12 @@ impl Context {
         Context { x: [0; 31], sp: 0, pc, pstate: 0x340, tls: 0 }
     }
 
+    pub fn is_user_mode(&self) -> (b: bool)
+        ensures b == user_mode(self@),
+    {
+        self.pstate & 0x9f == 0
+    }
+
     pub fn request(&self) -> (r: Request)
         ensures r == request(self@),
     {

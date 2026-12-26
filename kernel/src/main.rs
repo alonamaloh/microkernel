@@ -10,24 +10,19 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::context::Context;
-use kernel::ipc::{Cap, Caps, Kernel};
+use kernel::ipc::{Cap, Caps, Event, Kernel, CORES};
+use kernel::lock::Lock;
 
-static SECOND_CORE_IS_UP: AtomicBool = AtomicBool::new(false);
-static TICKS: AtomicU64 = AtomicU64::new(0);
+static CORE_1_IS_UP: AtomicBool = AtomicBool::new(false);
 
-/// The kernel's state. Only core 0 runs threads for now, and it cannot be
-/// interrupted inside the kernel, so nothing else can touch this. The kernel
-/// lock belongs in `kernel_state` as soon as core 1 runs threads too.
-struct Global(UnsafeCell<MaybeUninit<Kernel>>);
+/// How often each core entered the kernel.
+static ENTRIES: [AtomicU64; CORES] = [const { AtomicU64::new(0) }; CORES];
+
+/// The kernel's state, behind its lock.
+struct Global(UnsafeCell<MaybeUninit<Lock>>);
+// Safe because `kmain` writes it once, before any core reads it.
 unsafe impl Sync for Global {}
 static KERNEL: Global = Global(UnsafeCell::new(MaybeUninit::uninit()));
-
-/// # Safety
-/// Drop the previous reference first, and call it only after `kmain` has
-/// stored a `Kernel`.
-unsafe fn kernel_state() -> &'static mut Kernel {
-    (*KERNEL.0.get()).assume_init_mut()
-}
 
 const SENDER: usize = 0;
 const CONSOLE: usize = 1;
@@ -62,13 +57,14 @@ extern "C" fn kmain() -> ! {
     unsafe { machine::use_kernel_tables(mmu::root_address(spaces.kernel)) };
     println!("kernel: core 0 running at EL{}, on verified page tables", machine::exception_level());
     mmu::compare_with_hardware(&spaces);
-    start_core_1(&spaces);
+    machine::set_up_shared_interrupts();
 
     let mut k = Kernel::new();
     // Servers run ahead of their clients, so that they answer at once. The busy
     // program gets whatever time is left, even though it starts first.
     let main = Context::starting_at(mmu::USER_CODE);
-    k.start(BUSY, main, spaces.busy, BUSY_CAPS, 0);
+    let busy_caps = if cfg!(feature = "hostile") { [None; 4] } else { BUSY_CAPS };
+    k.start(BUSY, main, spaces.busy, busy_caps, 0);
     #[cfg(not(feature = "hostile"))]
     k.start(SENDER, main, spaces.sender, SENDER_CAPS, 1);
     #[cfg(feature = "hostile")]
@@ -82,10 +78,11 @@ extern "C" fn kmain() -> ! {
     }
     k.start(SQUARE, main, spaces.square, SQUARE_CAPS, 2);
     k.start(CONSOLE, main, spaces.console, CONSOLE_CAPS, 3);
-    unsafe { (*KERNEL.0.get()).write(k) };
-    println!("kernel: starting user programs");
-    machine::set_up_timer();
-    run_next(0)
+    unsafe { (*KERNEL.0.get()).write(Lock::new(k)) };
+    println!("kernel: starting user programs on {CORES} cores");
+    start_core_1(&spaces);
+    machine::set_up_interrupts();
+    machine::run_threads()
 }
 
 fn start_core_1(spaces: &mmu::Spaces) {
@@ -93,67 +90,93 @@ fn start_core_1(spaces: &mmu::Spaces) {
     if r != 0 {
         panic!("could not start core 1 (error {r})");
     }
-    while !SECOND_CORE_IS_UP.load(Ordering::Acquire) {
+    while !CORE_1_IS_UP.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
 }
 
 #[no_mangle]
 extern "C" fn secondary_main() -> ! {
-    // Core 0 stays quiet until the flag is set, so the two never print at once.
-    println!("kernel: core {} running too, idle for now", machine::core_id());
-    SECOND_CORE_IS_UP.store(true, Ordering::Release);
-    machine::sleep()
+    machine::set_up_interrupts();
+    CORE_1_IS_UP.store(true, Ordering::Release);
+    machine::run_threads()
 }
 
-/// Called by boot.s with the current thread's registers already saved.
+/// Called by boot.s for each core's first thread. Fills in `ctx`.
 #[no_mangle]
-extern "C" fn handle_trap(cause: u64, address: u64) -> ! {
+extern "C" fn first_thread(ctx: &mut MaybeUninit<Context>) {
+    enter(ctx.write(Context::starting_at(0)), Event::Nothing);
+}
+
+/// Called by boot.s for a system call or a fault in user code, whose registers
+/// are in `ctx`. On return, boot.s continues with whatever is in `ctx` then.
+#[no_mangle]
+extern "C" fn handle_trap(ctx: &mut Context, cause: u64, address: u64) {
     const SYSTEM_CALL: u64 = 0x15;
-    let core = machine::core_id() as usize;
-    let k = unsafe { kernel_state() };
     if cause >> 26 == SYSTEM_CALL {
-        k.syscall(core);
+        enter(ctx, Event::SystemCall);
+        return;
+    }
+    let core = machine::core_id();
+    let pc = ctx.pc;
+    if matches!(cause >> 26, 0x20 | 0x24) {
+        println!("kernel: core {core} stops its thread for an illegal access to {address:#x} \
+                  (at {pc:#x}, cause {cause:#x})");
     } else {
-        let t = k.current[core].unwrap();
-        let pc = k.threads[t].ctx.pc;
-        print!("kernel: stopping thread {t} for an illegal operation at {pc:#x} (cause {cause:#x}");
-        if matches!(cause >> 26, 0x20 | 0x24) {
-            print!(", address {address:#x}"); // only memory faults have one
-        }
-        println!(")");
-        k.fault(core);
+        println!("kernel: core {core} stops its thread for an illegal operation \
+                  (at {pc:#x}, cause {cause:#x})");
     }
-    run_next(core)
+    enter(ctx, Event::Fault);
 }
 
-/// Called by boot.s when an interrupt stopped the current thread, whose
-/// registers are already saved.
+/// Called by boot.s for an interrupt in user code, in the same way.
 #[no_mangle]
-extern "C" fn handle_interrupt() -> ! {
-    let core = machine::core_id() as usize;
-    if machine::acknowledge_interrupt() {
-        TICKS.fetch_add(1, Ordering::Relaxed);
-        unsafe { kernel_state() }.preempt(core);
-    }
-    run_next(core)
+extern "C" fn handle_interrupt(ctx: &mut Context) {
+    enter(ctx, which_event());
 }
 
-/// Let the most important thread that is ready continue.
-fn run_next(core: usize) -> ! {
-    let k = unsafe { kernel_state() };
-    let before = k.current[core];
-    k.schedule(core);
-    if k.current[core] != before {
-        machine::start_time_slice(); // whoever is next gets a full one
+fn which_event() -> Event {
+    match machine::acknowledge_interrupt() {
+        machine::Interrupt::Timer => Event::TimeUp,
+        machine::Interrupt::Reschedule | machine::Interrupt::None => Event::Nothing,
     }
-    let Some(t) = k.current[core] else {
-        println!("kernel: no thread can run after {} timer interrupts; powering off",
-                 TICKS.load(Ordering::Relaxed));
-        machine::power_off()
-    };
-    let thread = &mut k.threads[t];
-    unsafe { machine::resume(&mut thread.ctx, mmu::ttbr0(thread.space)) }
+}
+
+/// Have the verified kernel handle an event, and do what it says. Returns when
+/// this core has a thread to run, with its registers in `ctx`.
+fn enter(ctx: &mut Context, mut event: Event) {
+    let lock = unsafe { (*KERNEL.0.get()).assume_init_ref() };
+    let core = machine::core_id() as usize;
+    assert!(core < CORES);
+    loop {
+        ENTRIES[core].fetch_add(1, Ordering::Relaxed);
+        let next = lock.enter(core, ctx, event).expect("event without a thread");
+        if let Some(other) = next.interrupt {
+            machine::interrupt_core(other);
+        }
+        if let Some(space) = next.space {
+            machine::set_low_tables(Some(mmu::ttbr0(space)));
+            if next.changed {
+                machine::start_time_slice(); // whoever is next gets a full one
+            }
+            return;
+        }
+        machine::set_low_tables(None);
+        machine::stop_timer();
+        if next.finished {
+            finish();
+        }
+        machine::wait_for_interrupt();
+        event = which_event();
+    }
+}
+
+/// No thread can run, on any core.
+fn finish() -> ! {
+    let [a, b] = [0, 1].map(|core: usize| ENTRIES[core].load(Ordering::Relaxed));
+    println!("kernel: no thread can run; powering off (core 0 entered the kernel {a} times, \
+              core 1 {b} times)");
+    machine::power_off()
 }
 
 #[panic_handler]

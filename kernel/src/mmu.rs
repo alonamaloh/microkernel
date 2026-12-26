@@ -146,6 +146,7 @@ pub fn compare_with_hardware(s: &Spaces) {
     for space in [s.kernel, s.test, s.sender, s.console, s.busy, s.square] {
         if space != s.kernel {
             machine::set_low_tables(Some(ttbr0(space)));
+            machine::flush_translations();
         }
         // Every page around the kernel, the serial port and the user pages...
         for start in [0u64, 0x0800_0000, 0x0900_0000 - 0x4000, 0x4010_0000, 0x12_3456_0000, 0x7f_fff0_0000] {
@@ -167,5 +168,6 @@ pub fn compare_with_hardware(s: &Spaces) {
         }
     }
     machine::set_low_tables(None);
+    machine::flush_translations();
     println!("kernel: MMU agrees with our specification on {asked} questions ({mapped} allowed)");
 }
