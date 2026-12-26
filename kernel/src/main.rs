@@ -4,12 +4,13 @@
 #![no_main]
 
 mod image;
+mod log;
 mod machine;
 mod mmu;
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kernel::context::Context;
 use kernel::ipc::{Cap, Caps, Event, Kernel, Object, CORES, ENDPOINTS, SLOTS};
 use kernel::lock::Lock;
@@ -20,6 +21,14 @@ static CORE_1_IS_UP: AtomicBool = AtomicBool::new(false);
 
 /// How often each core entered the kernel.
 static ENTRIES: [AtomicU64; CORES] = [const { AtomicU64::new(0) }; CORES];
+
+/// The address space that each core is running, and the console server's.
+static RUNNING: [AtomicUsize; CORES] = [const { AtomicUsize::new(0) }; CORES];
+static CONSOLE_SPACE: AtomicUsize = AtomicUsize::new(0);
+
+fn is_running_console(core: u64) -> bool {
+    RUNNING[core as usize].load(Ordering::Relaxed) == CONSOLE_SPACE.load(Ordering::Relaxed)
+}
 
 /// The kernel's state, behind its lock.
 struct Global(UnsafeCell<MaybeUninit<Lock>>);
@@ -82,6 +91,12 @@ const fn page(address: u64, live: bool) -> Option<Cap> {
     let object = Object::Memory { frame: address, live };
     Some(Cap { object, send: true, receive: true, grant: true, own: true, ..NOTHING })
 }
+/// The kernel's messages, for the console server to print. The kernel writes
+/// them, so nobody else may.
+fn kernel_log() -> Option<Cap> {
+    let object = Object::Memory { frame: log::physical_address(), live: true };
+    Some(Cap { object, receive: true, ..NOTHING })
+}
 /// A page that nobody ever writes to.
 #[cfg(feature = "hostile")]
 const fn constant_page(address: u64) -> Option<Cap> {
@@ -124,6 +139,7 @@ fn programs() -> [Program; PROGRAMS] {
                 page(free_page!(), false),
                 page(free_page!(), false),
                 page(free_page!(), false),
+                kernel_log(),
             ]),
             priority: 3,
         },
@@ -232,6 +248,7 @@ extern "C" fn kmain() -> ! {
     println!("kernel: core 0 running at EL{}, on verified page tables", machine::exception_level());
     mmu::compare_with_hardware(&spaces);
     machine::set_up_shared_interrupts();
+    CONSOLE_SPACE.store(spaces.users[0], Ordering::Relaxed); // it is the first program
 
     let tables = unsafe { mmu::take_tables() };
     let mut k = Kernel::new(DEVICES, tables, spaces.nobody);
@@ -288,12 +305,14 @@ extern "C" fn handle_trap(ctx: &mut Context, cause: u64, address: u64) {
     }
     let core = machine::core_id();
     let pc = ctx.pc;
+    // If the console server is what failed, then it cannot print this.
+    let print = if is_running_console(core) { machine::print_line } else { log::write_line };
     if matches!(cause >> 26, 0x20 | 0x24) {
-        println!("kernel: core {core} stops its thread for an illegal access to {address:#x} \
-                  (at {pc:#x}, cause {cause:#x})");
+        print(format_args!("kernel: core {core} stops its thread for an illegal access to \
+                            {address:#x} (at {pc:#x}, cause {cause:#x})"));
     } else {
-        println!("kernel: core {core} stops its thread for an illegal operation \
-                  (at {pc:#x}, cause {cause:#x})");
+        print(format_args!("kernel: core {core} stops its thread for an illegal operation \
+                            (at {pc:#x}, cause {cause:#x})"));
     }
     enter(ctx, Event::Fault);
 }
@@ -318,6 +337,7 @@ fn enter(ctx: &mut Context, mut event: Event) {
     let lock = unsafe { (*KERNEL.0.get()).assume_init_ref() };
     let core = machine::core_id() as usize;
     assert!(core < CORES);
+    let mut changed = false;
     loop {
         ENTRIES[core].fetch_add(1, Ordering::Relaxed);
         let next = lock.enter(core, ctx, event, machine::update_mmu).expect("event without a thread");
@@ -327,9 +347,19 @@ fn enter(ctx: &mut Context, mut event: Event) {
         if next.rearm == Some(KEYBOARD) {
             machine::allow_serial_interrupt();
         }
+        changed |= next.changed;
+        if let Some(space) = next.space {
+            RUNNING[core].store(space, Ordering::Relaxed);
+        }
+        if log::has_news() {
+            // Tell the console server, as if a device had interrupted. If this
+            // core has a thread now, its registers are already in `ctx`.
+            event = Event::Interrupt { endpoint: TO_CONSOLE };
+            continue;
+        }
         if let Some(space) = next.space {
             machine::set_low_tables(Some(mmu::ttbr0(space)));
-            if next.changed {
+            if changed {
                 machine::start_time_slice(); // whoever is next gets a full one
             }
             return;

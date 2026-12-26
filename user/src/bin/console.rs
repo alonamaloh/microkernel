@@ -10,11 +10,17 @@
 #![no_std]
 #![no_main]
 
-use user::{serial_port, stop, Page, Receiver, Sender, PAGE_SIZE};
+use core::sync::atomic::Ordering::SeqCst;
+use user::{serial_port, stop, LiveView, Page, Receiver, Sender, NEWS, PAGE_SIZE};
 
 const CLIENTS: Receiver = Receiver(0);
 const REPLY: Sender = Sender(1); // to whoever wants to use its page
 const MAX_BADGE: usize = 4;
+
+/// The kernel's messages: see kernel/src/log.rs. We print them as client 0.
+const KERNEL_LOG: Page = Page(6);
+const KERNEL: usize = 0;
+const DEVICE_BIT: u64 = 1 << 63;
 
 /// The page that we lend to a client.
 fn page_for(client: usize) -> Page {
@@ -47,8 +53,10 @@ impl Screen {
             }
             self.last_client = client;
             if self.at_line_start {
-                for b in [b'[', b'0' + client as u8, b']', b' '] {
-                    put(b);
+                if client != KERNEL {
+                    for b in [b'[', b'0' + client as u8, b']', b' '] {
+                        put(b);
+                    }
                 }
             }
             put(byte);
@@ -72,6 +80,18 @@ fn print_page(screen: &mut Screen, client: usize, length: usize) {
         screen.print(client, text[..length.min(PAGE_SIZE)].iter().copied());
     }
     let _ = REPLY.try_send_with(0, page.lend_to_write());
+}
+
+/// Print what the kernel has written since we last looked, starting with word
+/// number `printed`.
+fn print_kernel_log(screen: &mut Screen, log: &LiveView, printed: &mut u64) {
+    let first = 16;
+    let words = log.len() as u64 - first;
+    while *printed != log[0].load(SeqCst) {
+        let word = log[(first + *printed % words) as usize].load(SeqCst);
+        screen.print(KERNEL, word.to_le_bytes().into_iter().filter(|&byte| byte != 0));
+        *printed += 1;
+    }
 }
 
 /// Change registers that we do not need. If the kernel mixed up ours and a
@@ -101,12 +121,24 @@ fn dirty_registers() {
 #[no_mangle]
 extern "C" fn main() -> ! {
     let mut screen = Screen { at_line_start: true, last_client: 0 };
+    let log = KERNEL_LOG.live(1, false).unwrap();
+    let mut printed = 0;
     let mut texts = [Text { bytes: [0; 128], length: 0 }; MAX_BADGE + 1];
     loop {
         dirty_registers();
 
         let Ok(message) = CLIENTS.receive_into(REPLY) else { stop() };
+        if message.badge == NEWS {
+            // Clients can signal us too, but have no reason to.
+            if message.value & DEVICE_BIT != 0 {
+                print_kernel_log(&mut screen, &log, &mut printed);
+            }
+            continue;
+        }
         let client = message.badge as usize;
+        if client == KERNEL || client > MAX_BADGE {
+            continue; // the boot table gives nobody such a badge
+        }
         if message.gift {
             print_page(&mut screen, client, message.value as usize);
             continue;

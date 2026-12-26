@@ -68,6 +68,8 @@ fn map_kernel(t: &mut PageTables, root: usize) -> Result<(), MapError> {
     for (bottom, top) in l.stacks {
         t.map_identity(root, bottom, top, DATA)?;
     }
+    let log = crate::log::physical_address();
+    t.map_identity(root, log, log + 4096, DATA)?;
     let uart = (machine::UART, machine::UART + 4096);
     for (start, end) in [uart, machine::GIC_SHARED, machine::GIC_PER_CORE] {
         t.map_identity(root, start, end, DEVICE)?;

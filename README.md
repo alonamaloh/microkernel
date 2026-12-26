@@ -56,7 +56,7 @@ through a wake-up, if both use this library. If one side does not, the other may
 receive nonsense, but it never goes out of bounds.
 
 Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `mmu.rs`,
-`image.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
+`image.rs`, `log.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
 
 ## User programs
 
