@@ -15,7 +15,7 @@ case "$accel" in
 esac
 [ -f "$kernel" ] || { echo "no kernel built yet: use ./run.sh" >&2; exit 1; }
 if [ "$kernel" = "$default" ] &&
-    [ -n "$(find src kernel.ld Cargo.toml .cargo -newer "$kernel" -type f)" ]; then
+    [ -n "$(find src kernel.ld Cargo.toml .cargo ../user/src ../user/user.ld -newer "$kernel" -type f)" ]; then
     echo "note: sources have changed since this kernel was built" >&2
 fi
 exec qemu-system-aarch64 -machine virt,gic-version=3 -accel "$accel" -cpu "$cpu" \

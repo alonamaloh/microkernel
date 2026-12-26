@@ -1,11 +1,12 @@
 #!/bin/bash
-# Boot the kernel once per hostile program in tests/hostile.s, and check that
+# Boot the kernel once per hostile program in ../user/src/hostile.s, and check that
 # attacks are stopped and promises kept. Takes about 15 seconds.
 #   ./attack.sh        on the Mac's own cores (hvf)
 #   ./attack.sh tcg    emulated
 #   ./attack.sh hvf 20 run every test 20 times: concurrency bugs are rare
 # This tests the unverified parts, so it skips the proofs: use ./check.sh too.
 cd "$(dirname "$0")"
+../user/build.sh || exit 1
 bin=$(rustup run 1.100.1 rustc --print sysroot)/bin
 PATH="$bin:$PATH" cargo build -q --features hostile --target-dir target/hostile || exit 1
 
@@ -47,6 +48,9 @@ attack 10 "return to user mode as the kernel"
 attack 11 "disable the timer"
 attack 12 "mask interrupts"
 attack 13 "read the clock"
+attack 21 "execute its own data"
+attack 22 "write its own constants"
+attack 23 "overflow its stack"
 promise 14 "registers survive system calls"
 promise 15 "registers survive interrupts"
 promise 16 "result codes are right"

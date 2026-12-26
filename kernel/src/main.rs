@@ -3,6 +3,7 @@
 #![no_std]
 #![no_main]
 
+mod image;
 mod machine;
 mod mmu;
 
@@ -12,6 +13,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::context::Context;
 use kernel::ipc::{Cap, Caps, Event, Kernel, CORES, ENDPOINTS};
 use kernel::lock::Lock;
+
+const _: &[u8] = include_bytes!("../kernel.ld"); // rebuild when it changes
 
 static CORE_1_IS_UP: AtomicBool = AtomicBool::new(false);
 
@@ -51,7 +54,7 @@ const fn receive(endpoint: usize) -> Option<Cap> {
 }
 
 struct Program {
-    code: u64,
+    image: image::Image,
     serial_port: bool,
     caps: Caps,
     priority: usize,
@@ -63,13 +66,13 @@ fn programs() -> [Program; 6] {
     let hostile = cfg!(feature = "hostile");
     [
         Program { // console server
-            code: symbol!(__user_console),
+            image: image!("console"),
             serial_port: true,
             caps: [receive(TO_CONSOLE), None, None, None],
             priority: 3,
         },
         Program { // keyboard driver
-            code: symbol!(__user_keyboard),
+            image: image!("keyboard"),
             serial_port: true,
             // During the hostile tests, the shell must not wake up and print.
             caps: [
@@ -81,19 +84,22 @@ fn programs() -> [Program; 6] {
             priority: 3,
         },
         Program { // square server
-            code: symbol!(__user_square),
+            image: image!("square"),
             serial_port: false,
             caps: [receive(TO_SQUARE), send(REPLY_TO_SENDER, 0), send(REPLY_TO_SHELL, 0), None],
             priority: 2,
         },
         Program { // shell
-            code: symbol!(__user_shell),
+            image: image!("shell"),
             serial_port: false,
             caps: [send(TO_CONSOLE, 3), receive(INPUT), send(TO_SQUARE, 2), receive(REPLY_TO_SHELL)],
             priority: 2,
         },
         Program { // sender, or a hostile program in its place
-            code: symbol!(__user_sender),
+            #[cfg(not(feature = "hostile"))]
+            image: image!("sender"),
+            #[cfg(feature = "hostile")]
+            image: image!("hostile"),
             serial_port: false,
             caps: [
                 send(TO_CONSOLE, 1),
@@ -107,7 +113,7 @@ fn programs() -> [Program; 6] {
             priority: 1,
         },
         Program { // busy
-            code: symbol!(__user_busy),
+            image: image!("busy"),
             serial_port: false,
             // It must not print during the hostile tests.
             caps: if hostile { [None; 4] } else {
@@ -125,17 +131,18 @@ extern "C" fn kmain() -> ! {
     // Which hostile program to run: attack.sh has QEMU put the number here.
     #[cfg(feature = "hostile")]
     let test = unsafe { ((machine::HIGH + 0x4900_0000) as *const u64).read_volatile() };
-    let spaces = mmu::build(
-        programs().map(|p| mmu::Memory { code: p.code, serial_port: p.serial_port }));
+    let programs = programs();
+    let memory = |p: &Program| mmu::Memory { image: p.image, serial_port: p.serial_port };
+    let spaces = mmu::build(programs.each_ref().map(memory));
     unsafe { machine::use_kernel_tables(mmu::root_address(spaces.kernel)) };
     println!("kernel: core 0 running at EL{}, on verified page tables", machine::exception_level());
     mmu::compare_with_hardware(&spaces);
     machine::set_up_shared_interrupts();
 
     let mut k = Kernel::new(DEVICES);
-    for (t, p) in programs().into_iter().enumerate() {
+    for (t, p) in programs.into_iter().enumerate() {
         #[allow(unused_mut)]
-        let mut ctx = Context::starting_at(mmu::USER_CODE);
+        let mut ctx = Context::starting_at(p.image.entry());
         #[cfg(feature = "hostile")]
         {
             ctx.x[20] = test;

@@ -1,0 +1,25 @@
+/* Memory layout of a user program. The kernel gives each part its own
+   permissions, so each starts on a page boundary. A program's image is all of
+   this, byte for byte, including the zeros. */
+ENTRY(_start)
+SECTIONS
+{
+    . = 0x10000;                /* USER_START in kernel/src/mmu.rs */
+    .text   : { KEEP(*(.header)) *(.text .text.*) }
+    . = ALIGN(4096);
+    __text_end = .;
+    .rodata : { *(.rodata .rodata.*) *(.got .got.*) }
+    . = ALIGN(4096);
+    __rodata_end = .;
+    .data   : {
+        *(.data .data.*) *(.bss .bss.*) *(COMMON)
+        . = ALIGN(4096);
+        __data_end = .;
+        . += 0x1000;            /* never mapped: overflowing the stack faults */
+        __stack_bottom = .;
+        . += 0x4000 - 8;
+        KEEP(*(.stack_end))     /* 8 bytes */
+        __stack_top = .;
+    }
+    /DISCARD/ : { *(.comment) *(.eh_frame*) }
+}

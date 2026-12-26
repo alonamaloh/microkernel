@@ -1,0 +1,9 @@
+# Each file in src/bin is one program. src/lib.rs is what they share.
+[package]
+name = "user"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+panic = "abort"
+debug = true  # for debuggers: none of it ends up in the images

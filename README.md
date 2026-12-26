@@ -32,8 +32,18 @@ Ctrl-A followed by X stops QEMU at any time.
 | `context.rs` | Saved registers and system-call decoding |
 | `paging.rs` | Page tables |
 
-Everything else is trusted: `boot.s`, `machine.rs`, `mmu.rs`, `main.rs`, the
-linker script, the compiler and Verus itself. The user programs, in
-`user.s`, `user_keyboard.s` and `user_sender.s`, are demonstrations that nobody needs to trust.
+Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `mmu.rs`,
+`image.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
+
+## User programs
+
+Nobody needs to trust the programs in `user/`. They are ordinary Rust, without
+its standard library. Each file in `user/src/bin` is one program, and
+`user/src/lib.rs` has what they share: system calls and `println!`.
+
+To add a program, create `user/src/bin/<name>.rs` and add an entry to
+`programs()` in `kernel/src/main.rs`, which says what it may do. Also raise the
+number in `[Program; 6]`: the kernel has room for 8. A program that prints needs
+a badge of its own, up to `MAX_BADGE` in `console.rs`. Then use `./run.sh`.
 
 `trial/` is the first experiment with Verus, kept for reference.

@@ -1,5 +1,6 @@
 //! Unverified glue between the verified page tables and the real MMU.
 
+use crate::image::Image;
 use crate::machine::{self, Access};
 use kernel::paging::{MapError, Mapping, PageTables, Perms, TABLES};
 use crate::println;
@@ -20,9 +21,9 @@ pub struct Spaces<const N: usize> {
     pub users: [usize; N],
 }
 
-/// The memory a user program gets: one page of code, and perhaps a device.
+/// The memory a user program gets: its image, and perhaps a device.
 pub struct Memory {
-    pub code: u64,  // physical address
+    pub image: Image,
     pub serial_port: bool,
 }
 
@@ -68,9 +69,10 @@ const fn user(write: bool, exec: bool) -> Perms {
     Perms { user: true, write, exec, device: false }
 }
 
-/// Where user programs start, and where some of them have the serial port.
-pub const USER_CODE: u64 = 0x1_0000;
-const USER_UART: u64 = 0x2_0000;
+/// Where user programs have their image, and some of them the serial port. An
+/// image that is large enough to reach the serial port fails to map.
+pub const USER_START: u64 = 0x1_0000;
+const USER_UART: u64 = 0x1f_0000;
 
 /// User pages at scattered addresses, only for `compare_with_hardware`.
 fn map_test_pages(t: &mut PageTables, root: usize) -> Result<(), MapError> {
@@ -109,7 +111,12 @@ pub fn build<const N: usize>(programs: [Memory; N]) -> Spaces<N> {
 }
 
 fn map_user(t: &mut PageTables, space: usize, memory: Memory) -> Result<(), MapError> {
-    t.map(space, USER_CODE, Mapping { frame: memory.code, perms: user(false, true) })?;
+    for part in memory.image.parts() {
+        for va in (part.start..part.end).step_by(4096) {
+            let frame = memory.image.physical(va);
+            t.map(space, va, Mapping { frame, perms: user(part.write, part.exec) })?;
+        }
+    }
     if memory.serial_port {
         let perms = Perms { device: true, ..user(true, false) };
         t.map(space, USER_UART, Mapping { frame: machine::UART, perms })?;

@@ -1,4 +1,5 @@
-// Replaces the sender program in kernels built with `--features hostile`.
+// The program of hostile.rs. It replaces the sender in kernels built with
+// `--features hostile`.
 // Test number x20 (chosen by attack.sh) either attacks the system or checks a
 // promise the kernel makes. An attack must get this thread stopped; anything
 // it prints means that it got away with it.
@@ -32,11 +33,10 @@
     b.ne failed
 .endm
 
-.section .user, "ax"
-.balign 4096
-.global __user_sender
-__user_sender:
-    cmp  x20, #20
+.text
+.global main
+main:
+    cmp  x20, #23
     b.hi failed
     adr  x0, menu
     add  x0, x0, x20, lsl #2    // each entry is one 4-byte branch
@@ -63,6 +63,9 @@ menu:
     b    many_calls             // 18
     b    call_without_rights    // 19
     b    acknowledge            // 20
+    b    execute_data           // 21
+    b    write_constants        // 22
+    b    overflow_stack         // 23
 
 // --- Attacks
 
@@ -75,11 +78,11 @@ write_code:
     str  x0, [x0]
     b    failed
 use_serial_port:
-    mov  x0, #0x20000
+    mov  x0, #0x1f0000
     str  w0, [x0]
     b    failed
 jump_into_kernel:
-    ldr  x0, =run_threads
+    ldr  x0, =0xffffff8040200000
     br   x0
 change_vectors:
     msr  vbar_el1, x0
@@ -110,6 +113,21 @@ mask_interrupts:
     b    failed
 read_clock:
     mrs  x0, cntvct_el0
+    b    failed
+execute_data:
+    ldr  x0, =instruction
+    blr  x0
+    b    failed
+write_constants:
+    ldr  x0, =passed_text
+    ldr  x1, [x0]               // reading them is fine
+    str  x1, [x0]
+    b    failed
+overflow_stack:                 // the page below it must not be ours
+    mov  x1, #0x4800            // the whole stack, and half a page more
+1:  str  xzr, [sp, #-16]!
+    subs x1, x1, #16
+    b.ne 1b
     b    failed
 
 // --- Promises
@@ -215,19 +233,27 @@ acknowledge:
     b    passed
 
 passed:
-    adr  x19, passed_text
+    ldr  x19, =passed_text
     b    say
 failed:
-    adr  x19, failed_text
+    ldr  x19, =failed_text
 say:
 1:  ldrb w1, [x19], #1
     mov  x0, #0
     syscall 1
     cbnz w1, 1b
+    mov  x0, #0                 // once more: the first 0 made the console print,
+    syscall 1                   // and it takes this one when it is done
     brk  #0
+    .ltorg
+
+.section .data, "aw"
+instruction:
+    ret
+
+.section .rodata, "a"
+    .balign 8
 passed_text:
     .asciz "test: passed\n"
 failed_text:
     .asciz "test: FAILED\n"
-    .balign 8
-    .ltorg

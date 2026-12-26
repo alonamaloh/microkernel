@@ -36,7 +36,7 @@ SECTIONS
         __fault_stack_bottom = .; . += 0x4000; __fault_stack_top = .;
     }
     __kernel_end = .;
-    /* Not kernel memory: the user programs' pages. The kernel only needs to
+    /* Not kernel memory: the user programs' images. The kernel only needs to
        know where they are, and its own tables do not map them. */
     .user   : AT(ADDR(.user) - HIGH) ALIGN(4096) { KEEP(*(.user)) . = ALIGN(4096); }
     /DISCARD/ : { *(.comment) *(.eh_frame*) }
