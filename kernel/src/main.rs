@@ -13,7 +13,7 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kernel::context::Context;
-use kernel::ipc::{Cap, Caps, Event, Kernel, Object, CORES, ENDPOINTS, SLOTS};
+use kernel::ipc::{Cap, Caps, Event, Kernel, Object, CORES, SLOTS};
 use kernel::lock::Lock;
 
 const _: &[u8] = include_bytes!("../kernel.ld"); // rebuild when it changes
@@ -58,11 +58,7 @@ const TO_PRODUCER: usize = 10;
 #[cfg(not(feature = "hostile"))]
 const TO_PARENT: usize = 11;
 
-const DEVICES: [bool; ENDPOINTS] = {
-    let mut devices = [false; ENDPOINTS];
-    devices[KEYBOARD] = true;
-    devices
-};
+const DEVICES: &[usize] = &[KEYBOARD];
 
 /// The rights that are left out below.
 const NOTHING: Cap = Cap {

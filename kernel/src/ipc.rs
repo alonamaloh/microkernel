@@ -124,7 +124,6 @@ pub struct Queue {
 pub struct Endpoint {
     pub waiting: Queue,
     pub receivers: bool,  // are the waiters receivers, or senders?
-    pub device: bool,     // does a device send its interrupts here?
     pub pending: u64,     // who has signalled, that nobody has heard about yet
 }
 
@@ -133,6 +132,8 @@ pub struct Kernel {
     pub ready: [Queue; LEVELS],  // one per priority
     pub endpoints: [Endpoint; ENDPOINTS],
     pub current: [Option<usize>; CORES],
+    /// The endpoints that devices send their interrupts to. This never changes.
+    pub devices: &'static [usize],
     pub spaces: Spaces,
     pub rings: Rings<Object, ALL_SLOTS>,  // of slot number `SLOTS * thread + slot`
 }
@@ -203,6 +204,7 @@ pub struct Abs {
     pub stopping: Seq<bool>,
     pub ready: Seq<Seq<usize>>,
     pub endpoints: Seq<AbsEndpoint>,
+    pub devices: Seq<usize>,  // the endpoints that devices use
     pub current: Seq<Option<usize>>,
     /// Every address space: page number -> what is mapped there.
     pub maps: Map<int, IMap<int, Mapping>>,
@@ -218,10 +220,14 @@ pub ghost struct Fixed {
 }
 
 #[verifier::ext_equal]
+/// Could an interrupt of the device that uses endpoint `e` wake somebody up?
+pub open spec fn waits_for_device(s: Abs, e: usize) -> bool {
+    e < ENDPOINTS && s.endpoints[e as int].waiting.len() > 0 && s.endpoints[e as int].receivers
+}
+
 pub struct AbsEndpoint {
     pub waiting: Seq<usize>,
     pub receivers: bool,
-    pub device: bool,
     pub pending: u64,
 }
 
@@ -1198,6 +1204,7 @@ impl Kernel {
             stopping: self.threads@.map_values(|t: Thread| t.stopping),
             ready: self.ready@.map_values(|q: Queue| q.items@),
             endpoints: self.endpoints@.map_values(|e: Endpoint| e@),
+            devices: self.devices@,
             current: self.current@,
             maps: self.spaces.maps(),
             homes: self.spaces.homes(),
@@ -1221,7 +1228,7 @@ impl Kernel {
 impl Endpoint {
     pub open spec fn view(self) -> AbsEndpoint {
         AbsEndpoint {
-            waiting: self.waiting.items@, receivers: self.receivers, device: self.device,
+            waiting: self.waiting.items@, receivers: self.receivers,
             pending: self.pending,
         }
     }
@@ -3262,9 +3269,9 @@ proof fn lemma_kernel_homes_ok(s: Abs)
 
 impl Kernel {
     /// Boot: every thread inactive, every core idle.
-    /// `devices` says which endpoints receive a device's interrupts, and `spaces`
+    /// `devices` lists the endpoints that receive a device's interrupts, and `spaces` says
     /// which address space each thread will have, for good.
-    pub fn new(devices: [bool; ENDPOINTS], spaces: Spaces) -> (k: Kernel)
+    pub fn new(devices: &'static [usize], spaces: Spaces) -> (k: Kernel)
         requires
             spaces.inv(),
             maps_ok(spaces.maps(), spaces.homes(), fixed_of(spaces)),
@@ -3280,13 +3287,15 @@ impl Kernel {
             forall|p: int| 0 <= p < LEVELS ==> (#[trigger] k@.ready[p]).len() == 0,
             top(k@.ready, LEVELS as int) is None,
             forall|e: int| 0 <= e < ENDPOINTS ==> (#[trigger] k@.endpoints[e]).waiting.len() == 0
-                && k@.endpoints[e].pending == 0 && k@.endpoints[e].device == devices[e],
+                && k@.endpoints[e].pending == 0,
+            k@.devices == devices@,
     {
         let k = Kernel {
             threads: Self::unused_threads(),
             ready: [Queue::empty(), Queue::empty(), Queue::empty(), Queue::empty()],
-            endpoints: Self::quiet_endpoints(devices),
+            endpoints: Self::quiet_endpoints(),
             current: [None; CORES],
+            devices,
             spaces,
             rings: Rings::empty(),
         };
@@ -3321,19 +3330,19 @@ impl Kernel {
         ]
     }
 
-    fn quiet_endpoints(devices: [bool; ENDPOINTS]) -> (es: [Endpoint; ENDPOINTS])
+    fn quiet_endpoints() -> (es: [Endpoint; ENDPOINTS])
         ensures
             forall|e: int| 0 <= e < ENDPOINTS ==> {
                 let x = #[trigger] es@[e];
-                &&& x.waiting.items@.len() == 0 && x.pending == 0 && x.device == devices[e]
+                &&& x.waiting.items@.len() == 0 && x.pending == 0
                 &&& forall|ts: Seq<Thread>| #[trigger] x.waiting.wf(ts)
             },
     {
         [
-            Self::quiet(devices[0]), Self::quiet(devices[1]), Self::quiet(devices[2]),
-            Self::quiet(devices[3]), Self::quiet(devices[4]), Self::quiet(devices[5]),
-            Self::quiet(devices[6]), Self::quiet(devices[7]), Self::quiet(devices[8]),
-            Self::quiet(devices[9]), Self::quiet(devices[10]), Self::quiet(devices[11]),
+            Self::quiet(), Self::quiet(), Self::quiet(),
+            Self::quiet(), Self::quiet(), Self::quiet(),
+            Self::quiet(), Self::quiet(), Self::quiet(),
+            Self::quiet(), Self::quiet(), Self::quiet(),
         ]
     }
 
@@ -3348,12 +3357,12 @@ impl Kernel {
         }
     }
 
-    fn quiet(device: bool) -> (e: Endpoint)
+    fn quiet() -> (e: Endpoint)
         ensures
-            e.waiting.items@.len() == 0, e.pending == 0, e.device == device,
+            e.waiting.items@.len() == 0, e.pending == 0,
             forall|ts: Seq<Thread>| #[trigger] e.waiting.wf(ts),
     {
-        Endpoint { waiting: Queue::empty(), receivers: false, device, pending: 0 }
+        Endpoint { waiting: Queue::empty(), receivers: false, pending: 0 }
     }
 
     /// The first half of `handle`: what the event does, before we choose who runs.
@@ -3458,10 +3467,8 @@ impl Kernel {
                     }
                     &&& next.finished ==> {
                         &&& forall|c: int| 0 <= c < CORES ==> #[trigger] after.current[c] is None
-                        &&& forall|e: int| 0 <= e < ENDPOINTS
-                                && (#[trigger] after.endpoints[e]).device ==>
-                                after.endpoints[e].waiting.len() == 0
-                                    || !after.endpoints[e].receivers
+                        &&& forall|i: int| 0 <= i < after.devices.len() ==>
+                                !waits_for_device(after, #[trigger] after.devices[i])
                     }
                     // Only a thread that may receive a device's messages can
                     // allow it to interrupt again.
@@ -3636,8 +3643,8 @@ impl Kernel {
         requires self.inv(),
         ensures r ==> {
             &&& forall|c: int| 0 <= c < CORES ==> #[trigger] self@.current[c] is None
-            &&& forall|e: int| 0 <= e < ENDPOINTS && (#[trigger] self@.endpoints[e]).device ==>
-                    self@.endpoints[e].waiting.len() == 0 || !self@.endpoints[e].receivers
+            &&& forall|i: int| 0 <= i < self@.devices.len() ==>
+                    !waits_for_device(self@, #[trigger] self@.devices[i])
         },
     {
         let mut c = 0;
@@ -3649,18 +3656,20 @@ impl Kernel {
             if self.current[c].is_some() { return false; }
             c += 1;
         }
-        let mut e = 0;
-        while e < ENDPOINTS
+        let mut i = 0;
+        while i < self.devices.len()
             invariant
-                self.inv(), e <= ENDPOINTS,
+                self.inv(), i <= self.devices.len(),
                 forall|d: int| 0 <= d < CORES ==> #[trigger] self@.current[d] is None,
-                forall|f: int| 0 <= f < e && (#[trigger] self@.endpoints[f]).device ==>
-                    self@.endpoints[f].waiting.len() == 0 || !self@.endpoints[f].receivers,
-            decreases ENDPOINTS - e,
+                forall|j: int| 0 <= j < i ==>
+                    !waits_for_device(self@, #[trigger] self@.devices[j]),
+            decreases self.devices.len() - i,
         {
-            if self.endpoints[e].device && self.endpoints[e].receivers
-                && self.first_waiter(e).is_some() { return false; }
-            e += 1;
+            let e = self.devices[i];
+            if e < ENDPOINTS && self.endpoints[e].receivers && self.first_waiter(e).is_some() {
+                return false;
+            }
+            i += 1;
         }
         true
     }
@@ -7154,7 +7163,7 @@ fn receiver_waits(spaces: Spaces, sender: Cap, receiver: Cap) -> (k: Kernel)
         forall|c: int| 0 <= c < CORES ==> (#[trigger] k@.current[c]) is None,
 {
     let (a, b) = (0, 1);
-    let mut k = Kernel::new([false; ENDPOINTS], spaces);
+    let mut k = Kernel::new(&[], spaces);
     proof { reveal_with_fuel(top, 5); }
     let mut caps = [None; SLOTS];
     caps[0] = Some(receiver);

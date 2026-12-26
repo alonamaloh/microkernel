@@ -1466,7 +1466,7 @@ pub fn example(tables: &'static mut [[u64; 512]], base: u64) -> (ok: bool)
         base + old(tables)@.len() * 4096 <= 0x1_0000_0000_0000,
 {
     let spaces = example_spaces(tables, base);
-    let mut k = Kernel::new([false; ENDPOINTS], spaces);
+    let mut k = Kernel::new(&[], spaces);
     let object = Object::Endpoint(0);
     let boot = Context::starting_at(0);
     let mut caps = [None; SLOTS];
