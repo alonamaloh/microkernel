@@ -18,13 +18,18 @@ struct_with_invariants! {
     pub struct Lock {
         state: PCell<Kernel>,
         held: AtomicBool<_, Option<PointsTo<Kernel>>, _>,
+        boot: Ghost<Abs>,  // proof-only: the state at boot
     }
 
     pub closed spec fn wf(&self) -> bool {
-        invariant on held with (state) is (held: bool, permission: Option<PointsTo<Kernel>>) {
+        invariant on held with (state, boot) is (held: bool, permission: Option<PointsTo<Kernel>>) {
             match permission {
                 None => held,
-                Some(p) => !held && p.id() == state.id() && p.value().inv(),
+                // The kernel's state is always one that the specified steps, taken
+                // one at a time, lead to from boot. `system.rs` says what that
+                // implies.
+                Some(p) => !held && p.id() == state.id() && p.value().inv()
+                    && reachable(boot@, p.value()@),
             }
         }
     }
@@ -33,18 +38,24 @@ struct_with_invariants! {
 impl Lock {
     pub fn new(k: Kernel) -> (lock: Lock)
         requires k.inv(),
-        ensures lock.wf(),
+        ensures lock.wf(), lock.boot() == k@,
     {
+        let boot = Ghost(k@);
+        proof { lemma_reachable_start(k@); }
         let (state, Tracked(permission)) = PCell::new(k);
-        let held = AtomicBool::new(Ghost(state), false, Tracked(Some(permission)));
-        Lock { state, held }
+        let held = AtomicBool::new(Ghost((state, boot)), false, Tracked(Some(permission)));
+        Lock { state, held, boot }
     }
+
+    pub closed spec fn boot(&self) -> Abs { self.boot@ }
 
     /// Wait until nobody holds the lock, and take it.
     #[verifier::exec_allows_no_decreases_clause]
     fn acquire(&self) -> (permission: Tracked<PointsTo<Kernel>>)
         requires self.wf(),
-        ensures permission@.id() == self.state.id(), permission@.value().inv(),
+        ensures
+            permission@.id() == self.state.id(), permission@.value().inv(),
+            reachable(self.boot(), permission@.value()@),
     {
         loop
             invariant self.wf(),
@@ -70,6 +81,7 @@ impl Lock {
         requires
             self.wf(),
             permission@.id() == self.state.id(), permission@.value().inv(),
+            reachable(self.boot(), permission@.value()@),
     {
         let Tracked(permission) = permission;
         atomic_with_ghost!(
@@ -89,6 +101,7 @@ impl Lock {
     {
         let Tracked(mut permission) = self.acquire();
         let k = self.state.borrow_mut(Tracked(&mut permission));
+        proof { lemma_reachable_step(self.boot(), k@, core as int, ctx@, event); }
         let r = k.handle(core, ctx, event);
         self.release(Tracked(permission));
         r

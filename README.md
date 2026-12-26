@@ -18,10 +18,11 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
 
 ## What is verified
 
-`kernel/src/lib.rs` and the four files it includes are verified:
+`kernel/src/lib.rs` and the five files it includes are verified:
 
 | File | Contents |
 |---|---|
+| `system.rs` | The main theorems, about every possible run of the whole machine |
 | `ipc.rs` | Threads, endpoints, capabilities, messages, scheduling |
 | `lock.rs` | The kernel lock, and the one way into the kernel |
 | `context.rs` | Saved registers and system-call decoding |

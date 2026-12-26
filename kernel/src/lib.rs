@@ -6,3 +6,4 @@ pub mod context; // Arm-specific: saved registers and system-call decoding
 pub mod ipc;     // portable: threads, queues, messages, scheduling
 pub mod lock;    // portable: the kernel lock, and the way into the kernel
 pub mod paging;  // Arm-specific: page tables
+pub mod system;  // proofs only: the whole machine, and what is true of every run

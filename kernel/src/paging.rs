@@ -177,7 +177,13 @@ impl PageTables {
     /// The physical address of table `t`.
     pub open spec fn pa(self, t: int) -> int { self.base + t * 4096 }
 
-    /// Physical memory, as far as these tables are concerned.
+    /// Does physical memory `mem` contain these tables, where they belong?
+    pub open spec fn in_memory(self, mem: spec_fn(int) -> u64) -> bool {
+        forall|t: int, j: int| 0 <= t < TABLES && 0 <= j < 512 ==>
+            mem(self.pa(t) + 8 * j) == #[trigger] self.entry(t, j)
+    }
+
+    /// The simplest such memory.
     pub open spec fn mem(self) -> spec_fn(int) -> u64 {
         |pa: int| self.entry((pa - self.base) / 4096, ((pa - self.base) % 4096) / 8)
     }
@@ -261,11 +267,12 @@ impl PageTables {
 // ------------------------------------------------------------ 4. Theorems
 
 impl PageTables {
-    /// For EVERY address, the hardware does exactly what `maps` says.
-    pub proof fn theorem_walk(self, r: int, va: int)
-        requires self.inv(), self.is_root(r),
+    /// For EVERY address, the hardware does exactly what `maps` says, as long
+    /// as the tables are in memory.
+    pub proof fn theorem_walk(self, mem: spec_fn(int) -> u64, r: int, va: int)
+        requires self.inv(), self.is_root(r), self.in_memory(mem),
         ensures
-            walk(self.mem(), self.pa(r), va) == (
+            walk(mem, self.pa(r), va) == (
                 if 0 <= va && self.maps@[r].contains_key(va / 4096) {
                     let m = self.maps@[r][va / 4096];
                     Walk::Page { pa: m.frame + va % 4096, rights: rights_of(m.perms) }
@@ -282,15 +289,15 @@ impl PageTables {
             let (i1, i2, i3) = (n / 0x4_0000, (n / 512) % 512, n % 512);
             assert(va / 0x4000_0000 == i1 && va / 0x20_0000 == n / 512);
             assert(0u64 & 1 == 0) by (bit_vector);
-            self.lemma_read(r, i1);
+            assert(mem(self.pa(r) + 8 * i1) == self.entry(r, i1));
             if self.entry(r, i1) != 0 {
                 let t2 = self.kid(r, i1);
                 self.lemma_link(r, i1);
-                self.lemma_read(t2, i2);
+                assert(mem(self.pa(t2) + 8 * i2) == self.entry(t2, i2));
                 if self.entry(t2, i2) != 0 {
                     let t3 = self.kid(t2, i2);
                     self.lemma_link(t2, i2);
-                    self.lemma_read(t3, i3);
+                    assert(mem(self.pa(t3) + 8 * i3) == self.entry(t3, i3));
                 }
             }
         }
@@ -298,10 +305,10 @@ impl PageTables {
 
     /// A user program can never reach the kernel's memory, which includes
     /// these tables, and nothing is both writable and executable.
-    pub proof fn theorem_protection(self, r: int, va: int)
-        requires self.inv(), self.is_root(r),
+    pub proof fn theorem_protection(self, mem: spec_fn(int) -> u64, r: int, va: int)
+        requires self.inv(), self.is_root(r), self.in_memory(mem),
         ensures
-            match walk(self.mem(), self.pa(r), va) {
+            match walk(mem, self.pa(r), va) {
                 Walk::Fault => true,
                 Walk::Unmodelled => false,
                 Walk::Page { pa, rights } => {
@@ -311,7 +318,7 @@ impl PageTables {
                 },
             },
     {
-        self.theorem_walk(r, va);
+        self.theorem_walk(mem, r, va);
         self.lemma_leaf(r, va / 4096);
     }
 }
@@ -327,6 +334,25 @@ fn make_page_entry(m: Mapping) -> (e: u64)
         | (if m.perms.write { 0u64 } else { 0x80 })
         | (if m.perms.user && m.perms.exec { 0u64 } else { 0x0040_0000_0000_0000 })
         | (if !m.perms.user && m.perms.exec { 0u64 } else { 0x0020_0000_0000_0000 })
+}
+
+/// Decode a last-level entry, just as the hardware does.
+fn read_page_entry(e: u64, offset: u64) -> (t: Translation)
+    requires decode_page(e, offset as int) is Page, offset < 4096,
+    ensures decode_page(e, offset as int) == (Walk::Page { pa: t.pa as int, rights: t.rights }),
+{
+    assert(e & 0x0000_ffff_ffff_f000 <= 0x0000_ffff_ffff_f000) by (bit_vector);
+    Translation {
+        pa: (e & 0x0000_ffff_ffff_f000) + offset,
+        rights: Rights {
+            el0_access: e & 0x40 != 0,
+            writable: e & 0x80 == 0,
+            el0_exec: e & 0x0040_0000_0000_0000 == 0,
+            el1_exec: e & 0x0020_0000_0000_0000 == 0,
+            device: e & 0x4 != 0,
+            global: e & 0x800 == 0,
+        },
+    }
 }
 
 impl PageTables {
@@ -436,7 +462,7 @@ impl PageTables {
         let i1 = (n / 0x4_0000) as usize;
         let i2 = ((n / 512) % 512) as usize;
         let i3 = (n % 512) as usize;
-        proof { reveal(PageTables::wf_places); }
+        proof { self.lemma_root_place(root as int); }
         let t2 = match self.child(root, i1) {
             Some(t) => t,
             None => return Err(MapError::OutOfTables),
@@ -511,41 +537,43 @@ impl PageTables {
                 Some(t) => Walk::Page { pa: t.pa as int, rights: t.rights },
             }),
     {
-        proof {
-            self.theorem_walk(root as int, va as int);
-            self.lemma_leaf(root as int, va as int / 4096);
-            if self.maps@[root as int].contains_key(va as int / 4096) {
-                lemma_page_entry(self.maps@[root as int][va as int / 4096], va as int % 4096);
-            }
-            reveal(PageTables::wf_places);
-        }
         if va >= 0x80_0000_0000 { return None; }
         let n = va / 4096;
         let i1 = (n / 0x4_0000) as usize;
         let i2 = ((n / 512) % 512) as usize;
         let i3 = (n % 512) as usize;
-        let e1 = self.pages[root][i1];
-        if e1 == 0 { return None; }
-        proof { self.lemma_link(root as int, i1 as int); }
-        let t2 = (((e1 & 0x0000_ffff_ffff_f000) - self.base) / 4096) as usize;
-        let e2 = self.pages[t2][i2];
-        if e2 == 0 { return None; }
-        proof { self.lemma_link(t2 as int, i2 as int); }
-        let t3 = (((e2 & 0x0000_ffff_ffff_f000) - self.base) / 4096) as usize;
-        let e3 = self.pages[t3][i3];
-        proof { assert(self.leaf(root as int, n as int) == e3); }
-        if e3 == 0 { return None; }
-        Some(Translation {
-            pa: (e3 & 0x0000_ffff_ffff_f000) + va % 4096,
-            rights: Rights {
-                el0_access: e3 & 0x40 != 0,
-                writable: e3 & 0x80 == 0,
-                el0_exec: e3 & 0x0040_0000_0000_0000 == 0,
-                el1_exec: e3 & 0x0020_0000_0000_0000 == 0,
-                device: e3 & 0x4 != 0,
-                global: e3 & 0x800 == 0,
+        proof {
+            self.lemma_mem_contains_tables();
+            self.theorem_walk(self.mem(), root as int, va as int);
+            self.lemma_leaf(root as int, n as int);
+            if self.maps@[root as int].contains_key(n as int) {
+                lemma_page_entry(self.maps@[root as int][n as int], va as int % 4096);
+            }
+        }
+        let Some(t2) = self.follow(root, i1) else { return None; };
+        let Some(t3) = self.follow(t2, i2) else { return None; };
+        let e = self.pages[t3][i3];
+        assert(self.leaf(root as int, n as int) == e);
+        if e == 0 { return None; }
+        Some(read_page_entry(e, va % 4096))
+    }
+
+    /// The table that entry `j` of table `t` points to, if any.
+    fn follow(&self, t: usize, j: usize) -> (r: Option<usize>)
+        requires
+            self.inv(), t < self.used, j < 512, self.places@[t as int].level < 3,
+        ensures
+            match r {
+                None => self.entry(t as int, j as int) == 0,
+                Some(k) => self.entry(t as int, j as int) != 0 && k < self.used
+                    && k == self.kid(t as int, j as int)
+                    && self.places@[k as int] == child_place(self.places@[t as int], j as int),
             },
-        })
+    {
+        let e = self.pages[t][j];
+        if e == 0 { return None; }
+        proof { self.lemma_link(t as int, j as int); }
+        Some((((e & 0x0000_ffff_ffff_f000) - self.base) / 4096) as usize)
     }
 
     /// The table that entry `j` of table `t` points to, created if missing.
@@ -621,6 +649,15 @@ impl PageTables {
             #[trigger] self.entry(t, j) == o.entry(t, j)
     }
 
+    pub proof fn lemma_mem_contains_tables(self)
+        ensures self.in_memory(self.mem()),
+    {
+        assert forall|t: int, j: int| 0 <= t < TABLES && 0 <= j < 512 implies
+            (self.mem())(self.pa(t) + 8 * j) == #[trigger] self.entry(t, j) by {
+            self.lemma_read(t, j);
+        }
+    }
+
     /// Reading physical memory at a table's address finds that table.
     proof fn lemma_read(self, t: int, j: int)
         requires 0 <= t, 0 <= j < 512,
@@ -630,6 +667,13 @@ impl PageTables {
         assert(d / 4096 == t && (d % 4096) / 8 == j) by (nonlinear_arith)
             requires d == t * 4096 + 8 * j, 0 <= t, 0 <= j < 512;
         assert(self.pa(t) + 8 * j - self.base == d);
+    }
+
+    proof fn lemma_root_place(self, r: int)
+        requires self.inv(), self.is_root(r),
+        ensures self.places@[r] == (Place { root: r, level: 1, prefix: 0 }),
+    {
+        reveal(PageTables::wf_places);
     }
 
     /// Following a non-empty entry above the last level.

@@ -345,6 +345,28 @@ pub open spec fn handle_spec(s: Abs, core: int, regs: Regs, event: Event) -> Abs
     schedule_spec(handled, core)
 }
 
+/// One kernel entry: which core, the registers it brought, and why.
+pub ghost struct Entry {
+    pub core: int,
+    pub regs: Regs,
+    pub event: Event,
+}
+
+/// The state after a sequence of kernel entries, starting from `boot`.
+pub open spec fn replay(boot: Abs, entries: Seq<Entry>) -> Abs
+    decreases entries.len(),
+{
+    if entries.len() == 0 { boot } else {
+        let e = entries.last();
+        handle_spec(replay(boot, entries.drop_last()), e.core, e.regs, e.event)
+    }
+}
+
+/// Can kernel entries alone, one at a time, lead from `boot` to `now`?
+pub open spec fn reachable(boot: Abs, now: Abs) -> bool {
+    exists|entries: Seq<Entry>| now == #[trigger] replay(boot, entries)
+}
+
 /// Is a ready thread more important than what `core` is doing?
 pub open spec fn outranked(s: Abs, core: int) -> bool {
     match (top(s.ready, LEVELS as int), s.current[core]) {
@@ -447,6 +469,9 @@ impl Abs {
         &&& forall|e: int, t: usize| 0 <= e < ENDPOINTS ==>
                 (#[trigger] self.endpoints[e].waiting.contains(t)
                     <==> t < THREADS && waits_on(self.states[t as int], e))
+        &&& forall|p: int| 0 <= p < LEVELS ==> (#[trigger] self.ready[p]).no_duplicates()
+        &&& forall|e: int| 0 <= e < ENDPOINTS ==>
+                (#[trigger] self.endpoints[e]).waiting.no_duplicates()
         // Whoever waits is allowed to, and waits in the endpoint's direction.
         &&& forall|t: int| 0 <= t < THREADS ==> match #[trigger] self.states[t] {
                 State::BlockedSending { endpoint, badge, reply } => endpoint < ENDPOINTS
@@ -911,7 +936,9 @@ pub fn set_result(ts: &mut [Thread; THREADS], t: usize, v: u64)
 }
 
 proof fn lemma_push(q: Seq<usize>, t: usize)
-    ensures forall|x: usize| #[trigger] q.push(t).contains(x) <==> q.contains(x) || x == t,
+    ensures
+        forall|x: usize| #[trigger] q.push(t).contains(x) <==> q.contains(x) || x == t,
+        q.no_duplicates() && !q.contains(t) ==> q.push(t).no_duplicates(),
 {
     assert forall|x: usize| #[trigger] q.push(t).contains(x) <==> q.contains(x) || x == t by {
         if q.contains(x) { let i = q.index_of(x); assert(q.push(t)[i] == x); }
@@ -921,7 +948,9 @@ proof fn lemma_push(q: Seq<usize>, t: usize)
 
 proof fn lemma_drop_first(q: Seq<usize>)
     requires q.no_duplicates(), q.len() > 0,
-    ensures forall|x: usize| #[trigger] q.drop_first().contains(x) <==> q.contains(x) && x != q[0],
+    ensures
+        forall|x: usize| #[trigger] q.drop_first().contains(x) <==> q.contains(x) && x != q[0],
+        q.drop_first().no_duplicates(),
 {
     assert forall|x: usize| #[trigger] q.drop_first().contains(x)
         <==> q.contains(x) && x != q[0] by {
@@ -1533,6 +1562,242 @@ pub open spec fn may_block(s: Abs, core: int, e: int, state: State) -> bool {
     }
 }
 
+pub proof fn lemma_reachable_start(boot: Abs)
+    ensures reachable(boot, boot),
+{
+    assert(replay(boot, Seq::empty()) == boot);
+}
+
+pub proof fn lemma_reachable_step(boot: Abs, s: Abs, core: int, regs: Regs, event: Event)
+    requires reachable(boot, s),
+    ensures reachable(boot, handle_spec(s, core, regs, event)),
+{
+    let before = choose|entries: Seq<Entry>| s == #[trigger] replay(boot, entries);
+    let after = before.push(Entry { core, regs, event });
+    assert(after.drop_last() =~= before);
+    assert(replay(boot, after) == handle_spec(s, core, regs, event));
+}
+
+/// Every kernel entry keeps the invariant, whatever the user program did.
+pub proof fn theorem_entries_keep_invariant(s: Abs, core: int, regs: Regs, event: Event)
+    requires s.inv(), 0 <= core < CORES, user_mode(regs),
+    ensures handle_spec(s, core, regs, event).inv(),
+{
+    if s.current[core] is Some {
+        lemma_handled_inv(s, core, regs, event);
+        let ran = user_ran(s, core, regs);
+        let handled = match event {
+            Event::SystemCall => syscall_spec(ran, core),
+            Event::Fault => fault_spec(ran, core),
+            Event::TimeUp => preempt_spec(ran, core),
+            Event::Nothing => ran,
+        };
+        lemma_schedule_inv(handled, core);
+    } else {
+        lemma_schedule_inv(s, core);
+    }
+}
+
+/// The same before scheduling.
+pub proof fn lemma_handled_inv(s: Abs, core: int, regs: Regs, event: Event)
+    requires s.inv(), 0 <= core < CORES, user_mode(regs), s.current[core] is Some,
+    ensures ({
+        let ran = user_ran(s, core, regs);
+        match event {
+            Event::SystemCall => syscall_spec(ran, core),
+            Event::Fault => fault_spec(ran, core),
+            Event::TimeUp => preempt_spec(ran, core),
+            Event::Nothing => ran,
+        }.inv()
+    }),
+{
+    theorem_user_code_is_harmless(s, core, regs);
+    let ran = user_ran(s, core, regs);
+    match event {
+        Event::SystemCall => { lemma_syscall_inv(ran, core); }
+        Event::Fault => { lemma_fault_inv(ran, core); }
+        Event::TimeUp => { lemma_preempt_inv(ran, core); }
+        Event::Nothing => {}
+    }
+}
+
+/// Scheduling gives ready threads a core, and does nothing else to anyone but
+/// the current thread.
+pub proof fn lemma_schedule_integrity(s: Abs, core: int, v: int)
+    requires
+        s.inv(), 0 <= core < CORES, 0 <= v < THREADS, s.current[core] != Some(v as usize),
+    ensures ({
+        let s2 = schedule_spec(s, core);
+        &&& s2.regs[v] == s.regs[v]
+        &&& s2.states[v] == s.states[v]
+                || s.states[v] is Ready && s2.states[v] == State::Running(core as usize)
+    }),
+{
+    lemma_top(s.ready, LEVELS as int);
+    if let Some(p) = top(s.ready, LEVELS as int) {
+        assert(s.ready[p].contains(s.ready[p][0]));
+    }
+}
+
+proof fn lemma_schedule_inv(s: Abs, core: int)
+    requires s.inv(), 0 <= core < CORES,
+    ensures schedule_spec(s, core).inv(),
+{
+    lemma_top(s.ready, LEVELS as int);
+    if let Some(p) = top(s.ready, LEVELS as int) {
+        match s.current[core] {
+            None => { lemma_dispatch_inv(s, core, p); }
+            Some(a) => {
+                if s.priorities[a as int] < p {
+                    lemma_preempt_inv(s, core);
+                    lemma_dispatch_inv(preempt_spec(s, core), core, p);
+                }
+            }
+        }
+    }
+}
+
+proof fn lemma_fault_inv(s: Abs, core: int)
+    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    ensures fault_spec(s, core).inv(),
+{
+    let a = s.current[core].unwrap();
+    let s2 = fault_spec(s, core);
+    assert forall|i: int| 0 <= i < THREADS && i != a implies
+        #[trigger] s2.states[i] == s.states[i] by {}
+}
+
+/// Changing a thread's registers, but not its mode, is harmless.
+proof fn lemma_regs_inv(s: Abs, t: int, regs: Regs)
+    requires s.inv(), 0 <= t < THREADS, user_mode(regs),
+    ensures (Abs { regs: s.regs.update(t, regs), ..s }).inv(),
+{
+    let s2 = Abs { regs: s.regs.update(t, regs), ..s };
+    assert forall|i: int| 0 <= i < THREADS implies user_mode(#[trigger] s2.regs[i]) by {
+        assert(user_mode(s.regs[i]));
+    }
+}
+
+proof fn lemma_result_inv(s: Abs, core: int, v: u64)
+    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    ensures result_spec(s, core, v).inv(),
+{
+    let a = s.current[core].unwrap() as int;
+    assert(user_mode(s.regs[a]));
+    lemma_regs_inv(s, a, with_result(s.regs[a], v));
+}
+
+proof fn lemma_message_inv(s: Abs, t: usize, m: u64, badge: u64)
+    requires s.inv(), t < THREADS,
+    ensures message_spec(s, t, m, badge).inv(),
+{
+    assert(user_mode(s.regs[t as int]));
+    lemma_regs_inv(s, t as int, with_message(s.regs[t as int], m, badge));
+}
+
+proof fn lemma_send_inv(s: Abs, core: int, e: usize, badge: u64, msg: u64, wait: bool)
+    requires
+        s.inv(), 0 <= core < CORES, e < ENDPOINTS, s.current[core] is Some,
+        may_send(s.caps[s.current[core].unwrap() as int], e, badge),
+    ensures
+        send_spec(s, core, e, badge, msg, wait).inv(),
+        s.endpoints[e as int].waiting.len() > 0 && s.endpoints[e as int].receivers ==>
+            send_spec(s, core, e, badge, msg, wait).current == s.current,
+{
+    let ep = s.endpoints[e as int];
+    lemma_result_inv(s, core, OK);
+    lemma_result_inv(s, core, WOULD_BLOCK);
+    let s1 = result_spec(s, core, OK);
+    if ep.waiting.len() > 0 && ep.receivers {
+        let b = ep.waiting[0];
+        assert(ep.waiting.contains(b));
+        lemma_message_inv(s1, b, msg, badge);
+        lemma_wake_inv(message_spec(s1, b, msg, badge), e as int);
+    } else if wait {
+        lemma_block_inv(s1, core, e as int,
+            State::BlockedSending { endpoint: e, badge, reply: None });
+    }
+}
+
+proof fn lemma_receive_inv(s: Abs, core: int, e: usize)
+    requires
+        s.inv(), 0 <= core < CORES, e < ENDPOINTS, s.current[core] is Some,
+        may_receive(s.caps[s.current[core].unwrap() as int], e),
+    ensures receive_spec(s, core, e).inv(),
+{
+    let ep = s.endpoints[e as int];
+    let a = s.current[core].unwrap();
+    lemma_result_inv(s, core, OK);
+    let s1 = result_spec(s, core, OK);
+    if ep.waiting.len() > 0 && !ep.receivers {
+        let b = ep.waiting[0] as int;
+        let badge = s.states[b]->BlockedSending_badge;
+        lemma_message_inv(s1, a, message(s.regs[b]), badge);
+        lemma_release_inv(message_spec(s1, a, message(s.regs[b]), badge), e as int);
+    } else {
+        lemma_block_inv(s1, core, e as int, State::BlockedReceiving { endpoint: e });
+    }
+}
+
+proof fn lemma_call_inv(s: Abs, core: int, e: usize, badge: u64, msg: u64, r: usize)
+    requires
+        s.inv(), 0 <= core < CORES, e < ENDPOINTS, r < ENDPOINTS, s.current[core] is Some,
+        may_send(s.caps[s.current[core].unwrap() as int], e, badge),
+        may_receive(s.caps[s.current[core].unwrap() as int], r),
+    ensures call_spec(s, core, e, badge, msg, r).inv(),
+{
+    let ep = s.endpoints[e as int];
+    if ep.waiting.len() > 0 && ep.receivers {
+        lemma_send_inv(s, core, e, badge, msg, true);
+        let sent = send_spec(s, core, e, badge, msg, true);
+        if reply_busy(sent, r as int) {
+            lemma_result_inv(sent, core, REPLY_BUSY);
+        } else {
+            lemma_block_inv(sent, core, r as int, State::BlockedReceiving { endpoint: r });
+        }
+    } else {
+        lemma_result_inv(s, core, OK);
+        lemma_block_inv(result_spec(s, core, OK), core, e as int,
+            State::BlockedSending { endpoint: e, badge, reply: Some(r) });
+    }
+}
+
+proof fn lemma_syscall_inv(s: Abs, core: int)
+    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    ensures syscall_spec(s, core).inv(),
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]));
+    lemma_result_inv(s, core, OK);
+    lemma_result_inv(s, core, NO_CAPABILITY);
+    lemma_result_inv(s, core, BAD_CALL);
+    match request(s.regs[a]) {
+        Request::Send { slot, msg, wait } => {
+            if let Some(c) = cap_at(s.caps[a], slot) {
+                assert(s.caps[a][slot as int] == Some(c));
+                if c.send { lemma_send_inv(s, core, c.endpoint, c.badge, msg, wait); }
+            }
+        }
+        Request::Receive { slot } => {
+            if let Some(c) = cap_at(s.caps[a], slot) {
+                assert(s.caps[a][slot as int] == Some(c));
+                if c.receive { lemma_receive_inv(s, core, c.endpoint); }
+            }
+        }
+        Request::Call { slot, msg, reply_slot } => {
+            if let (Some(c), Some(r)) = (cap_at(s.caps[a], slot), cap_at(s.caps[a], reply_slot)) {
+                assert(s.caps[a][slot as int] == Some(c));
+                assert(s.caps[a][reply_slot as int] == Some(r));
+                if c.send && r.receive {
+                    lemma_call_inv(s, core, c.endpoint, c.badge, msg, r.endpoint);
+                }
+            }
+        }
+        Request::Yield => { lemma_preempt_inv(result_spec(s, core, OK), core); }
+        Request::Unknown => {}
+    }
+}
+
 proof fn lemma_start_inv(
     s: Abs, t: usize, regs: Regs, space: usize, caps: Seq<Option<Cap>>, priority: usize)
     requires
@@ -1563,7 +1828,7 @@ proof fn lemma_preempt_inv(s: Abs, core: int)
 proof fn lemma_dispatch_inv(s: Abs, core: int, p: int)
     requires
         s.inv(), 0 <= core < CORES, 0 <= p < LEVELS, s.current[core] is None,
-        s.ready[p].len() > 0, s.ready[p].no_duplicates(),
+        s.ready[p].len() > 0,
     ensures dispatch_spec(s, core, p).inv(),
 {
     let t = s.ready[p][0];
@@ -1589,7 +1854,6 @@ proof fn lemma_top(ready: Seq<Seq<usize>>, n: int)
 
 proof fn lemma_wake_inv(s: Abs, e: int)
     requires s.inv(), 0 <= e < ENDPOINTS, s.endpoints[e].waiting.len() > 0,
-        s.endpoints[e].waiting.no_duplicates(),
     ensures wake_spec(s, e).inv(),
 {
     let b = s.endpoints[e].waiting[0];
@@ -1605,7 +1869,7 @@ proof fn lemma_wake_inv(s: Abs, e: int)
 proof fn lemma_release_inv(s: Abs, e: int)
     requires
         s.inv(), 0 <= e < ENDPOINTS, s.endpoints[e].waiting.len() > 0,
-        !s.endpoints[e].receivers, s.endpoints[e].waiting.no_duplicates(),
+        !s.endpoints[e].receivers,
     ensures release_spec(s, e).inv(),
 {
     let b = s.endpoints[e].waiting[0];
