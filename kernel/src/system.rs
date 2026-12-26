@@ -9,7 +9,8 @@
 
 use crate::context::*;
 use crate::ipc::*;
-use crate::paging::*;
+use crate::space::*;
+use crate::spaces::*;
 use vstd::prelude::*;
 
 verus! {
@@ -22,8 +23,12 @@ pub ghost struct System {
     pub cpu: Seq<Regs>,
     /// Physical memory: the 8 bytes at each address that is a multiple of 8.
     pub mem: spec_fn(int) -> u64,
-    /// The page tables. They are in memory too: `inv` says so.
-    pub tables: PageTables,
+    /// The page tables of each address space, if it has any. They are in memory
+    /// too: `inv` says so.
+    pub tables: Seq<Option<Space>>,
+    /// The page tables that each core has loaded: the address of the top one. Its
+    /// MMU uses whatever is there, even if they are not page tables any more.
+    pub roots: Seq<Option<int>>,
     /// Translations that the cores' MMUs remember. They can use these instead of
     /// the tables, even when the tables have changed.
     pub cached: spec_fn(Cached) -> bool,
@@ -45,15 +50,27 @@ pub ghost enum Step {
     /// registers, and to the memory that the MMU lets it write.
     User { core: int },
     /// A core enters the kernel, which does what its specification says.
-    Kernel { core: int, event: Event },
+    Kernel { core: int, event: Event, room: bool },
     /// A device changes its own registers. (No device writes to memory: that
     /// would need an IOMMU to control, and we have neither.)
     Device,
 }
 
 /// Is this what the MMU finds if it reads the tables in memory now?
-pub open spec fn is_current(mem: spec_fn(int) -> u64, tables: PageTables, c: Cached) -> bool {
-    walk(mem, tables.pa(c.space), c.va) == (Walk::Page { pa: c.pa, rights: c.rights })
+pub open spec fn is_current(
+    mem: spec_fn(int) -> u64, tables: Seq<Option<Space>>, c: Cached) -> bool {
+    &&& 0 <= c.space < THREADS && tables[c.space] is Some
+    &&& walk(mem, tables[c.space].unwrap().pa(0), c.va)
+            == (Walk::Page { pa: c.pa, rights: c.rights })
+}
+
+/// Can the MMU of some core find this translation in what it has loaded?
+pub open spec fn is_loaded(s: System, c: Cached) -> bool {
+    exists|core: int| 0 <= core < CORES && (#[trigger] s.roots[core]) is Some
+        && s.kernel.current[core] is Some
+        && c.space == s.kernel.spaces[s.kernel.current[core].unwrap() as int]
+        && walk(s.mem, s.roots[core].unwrap(), c.va)
+            == (Walk::Page { pa: c.pa, rights: c.rights })
 }
 
 /// The real MMU of some core translates `va` for thread `t` to physical address
@@ -77,20 +94,27 @@ pub open spec fn can_write(s: System, t: int, pa: int) -> bool {
         && rights.el0_access && rights.writable
 }
 
-pub open spec fn in_tables(s: System, pa: int) -> bool {
-    s.tables.base <= pa < s.tables.base + TABLES * 4096
+pub open spec fn in_home(h: Home, pa: int) -> bool {
+    h.frame <= pa < h.frame + h.pages * 4096
+}
+
+/// Is this part of some address space's page tables?
+pub open spec fn in_tables(k: Abs, pa: int) -> bool {
+    exists|x: int| 0 <= x < THREADS && (#[trigger] k.homes[x]) is Some
+        && in_home(k.homes[x].unwrap(), pa)
 }
 
 pub open spec fn in_kernel(s: System, pa: int) -> bool {
-    s.tables.kernel_lo <= pa < s.tables.kernel_hi
+    s.kernel.fixed.kernel_lo <= pa < s.kernel.fixed.kernel_hi
 }
 
 /// Can the machine go from `s` to `s2` with this step?
 pub open spec fn next(s: System, s2: System, step: Step) -> bool {
     &&& s2.devices == s.devices
     // MMUs can remember anything they find in the tables, at any time.
-    &&& !(step is Kernel) ==> s2.tables == s.tables && forall|c: Cached| #[trigger] (s2.cached)(c)
-            ==> (s.cached)(c) || is_current(s.mem, s.tables, c)
+    &&& !(step is Kernel) ==> s2.tables == s.tables && s2.roots == s.roots
+            && forall|c: Cached| #[trigger] (s2.cached)(c)
+            ==> (s.cached)(c) || is_current(s.mem, s.tables, c) || is_loaded(s, c)
     &&& match step {
         Step::User { core } => {
             let t = s.kernel.current[core].unwrap() as int;
@@ -100,20 +124,28 @@ pub open spec fn next(s: System, s2: System, step: Step) -> bool {
             &&& forall|c: int| 0 <= c < CORES && c != core ==> #[trigger] s2.cpu[c] == s.cpu[c]
             &&& forall|pa: int| #[trigger] (s2.mem)(pa) != (s.mem)(pa) ==> can_write(s, t, pa)
         }
-        Step::Kernel { core, event } => {
+        Step::Kernel { core, event, room } => {
             &&& 0 <= core < CORES
             &&& event matches Event::Interrupt { endpoint } ==> endpoint < ENDPOINTS
-            &&& s2.kernel == handle_spec(s.kernel, core, s.cpu[core], event)
+            &&& s2.kernel == handle_spec(s.kernel, core, s.cpu[core], event, room)
             &&& s2.cpu == match s2.kernel.current[core] {
                     Some(t) => s.cpu.update(core, s2.kernel.regs[t as int]),
                     None => s.cpu,
                 }
-            // The kernel writes only its own memory. Afterwards that contains
-            // page tables that say what the specification says. (The code is
-            // proved to build them. That its writes reach the MMU is trusted.)
-            &&& forall|pa: int| #[trigger] (s2.mem)(pa) != (s.mem)(pa) ==> in_kernel(s, pa)
-            &&& s2.tables.inv() && s2.tables.in_memory(s2.mem)
-            &&& tables_match(s2.kernel, s2.tables)
+            // This core loads the tables of the thread that it runs next.
+            &&& s2.roots == s.roots.update(core, match s2.kernel.current[core] {
+                    Some(t) => match s2.kernel.homes[t as int] {
+                        Some(h) => Some(h.frame as int),
+                        None => None,
+                    },
+                    None => None,
+                })
+            // The kernel writes only its own memory, and page tables. Afterwards
+            // these say what the specification says. (The code is proved to
+            // build them. That its writes reach the MMU is trusted.)
+            &&& forall|pa: int| #[trigger] (s2.mem)(pa) != (s.mem)(pa) ==>
+                    in_kernel(s, pa) || in_tables(s.kernel, pa) || in_tables(s2.kernel, pa)
+            &&& tables_match(s2.kernel, s2.tables) && in_memory(s2.tables, s2.mem)
             // If pages were removed, the kernel makes all MMUs forget what they
             // remember. (The code is proved to ask for that: see `Next::mmu`.
             // That they do is trusted.) They never remember that nothing was
@@ -130,28 +162,51 @@ pub open spec fn next(s: System, s2: System, step: Step) -> bool {
 }
 
 /// Do these page tables say what the kernel's specification says?
-pub open spec fn tables_match(k: Abs, tables: PageTables) -> bool {
-    &&& k.maps == tables.maps@
-    &&& k.fixed == (Fixed {
-            tables: tables.base as int,
-            kernel_lo: tables.kernel_lo as int,
-            kernel_hi: tables.kernel_hi as int,
-        })
+pub open spec fn tables_match(k: Abs, tables: Seq<Option<Space>>) -> bool {
+    &&& tables.len() == THREADS
+    &&& forall|x: int| 0 <= x < THREADS ==> {
+        &&& k.maps[x] == map_of(#[trigger] tables[x])
+        &&& k.homes[x] == home_of(tables[x])
+        &&& tables[x] is Some ==> tables[x].unwrap().inv()
+    }
+}
+
+pub open spec fn in_memory(tables: Seq<Option<Space>>, mem: spec_fn(int) -> u64) -> bool {
+    forall|x: int| 0 <= x < THREADS && (#[trigger] tables[x]) is Some ==>
+        tables[x].unwrap().in_memory(mem)
 }
 
 /// What must be true at boot, and then always is.
 pub open spec fn inv(s: System) -> bool {
     &&& s.kernel.inv()
-    &&& s.tables.inv()
-    &&& s.tables.in_memory(s.mem)
-    &&& tables_match(s.kernel, s.tables)
+    &&& tables_match(s.kernel, s.tables) && in_memory(s.tables, s.mem)
+    // The memory that capabilities are for is not part of some program's image.
+    &&& images_are_separate(s.kernel)
     // MMUs remember nothing that is no longer true.
     &&& forall|c: Cached| #[trigger] (s.cached)(c) && s.kernel.maps.contains_key(c.space) ==>
             is_current(s.mem, s.tables, c)
+    // What a core has loaded are the page tables of the thread that it runs.
+    &&& roots_ok(s)
     &&& s.cpu.len() == CORES
     &&& forall|c: int| 0 <= c < CORES && s.kernel.current[c] is Some ==>
             user_mode(#[trigger] s.cpu[c])
-    &&& forall|pa: int| #[trigger] (s.devices)(pa) ==> !in_kernel(s, pa)
+    &&& forall|pa: int| #[trigger] (s.devices)(pa) ==>
+            !in_kernel(s, pa) && !is_owned(s.kernel, page_of(pa))
+}
+
+pub open spec fn roots_ok(s: System) -> bool {
+    &&& s.roots.len() == CORES
+    &&& forall|c: int| 0 <= c < CORES && (#[trigger] s.roots[c]) is Some ==> {
+            &&& s.kernel.current[c] is Some
+            &&& s.kernel.homes[s.kernel.current[c].unwrap() as int] matches Some(h)
+                    && s.roots[c] == Some(h.frame as int)
+        }
+}
+
+/// Does somebody own this page?
+pub open spec fn is_owned(s: Abs, frame: u64) -> bool {
+    exists|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS && (#[trigger] s.caps[t][i]) is Some
+        && covers(s.caps[t][i].unwrap().object, frame) && s.caps[t][i].unwrap().own
 }
 
 /// A run of the machine: any interleaving of any steps, for any length.
@@ -411,14 +466,10 @@ pub proof fn theorem_integrity(
 /// ONE WRITER, for the real machine. Take any page that some capability is for.
 /// If one address space can write to it, no other can. And if another can even
 /// read it, then the page is live: everybody who has it knows that it changes.
-///
-/// This needs a sane boot configuration: the pages that capabilities are for are
-/// not also part of some program's image.
 pub proof fn theorem_one_writer_on_machine(
     states: Seq<System>, steps: Seq<Step>, i: int, a: int, v: int, pa: int)
     requires
         is_run(states, steps), 0 <= i < states.len(), 0 <= a < THREADS, 0 <= v < THREADS,
-        images_are_separate(states[0].kernel),
         states[i].kernel.spaces[a] != states[i].kernel.spaces[v],
         some_cap_for(states[i].kernel, page_of(pa)),
         can_write(states[i], a, pa),
@@ -427,7 +478,6 @@ pub proof fn theorem_one_writer_on_machine(
         can_read(states[i], v, pa) ==> is_live(states[i].kernel, page_of(pa)),
 {
     theorem_invariant(states, steps, i);
-    lemma_images_stay_separate(states, steps, i);
     let s = states[i];
     let (va, ra) = choose|va: int, rights: Rights| #[trigger] reaches(s, a, va, pa, rights)
         && rights.el0_access && rights.writable;
@@ -463,56 +513,54 @@ pub open spec fn images_are_separate(s: Abs) -> bool {
             WINDOW <= n < WINDOW + WINDOW_PAGES
 }
 
-proof fn lemma_images_stay_separate(states: Seq<System>, steps: Seq<Step>, i: int)
-    requires
-        is_run(states, steps), 0 <= i < states.len(), images_are_separate(states[0].kernel),
-    ensures images_are_separate(states[i].kernel),
-    decreases i,
+proof fn lemma_step_images(s: System, s2: System, step: Step)
+    requires inv(s), next(s, s2, step),
+    ensures
+        images_are_separate(s2.kernel),
+        forall|frame: u64| #[trigger] is_owned(s2.kernel, frame) ==> is_owned(s.kernel, frame),
 {
-    if i > 0 {
-        lemma_images_stay_separate(states, steps, i - 1);
-        theorem_invariant(states, steps, i - 1);
-        let (s, s2, step) = (states[i - 1], states[i], steps[i - 1]);
-        let (k, k2) = (s.kernel, s2.kernel);
-        lemma_step_spaces(s, s2, step);
-        if let Step::Kernel { core, event } = step {
-            if !is_call(k, core, event) {
-                lemma_only_calls_give(k, core, s.cpu[core], event);
-            } else {
-                let ran = user_ran(k, core, s.cpu[core]);
-                theorem_user_code_is_harmless(k, core, s.cpu[core]);
-                assert(k2.maps == syscall_spec(ran, core).maps);
-                assert(k2.caps == syscall_spec(ran, core).caps);
-                assert forall|frame: u64| #[trigger] some_cap_for(k2, frame) implies
-                    some_cap_for(k, frame) by { lemma_no_new_pages(ran, core, frame); }
-                assert forall|t: int, n: int| 0 <= t < THREADS
-                    && #[trigger] k2.maps[k2.spaces[t] as int].contains_key(n)
-                    && some_cap_for(k2, k2.maps[k2.spaces[t] as int][n].frame) implies
-                        WINDOW <= n < WINDOW + WINDOW_PAGES by {
-                    let r = k.spaces[t] as int;
-                    theorem_memory_needs_capabilities(ran, core, r, n);
-                    lemma_new_pages_in_window(ran, core, r, n);
-                    if k.maps[r].contains_key(n) && k2.maps[r][n] == k.maps[r][n] {
-                        assert(some_cap_for(k, k.maps[r][n].frame));
-                    }
+    let (k, k2) = (s.kernel, s2.kernel);
+    lemma_step_spaces(s, s2, step);
+    if let Step::Kernel { core, event, room } = step {
+        if !is_call(k, core, event) {
+            lemma_only_calls_give(k, core, s.cpu[core], event, room);
+        } else {
+            let ran = user_ran(k, core, s.cpu[core]);
+            theorem_user_code_is_harmless(k, core, s.cpu[core]);
+            assert(k2.maps == syscall_spec(ran, core, room).maps);
+            assert(k2.caps == syscall_spec(ran, core, room).caps);
+            assert forall|frame: u64| #[trigger] some_cap_for(k2, frame) implies
+                some_cap_for(k, frame) by { lemma_no_new_pages(ran, core, frame, room); }
+            assert forall|frame: u64| #[trigger] is_owned(k2, frame) implies
+                is_owned(k, frame) by { lemma_no_new_owner(ran, core, frame, room); }
+            assert forall|t: int, n: int| 0 <= t < THREADS
+                && #[trigger] k2.maps[k2.spaces[t] as int].contains_key(n)
+                && some_cap_for(k2, k2.maps[k2.spaces[t] as int][n].frame) implies
+                    WINDOW <= n < WINDOW + WINDOW_PAGES by {
+                let r = k.spaces[t] as int;
+                theorem_memory_needs_capabilities(ran, core, r, n, room);
+                lemma_new_pages_in_window(ran, core, r, n, room);
+                if k.maps[r].contains_key(n) && k2.maps[r][n] == k.maps[r][n] {
+                    assert(some_cap_for(k, k.maps[r][n].frame));
                 }
             }
         }
     }
 }
 
-/// A system call never makes capabilities for other pages than before.
-proof fn lemma_no_new_pages(s: Abs, core: int, frame: u64)
+/// Nobody owns a page that nobody owned before.
+proof fn lemma_no_new_owner(s: Abs, core: int, frame: u64, room: bool)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
-        some_cap_for(syscall_spec(s, core), frame),
-    ensures some_cap_for(s, frame),
+        is_owned(syscall_spec(s, core, room), frame),
+    ensures is_owned(s, frame),
 {
-    let after = syscall_spec(s, core);
+    let after = syscall_spec(s, core, room);
     let (t, i) = choose|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS
-        && (#[trigger] after.caps[t][i]) is Some && covers(after.caps[t][i].unwrap().object, frame);
+        && (#[trigger] after.caps[t][i]) is Some
+        && covers(after.caps[t][i].unwrap().object, frame) && after.caps[t][i].unwrap().own;
     let u = unit_at(after.caps[t][i].unwrap(), frame);
-    theorem_authority_needs_permission(s, core, t, i, u);
+    theorem_authority_needs_permission(s, core, t, i, u, room);
     if has_unit(s.caps[t], u) {
         let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] s.caps[t][j]) is Some
             && unit_of(u, s.caps[t][j].unwrap());
@@ -527,17 +575,43 @@ proof fn lemma_no_new_pages(s: Abs, core: int, frame: u64)
     }
 }
 
-proof fn lemma_new_pages_in_window(s: Abs, core: int, r: int, n: int)
+/// A system call never makes capabilities for other pages than before.
+proof fn lemma_no_new_pages(s: Abs, core: int, frame: u64, room: bool)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        some_cap_for(syscall_spec(s, core, room), frame),
+    ensures some_cap_for(s, frame),
+{
+    let after = syscall_spec(s, core, room);
+    let (t, i) = choose|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS
+        && (#[trigger] after.caps[t][i]) is Some && covers(after.caps[t][i].unwrap().object, frame);
+    let u = unit_at(after.caps[t][i].unwrap(), frame);
+    theorem_authority_needs_permission(s, core, t, i, u, room);
+    if has_unit(s.caps[t], u) {
+        let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] s.caps[t][j]) is Some
+            && unit_of(u, s.caps[t][j].unwrap());
+        assert(covers(s.caps[t][j].unwrap().object, frame));
+    } else {
+        let x = choose|x: int| 0 <= x < THREADS && #[trigger] can_pass(s, x, t)
+            && may_give(s.caps[x], u);
+        let (g, d) = choose|g: int, d: Cap| 0 <= g < SLOTS && (#[trigger] s.caps[x][g]) is Some
+            && s.caps[x][g].unwrap().grant && #[trigger] unit_of(d, s.caps[x][g].unwrap())
+            && weaker(u, d);
+        assert(covers(s.caps[x][g].unwrap().object, frame));
+    }
+}
+
+proof fn lemma_new_pages_in_window(s: Abs, core: int, r: int, n: int, room: bool)
     requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
     ensures ({
-        let after = syscall_spec(s, core).maps[r];
+        let after = syscall_spec(s, core, room).maps[r];
         after.contains_key(n) ==> s.maps[r].contains_key(n) && after[n] == s.maps[r][n]
             || WINDOW <= n < WINDOW + WINDOW_PAGES
     }),
 {
     let a = s.current[core].unwrap() as int;
     if let Request::Revoke { slot, .. } = request(s.regs[a]) {
-        if let Some(c) = cap_at(s.caps[a], slot) { lemma_revoke(s, core, slot, c); }
+        if let Some(c) = cap_at(s.caps[a], slot) { lemma_revoke(s, core, slot, c, room); }
     }
 }
 
@@ -556,20 +630,14 @@ proof fn lemma_spaces_are_fixed(states: Seq<System>, steps: Seq<Step>, i: int)
 
 // -------------------------------------------------------------- 4. Proofs
 
-proof fn lemma_space(s: System, t: int)
-    requires inv(s), 0 <= t < THREADS,
-    ensures s.tables.is_root(s.kernel.spaces[t] as int),
-{
-    assert(s.kernel.maps.contains_key(s.kernel.spaces[t] as int));
-    s.tables.lemma_roots(s.kernel.spaces[t] as int);
-}
-
 /// Whatever an MMU does, the tables in memory say the same.
 proof fn lemma_reaches(s: System, t: int, va: int, pa: int, rights: Rights)
     requires inv(s), 0 <= t < THREADS, reaches(s, t, va, pa, rights),
     ensures
-        walk(s.mem, s.tables.pa(s.kernel.spaces[t] as int), va) == (Walk::Page { pa, rights }),
+        s.kernel.spaces[t] == t, s.tables[t] is Some, s.tables[t].unwrap().inv(),
+        walk(s.mem, s.tables[t].unwrap().pa(0), va) == (Walk::Page { pa, rights }),
 {
+    assert(s.kernel.spaces[t] == t);
     assert(s.kernel.maps.contains_key(s.kernel.spaces[t] as int));
     if !is_current(s.mem, s.tables, translation(s, t, 0, va, pa, rights)) {
         let core = choose|core: int|
@@ -581,17 +649,20 @@ proof fn lemma_reaches(s: System, t: int, va: int, pa: int, rights: Rights)
 /// What was true in the tables still is, if pages were only added.
 proof fn lemma_still_current(s: System, s2: System, c: Cached)
     requires
-        inv(s), s2.tables.inv(), s2.tables.in_memory(s2.mem), tables_match(s2.kernel, s2.tables),
-        grew(s.kernel.maps, s2.kernel.maps), s2.kernel.fixed == s.kernel.fixed,
+        inv(s), in_memory(s2.tables, s2.mem), tables_match(s2.kernel, s2.tables),
+        grew(s.kernel.maps, s2.kernel.maps),
         s.kernel.maps.contains_key(c.space), s2.kernel.maps.contains_key(c.space),
         is_current(s.mem, s.tables, c),
     ensures is_current(s2.mem, s2.tables, c),
 {
-    s.tables.lemma_roots(c.space);
-    s2.tables.lemma_roots(c.space);
-    s.tables.theorem_walk(s.mem, c.space, c.va);
-    s2.tables.theorem_walk(s2.mem, c.space, c.va);
-    assert(s.kernel.maps[c.space].contains_key(c.va / 4096));
+    let n = c.va / 4096;
+    let t = s.tables[c.space].unwrap();
+    assert(s.kernel.maps[c.space] == map_of(s.tables[c.space]));
+    t.theorem_walk(s.mem, c.va);
+    assert(s.kernel.maps[c.space].contains_key(n));
+    assert(s2.kernel.maps[c.space].contains_key(n));
+    assert(s2.kernel.maps[c.space] == map_of(s2.tables[c.space]));
+    s2.tables[c.space].unwrap().theorem_walk(s2.mem, c.va);
 }
 
 /// The page that contains a physical address.
@@ -606,11 +677,11 @@ proof fn lemma_mapped(s: System, t: int, va: int, pa: int, rights: Rights) -> (n
             && space[n].perms.write == rights.writable
     }),
 {
-    let r = s.kernel.spaces[t] as int;
-    lemma_space(s, t);
     lemma_reaches(s, t, va, pa, rights);
-    s.tables.theorem_walk(s.mem, r, va);
-    s.tables.lemma_leaf(r, va / 4096);
+    let space = s.tables[t].unwrap();
+    space.theorem_walk(s.mem, va);
+    space.theorem_mapping(va / 4096);
+    assert(s.kernel.maps[t] == map_of(s.tables[t]));
     va / 4096
 }
 
@@ -701,29 +772,113 @@ proof fn lemma_policy_take_back(s: System, policy: Policy, a: int, v: int)
     }
 }
 
-/// User code cannot write the kernel's memory.
-proof fn lemma_user_cannot_write_kernel(s: System, t: int, pa: int)
-    requires inv(s), 0 <= t < THREADS, can_write(s, t, pa) || can_read(s, t, pa),
-    ensures !in_kernel(s, pa),
+/// What a user program can access is never part of page tables.
+proof fn lemma_page_is_no_table(k: Abs, t: int, n: int, x: int, pa: int)
+    requires
+        k.inv(), images_are_separate(k), 0 <= t < THREADS, k.maps[t].contains_key(n),
+        k.maps[t][n].perms.user, k.maps[t][n].frame == page_of(pa), 0 <= pa < 0x1_0000_0000_0000,
+        0 <= x < THREADS, k.homes[x] is Some,
+    ensures !in_home(k.homes[x].unwrap(), pa),
 {
-    lemma_space(s, t);
+    let h = k.homes[x].unwrap();
+    assert(page_fits(k.homes[t], k.fixed, n, k.maps[t][n])) by { reveal(maps_ok); }
+    if in_home(h, pa) && !in_kernel_home(h, k.fixed) {
+        // The memory for these tables has an owner...
+        let (u, i) = find_home(k, x);
+        let c = k.caps[u][i].unwrap();
+        assert(caps_ok(k.caps[u]));
+        lemma_page_in_home(c, pa);
+        assert(some_cap_for(k, page_of(pa)));
+        assert(k.spaces[t] == t);
+        assert(n == window_page(n - WINDOW));
+        // ...and so does what is mapped. But they cannot both exist.
+        let (v, j) = find_backing(k, t, n - WINDOW);
+        let d = k.caps[v][j].unwrap();
+        assert(caps_ok(k.caps[v]));
+        lemma_frame_at(d, n - WINDOW);
+        assert(d.object matches Object::Memory { .. });
+        assert(covers(d.object, page_of(pa)));
+        lemma_common_page(c.object, d.object, page_of(pa));
+        assert(!(u == v && i == j));
+        assert(coexist(k.caps[u][i], k.spaces[u], k.caps[v][j], k.spaces[v])) by {
+            reveal(all_compatible);
+        }
+    }
+}
+
+/// The page of an address in this memory is one of its pages.
+proof fn lemma_page_in_home(c: Cap, pa: int)
+    requires cap_ok(c), c.object is Memory, in_home(home_in(c), pa),
+    ensures covers(c.object, page_of(pa)),
+{
+    let f = c.object->Memory_frame;
+    assert(f as int % 4096 == 0);
+    assert((pa / 4096 * 4096 - f) % 4096 == 0);
+}
+
+/// User code can access neither the kernel's memory nor page tables.
+proof fn lemma_user_cannot_access(s: System, t: int, pa: int)
+    requires inv(s), 0 <= t < THREADS, can_write(s, t, pa) || can_read(s, t, pa),
+    ensures !in_kernel(s, pa), !in_tables(s.kernel, pa),
+{
     let (va, rights) = choose|va: int, rights: Rights|
         #[trigger] reaches(s, t, va, pa, rights) && rights.el0_access;
+    let n = lemma_mapped(s, t, va, pa, rights);
     lemma_reaches(s, t, va, pa, rights);
-    s.tables.theorem_protection(s.mem, s.kernel.spaces[t] as int, va);
+    lemma_pa_is_small(s, t, va, pa, rights);
+    let k = s.kernel;
+    assert(page_fits(k.homes[t], k.fixed, n, k.maps[t][n])) by { reveal(maps_ok); }
+    if in_tables(k, pa) {
+        let x = choose|x: int| 0 <= x < THREADS && (#[trigger] k.homes[x]) is Some
+            && in_home(k.homes[x].unwrap(), pa);
+        lemma_page_is_no_table(k, t, n, x, pa);
+    }
+}
+
+proof fn lemma_pa_is_small(s: System, t: int, va: int, pa: int, rights: Rights)
+    requires inv(s), 0 <= t < THREADS, reaches(s, t, va, pa, rights),
+    ensures 0 <= pa < 0x1_0000_0000_0000,
+{
+    lemma_reaches(s, t, va, pa, rights);
+    let space = s.tables[t].unwrap();
+    space.theorem_walk(s.mem, va);
+    space.theorem_mapping(va / 4096);
 }
 
 /// If the tables' memory did not change, they are still there.
 proof fn lemma_tables_stay(s: System, s2: System)
     requires
         inv(s), s2.tables == s.tables,
-        forall|pa: int| in_tables(s, pa) ==> #[trigger] (s2.mem)(pa) == (s.mem)(pa),
-    ensures s2.tables.in_memory(s2.mem),
+        forall|pa: int| in_tables(s.kernel, pa) ==> #[trigger] (s2.mem)(pa) == (s.mem)(pa),
+    ensures in_memory(s2.tables, s2.mem),
 {
-    assert forall|t: int, j: int| 0 <= t < TABLES && 0 <= j < 512 implies
-        (s2.mem)(s2.tables.pa(t) + 8 * j) == #[trigger] s2.tables.entry(t, j) by {
-        assert(in_tables(s, s.tables.pa(t) + 8 * j));
-        assert((s.mem)(s.tables.pa(t) + 8 * j) == s.tables.entry(t, j));
+    assert forall|x: int| 0 <= x < THREADS && (#[trigger] s2.tables[x]) is Some implies
+        s2.tables[x].unwrap().in_memory(s2.mem) by {
+        let space = s.tables[x].unwrap();
+        assert(space.in_memory(s.mem) && space.inv());
+        assert(s.kernel.homes[x] == home_of(s.tables[x]));
+        assert forall|t: int, j: int| 0 <= t < space.used && 0 <= j < 512 implies
+            (s2.mem)(space.pa(t) + 8 * j) == #[trigger] space.entry(t, j) by {
+            assert(in_home(s.kernel.homes[x].unwrap(), space.pa(t) + 8 * j));
+            assert(in_tables(s.kernel, space.pa(t) + 8 * j));
+            assert((s.mem)(space.pa(t) + 8 * j) == space.entry(t, j));
+        }
+    }
+}
+
+/// Devices are not where page tables are.
+proof fn lemma_devices_elsewhere(s: System, pa: int)
+    requires inv(s), (s.devices)(pa), in_tables(s.kernel, pa),
+    ensures false,
+{
+    let k = s.kernel;
+    let x = choose|x: int| 0 <= x < THREADS && (#[trigger] k.homes[x]) is Some
+        && in_home(k.homes[x].unwrap(), pa);
+    if !in_kernel_home(k.homes[x].unwrap(), k.fixed) {
+        let (u, i) = find_home(k, x);
+        assert(caps_ok(k.caps[u]));
+        lemma_page_in_home(k.caps[u][i].unwrap(), pa);
+        assert(is_owned(k, page_of(pa)));
     }
 }
 
@@ -731,10 +886,10 @@ proof fn lemma_step_spaces(s: System, s2: System, step: Step)
     requires inv(s), next(s, s2, step),
     ensures s2.kernel.spaces == s.kernel.spaces,
 {
-    if let Step::Kernel { core, event } = step {
+    if let Step::Kernel { core, event, room } = step {
         if s.kernel.current[core] is Some {
             theorem_user_code_is_harmless(s.kernel, core, s.cpu[core]);
-            lemma_calls_keep_fixed(user_ran(s.kernel, core, s.cpu[core]), core);
+            lemma_calls_keep_fixed(user_ran(s.kernel, core, s.cpu[core]), core, room);
         }
     }
 }
@@ -752,17 +907,17 @@ proof fn lemma_step_policy(s: System, s2: System, step: Step, policy: Policy)
             let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] k.caps[t][j]) is Some
                 && unit_of(u, k.caps[t][j].unwrap());
             assert(holds(k, t, j, u));
-        } else if let Step::Kernel { core, event } = step {
+        } else if let Step::Kernel { core, event, room } = step {
             assert(is_call(k, core, event)) by {
                 if !is_call(k, core, event) {
-                    lemma_only_calls_give(k, core, s.cpu[core], event);
+                    lemma_only_calls_give(k, core, s.cpu[core], event, room);
                     assert(k.caps[t][i] is Some);
                 }
             }
             let ran = user_ran(k, core, s.cpu[core]);
             theorem_user_code_is_harmless(k, core, s.cpu[core]);
-            theorem_authority_needs_permission(ran, core, t, i, u);
-            assert(k2.caps == syscall_spec(ran, core).caps);
+            theorem_authority_needs_permission(ran, core, t, i, u, room);
+            assert(k2.caps == syscall_spec(ran, core, room).caps);
             let c = u;
             assert(may_be_given(ran, t, c));
             let x = choose|x: int| 0 <= x < THREADS && #[trigger] can_pass(ran, x, t)
@@ -819,14 +974,14 @@ proof fn lemma_step_policy_memory(s: System, s2: System, step: Step, policy: Pol
         let page = k2.maps[r][n];
         if k2.maps == k.maps {
             assert(k.maps[r].contains_key(n));
-        } else if let Step::Kernel { core, event } = step {
+        } else if let Step::Kernel { core, event, room } = step {
             if !is_call(k, core, event) {
-                lemma_only_calls_give(k, core, s.cpu[core], event);
+                lemma_only_calls_give(k, core, s.cpu[core], event, room);
             }
             let ran = user_ran(k, core, s.cpu[core]);
             theorem_user_code_is_harmless(k, core, s.cpu[core]);
-            theorem_memory_needs_capabilities(ran, core, r, n);
-            assert(k2.maps == syscall_spec(ran, core).maps);
+            theorem_memory_needs_capabilities(ran, core, r, n, room);
+            assert(k2.maps == syscall_spec(ran, core, room).maps);
             if k.maps[r].contains_key(n) && page == k.maps[r][n] {
                 assert(k.maps[r][n].perms.user);
             } else {
@@ -852,28 +1007,28 @@ proof fn lemma_step_policy_memory(s: System, s2: System, step: Step, policy: Pol
 }
 
 /// System calls leave other cores alone, and address spaces where they are.
-proof fn lemma_calls_keep_fixed(k: Abs, core: int)
+proof fn lemma_calls_keep_fixed(k: Abs, core: int, room: bool)
     requires k.inv(), 0 <= core < CORES, k.current[core] is Some,
     ensures
-        syscall_spec(k, core).fixed == k.fixed,
-        syscall_spec(k, core).spaces == k.spaces,
+        syscall_spec(k, core, room).fixed == k.fixed,
+        syscall_spec(k, core, room).spaces == k.spaces,
         forall|c: int| 0 <= c < CORES && c != core ==>
-            #[trigger] syscall_spec(k, core).current[c] == k.current[c],
+            #[trigger] syscall_spec(k, core, room).current[c] == k.current[c],
 {
     let a = k.current[core].unwrap() as int;
     if let Request::Revoke { slot, .. } = request(k.regs[a]) {
-        if let Some(c) = cap_at(k.caps[a], slot) { lemma_revoke(k, core, slot, c); }
+        if let Some(c) = cap_at(k.caps[a], slot) { lemma_revoke(k, core, slot, c, room); }
     }
 }
 
 /// No event but a system call changes anyone's capabilities or memory.
-proof fn lemma_only_calls_give(k: Abs, core: int, regs: Regs, event: Event)
+proof fn lemma_only_calls_give(k: Abs, core: int, regs: Regs, event: Event, room: bool)
     requires
         k.inv(), 0 <= core < CORES, event_ok(k, core, regs, event),
         !is_call(k, core, event),
     ensures
-        handle_spec(k, core, regs, event).caps =~= k.caps,
-        handle_spec(k, core, regs, event).maps == k.maps,
+        handle_spec(k, core, regs, event, room).caps =~= k.caps,
+        handle_spec(k, core, regs, event, room).maps == k.maps,
 {
 }
 
@@ -921,17 +1076,23 @@ proof fn lemma_step_caches(s: System, s2: System, step: Step)
     match step {
         Step::User { core } => {
             let t = s.kernel.current[core].unwrap() as int;
-            assert forall|pa: int| in_tables(s, pa) implies
+            assert forall|pa: int| in_tables(s.kernel, pa) implies
                 #[trigger] (s2.mem)(pa) == (s.mem)(pa) by {
-                if (s2.mem)(pa) != (s.mem)(pa) { lemma_user_cannot_write_kernel(s, t, pa); }
+                if (s2.mem)(pa) != (s.mem)(pa) { lemma_user_cannot_access(s, t, pa); }
             }
             lemma_tables_stay(s, s2);
         }
-        Step::Kernel { core, event } => {
-            lemma_kernel_step(s, core, event);
-            lemma_maps_keep_spaces(s, s2, core, event);
+        Step::Kernel { core, event, room } => {
+            lemma_kernel_step(s, core, event, room);
+            lemma_maps_keep_spaces(s, s2, core, event, room);
         }
-        Step::Device => { lemma_tables_stay(s, s2); }
+        Step::Device => {
+            assert forall|pa: int| in_tables(s.kernel, pa) implies
+                #[trigger] (s2.mem)(pa) == (s.mem)(pa) by {
+                if (s2.mem)(pa) != (s.mem)(pa) { lemma_devices_elsewhere(s, pa); }
+            }
+            lemma_tables_stay(s, s2);
+        }
     }
     assert forall|c: Cached| #[trigger] (s2.cached)(c) && s2.kernel.maps.contains_key(c.space)
         implies is_current(s2.mem, s2.tables, c) by {
@@ -944,20 +1105,54 @@ proof fn lemma_step_caches(s: System, s2: System, step: Step)
 }
 
 /// A kernel entry neither adds nor removes address spaces.
-proof fn lemma_maps_keep_spaces(s: System, s2: System, core: int, event: Event)
-    requires inv(s), next(s, s2, Step::Kernel { core, event }),
+proof fn lemma_maps_keep_spaces(s: System, s2: System, core: int, event: Event, room: bool)
+    requires inv(s), next(s, s2, Step::Kernel { core, event, room }),
     ensures
         s2.kernel.maps.dom() =~= s.kernel.maps.dom(), s2.kernel.fixed == s.kernel.fixed,
 {
     let k = s.kernel;
     if !is_call(k, core, event) {
-        lemma_only_calls_give(k, core, s.cpu[core], event);
+        lemma_only_calls_give(k, core, s.cpu[core], event, room);
     } else {
         let ran = user_ran(k, core, s.cpu[core]);
         theorem_user_code_is_harmless(k, core, s.cpu[core]);
-        theorem_memory_needs_capabilities(ran, core, 0, 0);
-        assert(s2.kernel.maps == syscall_spec(ran, core).maps);
-        lemma_calls_keep_fixed(ran, core);
+        theorem_memory_needs_capabilities(ran, core, 0, 0, room);
+        assert(s2.kernel.maps == syscall_spec(ran, core, room).maps);
+        lemma_calls_keep_fixed(ran, core, room);
+    }
+}
+
+/// So an MMU finds nothing there but what is in the current page tables.
+proof fn lemma_loaded_is_current(s: System, c: Cached)
+    requires inv(s), is_loaded(s, c),
+    ensures is_current(s.mem, s.tables, c),
+{
+    let core = choose|core: int| 0 <= core < CORES && (#[trigger] s.roots[core]) is Some
+        && s.kernel.current[core] is Some
+        && c.space == s.kernel.spaces[s.kernel.current[core].unwrap() as int]
+        && walk(s.mem, s.roots[core].unwrap(), c.va)
+            == (Walk::Page { pa: c.pa, rights: c.rights });
+    let t = s.kernel.current[core].unwrap() as int;
+    assert(s.kernel.spaces[t] == t);
+    assert(s.kernel.homes[t] == home_of(s.tables[t]));
+}
+
+/// No core is left with page tables that its thread no longer has.
+proof fn lemma_step_roots(s: System, s2: System, step: Step)
+    requires inv(s), next(s, s2, step),
+    ensures roots_ok(s2),
+{
+    if let Step::Kernel { core, event, room } = step {
+        assert forall|c: int| 0 <= c < CORES && (#[trigger] s2.roots[c]) is Some implies {
+            &&& s2.kernel.current[c] is Some
+            &&& s2.kernel.homes[s2.kernel.current[c].unwrap() as int] matches Some(h)
+                    && s2.roots[c] == Some(h.frame as int)
+        } by {
+            if c != core {
+                assert(s2.roots[c] == s.roots[c]);
+                lemma_others_keep_tables(s.kernel, core, s.cpu[core], event, room, c);
+            }
+        }
     }
 }
 
@@ -967,12 +1162,14 @@ proof fn lemma_step_inv(s: System, s2: System, step: Step)
 {
     lemma_step_spaces(s, s2, step);
     lemma_step_caches(s, s2, step);
+    lemma_step_images(s, s2, step);
+    lemma_step_roots(s, s2, step);
     match step {
         Step::User { core } => {
             let t = s.kernel.current[core].unwrap() as int;
-            assert forall|pa: int| in_tables(s, pa) implies
+            assert forall|pa: int| in_tables(s.kernel, pa) implies
                 #[trigger] (s2.mem)(pa) == (s.mem)(pa) by {
-                if (s2.mem)(pa) != (s.mem)(pa) { lemma_user_cannot_write_kernel(s, t, pa); }
+                if (s2.mem)(pa) != (s.mem)(pa) { lemma_user_cannot_access(s, t, pa); }
             }
             lemma_tables_stay(s, s2);
             assert forall|c: int| 0 <= c < CORES && s2.kernel.current[c] is Some implies
@@ -980,9 +1177,9 @@ proof fn lemma_step_inv(s: System, s2: System, step: Step)
                 if c != core { assert(s2.cpu[c] == s.cpu[c]); }
             }
         }
-        Step::Kernel { core, event } => {
-            lemma_kernel_step(s, core, event);
-            lemma_maps_keep_spaces(s, s2, core, event);
+        Step::Kernel { core, event, room } => {
+            lemma_kernel_step(s, core, event, room);
+            lemma_maps_keep_spaces(s, s2, core, event, room);
             assert forall|c: int| 0 <= c < CORES && s2.kernel.current[c] is Some implies
                 user_mode(#[trigger] s2.cpu[c]) by {
                 if c == core {
@@ -992,37 +1189,64 @@ proof fn lemma_step_inv(s: System, s2: System, step: Step)
                 }
             }
         }
-        Step::Device => { lemma_tables_stay(s, s2); }
+        Step::Device => {
+            assert forall|pa: int| in_tables(s.kernel, pa) implies
+                #[trigger] (s2.mem)(pa) == (s.mem)(pa) by {
+                if (s2.mem)(pa) != (s.mem)(pa) { lemma_devices_elsewhere(s, pa); }
+            }
+            lemma_tables_stay(s, s2);
+        }
     }
-    assert(s2.kernel.inv() && s2.tables.inv());
-    assert(s2.tables.in_memory(s2.mem));
-    assert(tables_match(s2.kernel, s2.tables));
+    assert(s2.kernel.inv());
+    assert(tables_match(s2.kernel, s2.tables) && in_memory(s2.tables, s2.mem));
     assert(s2.cpu.len() == CORES);
-    assert forall|pa: int| #[trigger] (s2.devices)(pa) implies !in_kernel(s2, pa) by {
+    assert forall|pa: int| #[trigger] (s2.devices)(pa) implies
+        !in_kernel(s2, pa) && !is_owned(s2.kernel, page_of(pa)) by {
         assert((s.devices)(pa));
     }
 }
 
 /// A kernel entry keeps the invariant, and leaves other cores' threads alone.
-proof fn lemma_kernel_step(s: System, core: int, event: Event)
+proof fn lemma_kernel_step(s: System, core: int, event: Event, room: bool)
     requires
         inv(s), 0 <= core < CORES,
         event matches Event::Interrupt { endpoint } ==> endpoint < ENDPOINTS,
     ensures ({
-        let k2 = handle_spec(s.kernel, core, s.cpu[core], event);
+        let k2 = handle_spec(s.kernel, core, s.cpu[core], event, room);
         &&& k2.inv()
         &&& forall|c: int| 0 <= c < CORES && c != core ==>
                 #[trigger] k2.current[c] == s.kernel.current[c]
     }),
 {
-    theorem_entries_keep_invariant(s.kernel, core, s.cpu[core], event);
+    theorem_entries_keep_invariant(s.kernel, core, s.cpu[core], event, room);
     if s.kernel.current[core] is Some {
         theorem_user_code_is_harmless(s.kernel, core, s.cpu[core]);
-        lemma_calls_keep_fixed(user_ran(s.kernel, core, s.cpu[core]), core);
+        lemma_calls_keep_fixed(user_ran(s.kernel, core, s.cpu[core]), core, room);
     }
 }
 
 /// One step of the integrity theorem.
+/// What `v` can read does not become part of page tables either.
+proof fn lemma_not_in_new_tables(s: System, s2: System, step: Step, v: int, pa: int)
+    requires
+        inv(s), next(s, s2, step), 0 <= v < THREADS, can_read(s, v, pa),
+        s2.kernel.maps[s.kernel.spaces[v] as int] == s.kernel.maps[s.kernel.spaces[v] as int],
+    ensures !in_tables(s2.kernel, pa),
+{
+    let k2 = s2.kernel;
+    let (va, rights) = choose|va: int, rights: Rights|
+        #[trigger] reaches(s, v, va, pa, rights) && rights.el0_access;
+    let n = lemma_mapped(s, v, va, pa, rights);
+    lemma_reaches(s, v, va, pa, rights);
+    lemma_pa_is_small(s, v, va, pa, rights);
+    lemma_step_inv(s, s2, step);
+    if in_tables(k2, pa) {
+        let x = choose|x: int| 0 <= x < THREADS && (#[trigger] k2.homes[x]) is Some
+            && in_home(k2.homes[x].unwrap(), pa);
+        lemma_page_is_no_table(k2, v, n, x, pa);
+    }
+}
+
 proof fn lemma_step_integrity(s: System, s2: System, step: Step, v: int)
     requires
         inv(s), next(s, s2, step), 0 <= v < THREADS,
@@ -1039,8 +1263,9 @@ proof fn lemma_step_integrity(s: System, s2: System, step: Step, v: int)
     lemma_step_keeps_space(s, s2, step, v);
     assert forall|pa: int| #[trigger] can_read(s, v, pa) && !(s.devices)(pa) implies
         (s2.mem)(pa) == (s.mem)(pa) by {
-        lemma_user_cannot_write_kernel(s, v, pa);
+        lemma_user_cannot_access(s, v, pa);
         if (s2.mem)(pa) != (s.mem)(pa) {
+            if step is Kernel { lemma_not_in_new_tables(s, s2, step, v, pa); }
             if let Step::User { core } = step {
                 let a = s.kernel.current[core].unwrap() as int;
                 assert(can_write(s, a, pa) && can_read(s, v, pa));
@@ -1048,9 +1273,9 @@ proof fn lemma_step_integrity(s: System, s2: System, step: Step, v: int)
             }
         }
     }
-    if let Step::Kernel { core, event } = step {
-        lemma_kernel_step(s, core, event);
-        lemma_kernel_integrity(s, core, event, v);
+    if let Step::Kernel { core, event, room } = step {
+        lemma_kernel_step(s, core, event, room);
+        lemma_kernel_integrity(s, core, event, v, room);
         if let State::Running(c) = s.kernel.states[v] {
             assert(s.kernel.current[c as int] == Some(v as usize));
         }
@@ -1062,7 +1287,7 @@ proof fn lemma_step_integrity(s: System, s2: System, step: Step, v: int)
 
 /// A thread that cannot take back anything `v` uses does not disturb it with
 /// this system call.
-proof fn lemma_not_taken_back(s: System, ran: Abs, core: int, v: int)
+proof fn lemma_not_taken_back(s: System, ran: Abs, core: int, v: int, room: bool)
     requires
         ran.inv(), 0 <= core < CORES, s.kernel.current[core] is Some, 0 <= v < THREADS,
         ran == user_ran(s.kernel, core, ran.regs[s.kernel.current[core].unwrap() as int]),
@@ -1071,7 +1296,7 @@ proof fn lemma_not_taken_back(s: System, ran: Abs, core: int, v: int)
         s.kernel.spaces[s.kernel.current[core].unwrap() as int] != s.kernel.spaces[v],
     ensures
         request(ran.regs[s.kernel.current[core].unwrap() as int]) is Revoke ==> {
-            let after = syscall_spec(ran, core);
+            let after = syscall_spec(ran, core, room);
             &&& after.states[v] == ran.states[v] && after.regs[v] == ran.regs[v]
             &&& after.caps[v] == ran.caps[v]
             &&& after.maps[ran.spaces[v] as int] == ran.maps[ran.spaces[v] as int]
@@ -1083,7 +1308,7 @@ proof fn lemma_not_taken_back(s: System, ran: Abs, core: int, v: int)
             assert(s.kernel.caps[a][slot as int] == Some(c));
             if uses(ran, v, c.object) { assert(uses(s.kernel, v, c.object)); }
         }
-        theorem_revoke_is_fair(ran, core, slot, force, v);
+        theorem_revoke_is_fair(ran, core, slot, force, v, room);
     }
 }
 
@@ -1098,23 +1323,23 @@ proof fn lemma_step_keeps_space(s: System, s2: System, step: Step, v: int)
     ensures
         s2.kernel.maps[s.kernel.spaces[v] as int] == s.kernel.maps[s.kernel.spaces[v] as int],
 {
-    if let Step::Kernel { core, event } = step {
+    if let Step::Kernel { core, event, room } = step {
         let (k, k2) = (s.kernel, s2.kernel);
         if !is_call(k, core, event) {
-            lemma_only_calls_give(k, core, s.cpu[core], event);
+            lemma_only_calls_give(k, core, s.cpu[core], event, room);
         } else {
             let ran = user_ran(k, core, s.cpu[core]);
-            assert(k2.maps == syscall_spec(ran, core).maps);
+            assert(k2.maps == syscall_spec(ran, core, room).maps);
             assert(ran.maps == k.maps && ran.spaces == k.spaces);
             theorem_user_code_is_harmless(k, core, s.cpu[core]);
-            lemma_not_taken_back(s, ran, core, v);
+            lemma_not_taken_back(s, ran, core, v, room);
             let a = k.current[core].unwrap() as int;
             assert forall|t: usize| t < THREADS && #[trigger] may_control(ran.caps[a], t)
                 implies ran.spaces[t as int] != ran.spaces[v] by {
                 assert(may_control(k.caps[a], t));
             }
             if !(request(ran.regs[a]) is Revoke) {
-                lemma_other_spaces(ran, core, k.spaces[v] as int);
+                lemma_other_spaces(ran, core, k.spaces[v] as int, room);
             }
         }
     }
@@ -1122,7 +1347,7 @@ proof fn lemma_step_keeps_space(s: System, s2: System, step: Step, v: int)
 
 /// Mapping and unmapping changes only the address space of the caller, or of a
 /// thread that it controls.
-proof fn lemma_other_spaces(s: Abs, core: int, r: int)
+proof fn lemma_other_spaces(s: Abs, core: int, r: int, room: bool)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         !(request(s.regs[s.current[core].unwrap() as int]) is Revoke),
@@ -1130,7 +1355,7 @@ proof fn lemma_other_spaces(s: Abs, core: int, r: int)
         forall|t: usize| t < THREADS
             && #[trigger] may_control(s.caps[s.current[core].unwrap() as int], t) ==>
                 s.spaces[t as int] != r,
-    ensures syscall_spec(s, core).maps[r] == s.maps[r],
+    ensures syscall_spec(s, core, room).maps[r] == s.maps[r],
 {
     let a = s.current[core].unwrap() as int;
     match request(s.regs[a]) {
@@ -1142,7 +1367,7 @@ proof fn lemma_other_spaces(s: Abs, core: int, r: int)
 }
 
 /// The kernel's part: neither handling the event nor scheduling disturbs `v`.
-proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
+proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int, room: bool)
     requires
         inv(s), 0 <= core < CORES, 0 <= v < THREADS,
         s.kernel.current[core] != Some(v as usize),
@@ -1154,7 +1379,7 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
         event matches Event::Interrupt { endpoint } ==>
             endpoint < ENDPOINTS && !may_receive(s.kernel.caps[v], endpoint),
     ensures ({
-        let k2 = handle_spec(s.kernel, core, s.cpu[core], event);
+        let k2 = handle_spec(s.kernel, core, s.cpu[core], event, room);
         &&& k2.regs[v] == s.kernel.regs[v]
         &&& k2.caps[v] == s.kernel.caps[v]
         &&& k2.states[v] == s.kernel.states[v]
@@ -1162,8 +1387,8 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
     }),
 {
     let k = s.kernel;
-    let handled = event_spec(k, core, s.cpu[core], event);
-    theorem_entries_keep_invariant(k, core, s.cpu[core], event);
+    let handled = event_spec(k, core, s.cpu[core], event, room);
+    theorem_entries_keep_invariant(k, core, s.cpu[core], event, room);
     if let Event::Interrupt { endpoint } = event {
         // Whoever gets the message was waiting there, so may receive there.
         let waiting = k.endpoints[endpoint as int].waiting;
@@ -1172,9 +1397,9 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
         let ran = user_ran(k, core, s.cpu[core]);
         theorem_user_code_is_harmless(k, core, s.cpu[core]);
         if is_call(k, core, event) {
-            lemma_not_taken_back(s, ran, core, v);
+            lemma_not_taken_back(s, ran, core, v, room);
             assert(!may_control(ran.caps[a as int], v as usize));
-            if !(request(ran.regs[a as int]) is Revoke) { theorem_isolation(ran, core, v); }
+            if !(request(ran.regs[a as int]) is Revoke) { theorem_isolation(ran, core, v, room); }
         } else {
             lemma_end_isolation(ran, core, State::Inactive, v);
             lemma_end_isolation(ran, core, State::Faulted, v);
@@ -1201,68 +1426,94 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
 
 // ------------------------------------------------------- 5. Sanity checks
 
+/// Address spaces for that: the first has page tables, and all are empty.
+fn example_spaces(tables: &'static mut [[u64; 512]], base: u64) -> (spaces: Spaces)
+    requires
+        0 < old(tables)@.len(), base % 4096 == 0,
+        base + old(tables)@.len() * 4096 <= 0x1_0000_0000_0000,
+    ensures
+        spaces.inv(), maps_ok(spaces.maps(), spaces.homes(), fixed_of(spaces)),
+        starts_empty(spaces),
+        spaces.list@[0] is Some,
+        forall|x: int| 1 <= x < THREADS ==> (#[trigger] spaces.list@[x]) is None,
+        forall|x: int| 0 <= x < THREADS ==>
+            #[trigger] map_of(spaces.list@[x]) == IMap::<int, Mapping>::empty(),
+{
+    let end = base + tables.len() as u64 * 4096;
+    let first = Space::new(tables, base);
+    let spaces = Spaces {
+        list: [
+            Some(first), None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
+        ],
+        kernel_lo: base, kernel_hi: end,
+    };
+    proof {
+        spaces.lemma_maps();
+        assert(first.map() =~= IMap::<int, Mapping>::empty());
+        assert(maps_ok(spaces.maps(), spaces.homes(), fixed_of(spaces))) by { reveal(maps_ok); }
+    }
+    spaces
+}
+
 /// A theorem says nothing if its assumptions can never hold. This builds a
 /// kernel and page tables with our real code, and checks that they do hold.
 /// Thread 0 may send to thread 1, and pass on that right; the others are on
-/// their own, and thread 2 has an address space to itself. Never run.
-pub fn example(tables: &'static mut PageTables, base: u64) -> (ok: bool)
-    requires base % 4096 == 0, base + TABLES * 4096 <= 0x1_0000_0000_0000,
+/// their own. Thread 0 has page tables. Never run.
+pub fn example(tables: &'static mut [[u64; 512]], base: u64) -> (ok: bool)
+    requires
+        0 < old(tables)@.len(), base % 4096 == 0,
+        base + old(tables)@.len() * 4096 <= 0x1_0000_0000_0000,
 {
-    tables.init(base, base, base + TABLES as u64 * 4096);
-    let Some(space) = tables.new_space() else { return false; };
-    let Ok(_) = tables.add_window(space) else { return false; };
-    let ghost with_one = tables.maps@;
-    let Some(own) = tables.new_space() else { return false; };
-    let Ok(_) = tables.add_window(own) else { return false; };
-    assert(window_is_empty(tables.maps@[own as int]));
-    assert(window_is_empty(tables.maps@[space as int]));
-    assert(own != space);
-    let mut spaces = [space; THREADS];
-    spaces[2] = own;
-    let mut k = Kernel::new([false; ENDPOINTS], tables, spaces);
+    let spaces = example_spaces(tables, base);
+    let mut k = Kernel::new([false; ENDPOINTS], spaces);
     let object = Object::Endpoint(0);
     let boot = Context::starting_at(0);
     let mut caps = [None; SLOTS];
-    if !k.start(2, boot, own, caps, 1) { return false; }
+    if !k.start(2, boot, 2, caps, 1) { return false; }
     caps[0] = Some(Cap {
         object, send: true, receive: false, grant: true, own: false, badge: 1, mapped: None,
     });
-    if !k.start(0, boot, space, caps, 1) { return false; }
+    if !k.start(0, boot, 0, caps, 1) { return false; }
     caps[0] = Some(Cap {
         object, send: false, receive: true, grant: false, own: true, badge: 0, mapped: None,
     });
-    if !k.start(1, boot, space, caps, 1) { return false; }
-    proof { lemma_example(k@, *k.tables, space, own); }
+    if !k.start(1, boot, 1, caps, 1) { return false; }
+    proof {
+        k.spaces.lemma_maps();
+        lemma_example(k@, k.spaces.list@);
+    }
     true
 }
 
-proof fn lemma_example(k: Abs, tables: PageTables, space: usize, own: usize)
+proof fn lemma_example(k: Abs, tables: Seq<Option<Space>>)
     requires
-        k.inv(), tables.inv(), tables_match(k, tables), space != own,
-        forall|t: int| 0 <= t < THREADS ==>
-            #[trigger] k.spaces[t] == (if t == 2 { own } else { space }),
-        tables.maps@[own as int] == Map::<int, Mapping>::empty(),
+        k.inv(), tables_match(k, tables), tables[0] is Some,
+        forall|t: int| 1 <= t < THREADS ==> (#[trigger] tables[t]) is None,
+        forall|t: int| 0 <= t < THREADS ==> k.maps[t] =~= IMap::<int, Mapping>::empty(),
         k.caps[0][0] is Some,
         forall|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS
             && (#[trigger] k.caps[t][i]) is Some ==> k.caps[t][i].unwrap().object is Endpoint,
         forall|i: int| 0 <= i < SLOTS ==> (#[trigger] k.caps[2][i]) is None,
 {
+    let first = tables[0].unwrap();
     let s = System {
         kernel: k,
         cpu: Seq::new(CORES as nat, |c: int| k.regs[0]),
-        mem: tables.mem(),
+        mem: first.mem(),
         tables,
+        roots: Seq::new(CORES as nat, |c: int| None),
         cached: |c: Cached| false,
         devices: |pa: int| false,
     };
-    tables.lemma_mem_contains_tables();
+    first.lemma_mem_contains_tables();
     assert(user_mode(k.regs[0]));
     assert(inv(s));
     // So a run exists: at least the one with no steps.
     assert(is_run(seq![s], Seq::empty()));
     // Let every thread but number 2 have anything at all.
     let policy: Policy = |t: int, c: Cap| t != 2 && c.object != Object::Thread(2);
-    assert(k.spaces[2] == own);
+    assert forall|t: int| 0 <= t < THREADS implies #[trigger] k.spaces[t] == t by {}
     assert forall|t: int, n: int| 0 <= t < THREADS
         && #[trigger] k.maps[k.spaces[t] as int].contains_key(n)
         && k.maps[k.spaces[t] as int][n].perms.user implies ({

@@ -21,9 +21,9 @@ global_asm!(
     ".text",
     ".global _start",
     "_start:",
-    "adrp x1, __stack_top", // x0 is an argument from whoever started us
-    "add  x1, x1, :lo12:__stack_top",
-    "mov  sp, x1",
+    "adrp x9, __stack_top", // x0 and x1 are arguments from whoever started us
+    "add  x9, x9, :lo12:__stack_top",
+    "mov  sp, x9",
     "bl   main",
     "brk  #0",
 );
@@ -201,12 +201,19 @@ impl Receiver {
 pub struct Memory {
     pub slot: u64,
     pub pages: usize,
+    /// The number of the first page in physical memory, or 0 if we do not know. It
+    /// only helps to see where large pages fit.
+    pub first: usize,
 }
 
 pub const PAGE_SIZE: usize = 4096;
 /// The kernel lets us map pages from here on, at `PLACES` consecutive places.
 const WINDOW: usize = 0x4000_0000;
-pub const PLACES: usize = 0x4_0000;
+pub const PLACES: usize = (1 << 35) - WINDOW / PAGE_SIZE;
+/// Large pages have this many ordinary ones. (There are even larger ones.) They
+/// need fewer page tables, but only fit where addresses are aligned like the
+/// memory is.
+const LARGE: usize = 512;
 
 /// Memory we can read, and nobody can change. Goes away with this value.
 pub struct ReadView(Memory, usize);
@@ -215,7 +222,7 @@ pub struct WriteView(Memory, usize);
 
 impl Memory {
     pub const fn page(slot: u64) -> Memory {
-        Memory { slot, pages: 1 }
+        Memory { slot, pages: 1, first: 0 }
     }
 
     /// Cut memory that we own in two. The first part has `at` pages, and keeps
@@ -228,15 +235,20 @@ impl Memory {
         }
         check(result)?;
         Ok((
-            Memory { slot: self.slot, pages: at },
-            Memory { slot: into, pages: self.pages - at },
+            Memory { pages: at, ..self },
+            Memory { slot: into, pages: self.pages - at, first: self.first + at },
         ))
     }
 
     /// Undo that. `next` has to come right after this. Its slot is empty then.
     pub fn merge(self, next: Memory) -> Result<Memory, Error> {
         page_call(18, self.slot, next.slot, 0)?;
-        Ok(Memory { slot: self.slot, pages: self.pages + next.pages })
+        Ok(Memory { pages: self.pages + next.pages, ..self })
+    }
+
+    /// The first place from here on where large pages fit.
+    pub fn good_place(self, place: usize) -> usize {
+        place + self.first.wrapping_sub(place + WINDOW / PAGE_SIZE) % LARGE
     }
 
     fn map(self, place: usize, expect: u64) -> Result<usize, Error> {
@@ -411,33 +423,51 @@ impl Thread {
         Ok(asked)
     }
 
+    /// Give it page tables, in memory that we own. We keep that, but cannot use
+    /// it for anything else until `strip`.
+    pub fn furnish(self, memory: Memory) -> Result<(), Error> {
+        page_call(19, self.0, memory.slot, 0)
+    }
+
+    pub fn strip(self, memory: Memory) -> Result<(), Error> {
+        page_call(20, self.0, memory.slot, 0)
+    }
+
     /// Start a program in memory that we own, and lend it what it needs of that.
     /// It has no other capabilities than the ones it was given before.
     ///
-    /// The image has to be made for this: see build.sh. We need four empty
-    /// `slots`, and `place` has to be free in our address space.
-    pub fn load(self, image: &[u8], memory: Memory, slots: [u64; 4], place: usize, argument: u64,
+    /// The image has to be made for this: see build.sh. We need up to 9 empty
+    /// `slots`, and a free part of our address space from `place`.
+    pub fn load(self, image: &[u8], memory: Memory, slots: &[u64], place: usize, argument: u64,
         priority: u64) -> Result<Loaded, Error> {
         let word = |i: usize| u64::from_le_bytes(image[8 * i..][..8].try_into().unwrap());
         let [entry, text_end, rodata_end, data_end, stack_bottom, stack_top, file_end] =
             [0, 1, 2, 3, 4, 5, 6].map(|i| word(i) as usize);
-        let (mut loaded, mut slots) = (Loaded { parts: [None; 4], rest: memory }, slots.iter());
         let parts = [
             (WINDOW, text_end, 4), // code
             (text_end, rodata_end, 0),
             (rodata_end, data_end, 1),
             (stack_bottom, stack_top, 1),
         ];
+        let mut loaded = Loaded { pieces: [None; 9], used: 0, rest: memory };
+        let tables = loaded.cut(
+            2 + parts.iter().map(|p| tables_for((p.1 - p.0) / PAGE_SIZE)).sum::<usize>(), slots)?;
+        self.furnish(tables)?;
         for (i, (start, end, how)) in parts.into_iter().enumerate() {
             let pages = (end - start) / PAGE_SIZE;
             if pages == 0 {
                 continue;
             }
-            let (part, rest) = loaded.rest.split(pages, *slots.next().unwrap())?;
-            loaded.parts[i] = Some(part);
-            loaded.rest = rest;
+            if pages >= LARGE {
+                // Leave a gap, so that large pages fit.
+                let gap = (start / PAGE_SIZE).wrapping_sub(loaded.rest.first) % LARGE;
+                if gap != 0 {
+                    loaded.cut(gap, slots)?;
+                }
+            }
+            let part = loaded.cut(pages, slots)?;
             {
-                let mut view = part.write(place)?;
+                let mut view = part.write(part.good_place(place))?;
                 // The file may end before this part does, or before it begins.
                 let from = (start - WINDOW).min(image.len());
                 let to = (end.min(file_end) - WINDOW).clamp(from, image.len());
@@ -459,10 +489,15 @@ impl Thread {
     /// Stop it, take back our memory, and empty its slots.
     pub fn clean_up(self, loaded: Loaded) -> Result<Memory, Error> {
         self.stop()?;
+        let pieces = || loaded.pieces.iter().take(loaded.used).flatten();
+        for piece in pieces().skip(1) {
+            piece.take_back(true)?;
+        }
+        // Now nothing is mapped any more, so it needs no page tables.
+        self.strip(loaded.pieces[0].unwrap())?;
         let mut memory = loaded.rest;
-        for part in loaded.parts.into_iter().flatten().rev() {
-            part.take_back(true)?;
-            memory = part.merge(memory)?;
+        for piece in pieces().rev() {
+            memory = piece.merge(memory)?;
         }
         for slot in 0..SLOTS {
             match page_call_for(self.0 + 1, 9, slot, 0, 0) {
@@ -475,15 +510,41 @@ impl Thread {
     }
 }
 
+/// How many page tables this much memory can need, in one piece, if large pages
+/// fit. (The two at the top are extra.)
+fn tables_for(pages: usize) -> usize {
+    match pages {
+        0 => 0,
+        1..LARGE => 4,
+        _ => 6 + pages / (LARGE * LARGE),
+    }
+}
+
 /// The memory that a program is using, and what is left.
 pub struct Loaded {
-    parts: [Option<Memory>; 4], // in this order
+    /// In this order: page tables, and then everything else.
+    pieces: [Option<Memory>; 9],
+    used: usize,
     rest: Memory,
 }
 
 impl Loaded {
+    fn cut(&mut self, pages: usize, slots: &[u64]) -> Result<Memory, Error> {
+        let slot = *slots.get(self.used).ok_or(Error::InUse)?;
+        let (piece, rest) = self.rest.split(pages, slot)?;
+        self.pieces[self.used] = Some(piece);
+        self.used += 1;
+        self.rest = rest;
+        Ok(piece)
+    }
+
     pub fn pages(&self) -> usize {
-        self.parts.iter().flatten().map(|part| part.pages).sum()
+        self.pieces.iter().flatten().map(|piece| piece.pages).sum()
+    }
+
+    /// How many of those are for page tables.
+    pub fn table_pages(&self) -> usize {
+        self.pieces[0].map_or(0, |piece| piece.pages)
     }
 }
 

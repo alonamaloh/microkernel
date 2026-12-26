@@ -64,8 +64,6 @@ pub struct Part {
 }
 
 impl Image {
-    /// Call this only while the boot table is in use: the kernel's real tables
-    /// do not map the images.
     pub fn open<const N: usize>(bytes: &'static Bytes<N>) -> Image {
         assert!(N >= size_of::<Header>());
         let start = bytes.0.get();

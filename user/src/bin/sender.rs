@@ -31,7 +31,7 @@ extern "C" fn main() -> ! {
     assert_eq!(SQUARE.send_with(1, console), Err(Error::NoCapability));
     println!("passing on a capability without permission: refused");
 
-    let kernel = 0xffff_ff80_4020_0000 as *const u64;
+    let kernel = 0xffff_0000_4020_0000 as *const u64;
     let secret = unsafe { kernel.read_volatile() };
     println!("read the kernel's memory: {secret:#x}"); // never reached
     stop()

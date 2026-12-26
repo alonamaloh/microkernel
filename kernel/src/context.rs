@@ -61,6 +61,10 @@ pub struct Regs {
 //     except for STOP:
 //     GIVE       passes on a capability: see x4, x5 and x6 above
 //     TAKE       moves a page or a thread from its slot x1 to our slot, in x6
+//     FURNISH    gives it page tables, in the memory in our slot x1. We keep that,
+//                but cannot do anything else with it. Without this, nothing can be
+//                mapped for the thread
+//     STRIP      undoes that. Nothing may be mapped any more
 //     START      at address x1, with x2 in its x0, and priority x3, which cannot
 //                be higher than ours
 //     STOP       fails with WOULD_BLOCK while another core still runs it
@@ -86,13 +90,16 @@ pub const STOP: u64 = 15;
 pub const EXIT: u64 = 16;
 pub const SPLIT: u64 = 17;
 pub const MERGE: u64 = 18;
+pub const FURNISH: u64 = 19;
+pub const STRIP: u64 = 20;
 
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
 pub const BAD_CALL: u64 = 2;
 pub const NO_CAPABILITY: u64 = 3;
 pub const REPLY_BUSY: u64 = 4;  // sent, but others are sending to our reply endpoint
-pub const CANNOT_MAP: u64 = 5;  // bad address, or something is there already
+pub const CANNOT_MAP: u64 = 5;  // bad address, something is there already, or
+                                // there is no room for page tables
 pub const IN_USE: u64 = 6;      // the page is lent, or mapped, in a way that prevents this
 pub const REVOKED: u64 = 7;     // the endpoint's owner revoked it while we waited
 
@@ -125,6 +132,8 @@ pub enum Request {
     Exit,
     Split { slot: u64, at: u64, into: Option<u64> },
     Merge { slot: u64, other: u64 },
+    Furnish { thread: u64, slot: u64 },
+    Strip { thread: u64, slot: u64 },
     Unknown,
 }
 
@@ -192,6 +201,8 @@ pub open spec fn request(r: Regs) -> Request {
     else if r.x[7] == EXIT { Request::Exit }
     else if r.x[7] == SPLIT { Request::Split { slot, at: msg, into: into(r) } }
     else if r.x[7] == MERGE { Request::Merge { slot, other: msg } }
+    else if r.x[7] == FURNISH { Request::Furnish { thread: slot, slot: msg } }
+    else if r.x[7] == STRIP { Request::Strip { thread: slot, slot: msg } }
     else { Request::Unknown }
 }
 
@@ -280,6 +291,8 @@ impl Context {
         else if self.x[7] == EXIT { Request::Exit }
         else if self.x[7] == SPLIT { Request::Split { slot, at: msg, into } }
         else if self.x[7] == MERGE { Request::Merge { slot, other: msg } }
+        else if self.x[7] == FURNISH { Request::Furnish { thread: slot, slot: msg } }
+        else if self.x[7] == STRIP { Request::Strip { thread: slot, slot: msg } }
         else { Request::Unknown }
     }
 

@@ -6,8 +6,11 @@
 .section .text.boot, "ax"
 .global _start
 _start:                         // core 0 starts here, with the MMU off
-    adrp x0, boot_table         // adrp/adr give addresses relative to where we
-    bl   enable_mmu             // are running, so they are physical here...
+    adrp x0, boot_root          // adrp/adr give addresses relative to where we
+    adrp x1, boot_table         // are running, so they are physical here...
+    orr  x1, x1, #3
+    str  x1, [x0]               // the root points to the next table
+    bl   enable_mmu
     ldr  x1, =1f                // ...while ldr = gives the high address
     br   x1                     // leave low addresses for good
 1:  ldr  x0, =vectors
@@ -30,7 +33,7 @@ _start:                         // core 0 starts here, with the MMU off
 .global _start_secondary
 _start_secondary:               // core 1 starts here, when core 0 asks
     mov  x19, x0                // the kernel tables' address, from core 0
-    adrp x0, boot_table
+    adrp x0, boot_root
     bl   enable_mmu
     ldr  x1, =1f
     br   x1
@@ -55,10 +58,10 @@ enable_mmu:
     // Memory types an entry can select: 0 = normal cached RAM, 1 = device.
     ldr  x1, =0x04ff
     msr  mair_el1, x1
-    // For each half: 39-bit addresses, 4 KB pages, and the MMU reads tables
+    // For each half: 48-bit addresses, 4 KB pages, and the MMU reads tables
     // through the shared caches.
-    ldr  x1, =(25 | (1 << 8) | (1 << 10) | (3 << 12))
-    ldr  x2, =((25 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30))
+    ldr  x1, =(16 | (1 << 8) | (1 << 10) | (3 << 12))
+    ldr  x2, =((16 << 16) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30))
     orr  x1, x1, x2
     mrs  x2, id_aa64mmfr0_el1   // physical address size this CPU supports
     and  x2, x2, #0xf
@@ -90,7 +93,7 @@ enable_mmu:
 .global use_kernel_tables
 use_kernel_tables:
     adr  x1, 1f
-    and  x1, x1, #0x7fffffffff  // the same instruction's low address
+    and  x1, x1, #0xffffffffffff // the same instruction's low address
     br   x1
 1:  adrp x2, empty_table
     msr  ttbr1_el1, x2
@@ -109,10 +112,12 @@ use_kernel_tables:
     isb
     ret
 
-// The only table we do not prove anything about: two 1 GB blocks, used for the
+// The only tables we do not prove anything about: two 1 GB blocks, used for the
 // first moments of each core. Devices are in the first, RAM in the second.
 .section .data, "aw"
 .balign 4096
+boot_root:
+    .fill 512, 8, 0
 boot_table:
     .quad 0x0060000000000705    // device, read-write
     .quad 0x0040000040000701    // RAM, everything allowed to the kernel

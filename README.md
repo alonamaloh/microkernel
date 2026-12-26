@@ -10,9 +10,10 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
 
     tools/get-verus.sh      # once: fetch the exact Verus version we use
     cd kernel
-    ./check.sh              # check our proofs (about 2 seconds)
-    ./run.sh                # verify everything, build and boot (about 20 seconds)
+    ./check.sh              # check our proofs (about 30 seconds)
+    ./run.sh                # verify everything, build and boot (about a minute)
     ./boot.sh               # boot the last build; `./boot.sh tcg` emulates
+    MEMORY=4G ./boot.sh     # with more memory: this also runs a 3 GB program
     ./type.sh               # type at the shell, and check its answers
     ./attack.sh             # run hostile user programs
     ./attack.sh tcg         # the same, emulated: this notices more kinds of bugs
@@ -23,7 +24,7 @@ Ctrl-A followed by X stops QEMU at any time.
 
 ## What is verified
 
-`kernel/src/lib.rs` and the five files it includes are verified:
+`kernel/src/lib.rs` and the six files it includes are verified:
 
 | File | Contents |
 |---|---|
@@ -31,7 +32,8 @@ Ctrl-A followed by X stops QEMU at any time.
 | `ipc.rs` | Threads, endpoints, capabilities, messages, scheduling |
 | `lock.rs` | The kernel lock, and the one way into the kernel |
 | `context.rs` | Saved registers and system-call decoding |
-| `paging.rs` | Page tables |
+| `spaces.rs` | All address spaces |
+| `space.rs` | The page tables of one address space |
 
 The main theorem, `theorem_integrity`, is about a *policy*: a list of the
 capabilities that each thread may ever hold. Threads can pass on capabilities
@@ -40,8 +42,9 @@ it does, then no thread ever holds anything outside it, and threads that it keep
 apart can never disturb each other.
 
 Memory works the same way. A capability for some pages, however many, lets a
-thread map them into its address space. The owner can split them, lend them, take them back, or move them to
-somebody else, by rules like those of Rust's borrow checker:
+thread map them into its address space. The owner can split them, lend them, take
+them back, or move them to somebody else, by rules like those of Rust's borrow
+checker:
 
 - A page never has more than one writer.
 - Unless the page is *live*, nobody else can read it while it has one.
@@ -52,7 +55,10 @@ an owner takes something back, no copy is left anywhere.
 
 Programs can start others, on thread slots that the boot table gives them, and
 with pages that they own. Whoever controls a thread can also stop it, and take
-back everything that it had. `theorem_code_is_constant` says that nobody can
+back everything that it had. This includes memory for its page tables: whoever
+creates a program provides that, and cannot touch it until the program is gone.
+A program can map up to 128 TB, with pages of 4 KB, 2 MB and 1 GB.
+`theorem_code_is_constant` says that nobody can
 change a page while it can be executed.
 
 `queue/` is verified too: a fast queue between two programs, through live pages.
@@ -61,7 +67,7 @@ through a wake-up, if both use this library. If one side does not, the other may
 receive nonsense, but it never goes out of bounds.
 
 Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `mmu.rs`,
-`image.rs`, `log.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
+`device_tree.rs`, `image.rs`, `log.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
 
 ## User programs
 

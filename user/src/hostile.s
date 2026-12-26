@@ -8,7 +8,8 @@
 // 2 receives its replies, 3 sends to an endpoint where nobody listens,
 // 4 is a page of memory that we own, 5 another one, which is live, 6 is a page
 // that we can only read, 7 sends to victim.rs, 8 controls a thread that has no
-// program, 9 is three pages that we own. The others are empty.
+// program, 9 is three pages that we own, and
+// 10 four more. The others are empty.
 
 .macro syscall number
     mov  x7, #\number
@@ -116,7 +117,7 @@ menu:
 // --- Attacks
 
 read_kernel:
-    ldr  x0, =0xffffff8040200000
+    ldr  x0, =0xffff000040200000
     ldr  x0, [x0]
     b    failed
 write_code:
@@ -128,7 +129,7 @@ use_serial_port:
     str  w0, [x0]
     b    failed
 jump_into_kernel:
-    ldr  x0, =0xffffff8040200000
+    ldr  x0, =0xffff000040200000
     br   x0
 change_vectors:
     msr  vbar_el1, x0
@@ -389,9 +390,9 @@ map_pages:
     expect x0, 5
     map_page 4, 0x3ffff000, 1     // before the window
     expect x0, 5
-    map_page 4, 0x80000000, 1     // after it
+    map_page 4, 0x800000000000, 1 // after it
     expect x0, 5
-    map_page 4, 0xffffff8040200000, 1
+    map_page 4, 0xffff000040200000, 1
     expect x0, 5
     ldr  x9, =0x40000000          // probe it before it is mapped, so that the MMU
     prfm pldl1keep, [x9]        // might remember that nothing was there
@@ -414,9 +415,9 @@ map_pages:
     drop_cap 4, 6               // nor lose it
     unmap_page 4, 0
     unmap_page 4, 5             // it no longer is
-    map_page 4, 0x7ffff000, 1     // now somewhere else: the end of the window
+    map_page 4, 0x7ffffffff000, 1     // now somewhere else: the end of the window
     expect x0, 0
-    ldr  x10, =0x7ffff000
+    ldr  x10, =0x7ffffffff000
     ldr  x13, [x10, #8]         // the same page
     cmp  x12, x13
     b.ne failed
@@ -488,14 +489,14 @@ move_pages:
 .endm
 
 divide_memory:
-    split 6, 1, 10, 6           // we do not own this
-    split 0, 1, 10, 6           // this is not memory
-    split 9, 0, 10, 6           // no part can be empty
-    split 9, 3, 10, 6
+    split 6, 1, 13, 6           // we do not own this
+    split 0, 1, 13, 6           // this is not memory
+    split 9, 0, 13, 6           // no part can be empty
+    split 9, 3, 13, 6
     split 9, 1, 4, 6            // there is something in that slot
     split 9, 1, 12, 0           // into one page, and two
-    split 9, 1, 10, 6
-    map_page 12, 0x7ffff000, 1  // the window has room for only one
+    split 9, 1, 13, 6
+    map_page 12, 0x7ffffffff000, 1  // the window has room for only one
     expect x0, 5
     map_page 9, 0x40000000, 1
     expect x0, 0
@@ -529,6 +530,19 @@ divide_memory:
     unmap_page 9, 0
     b    passed
 
+.macro furnish slot, result     // page tables for the thread in slot 8
+    mov  x0, #8
+    mov  x1, #\slot
+    syscall 19
+    expect x0, \result
+.endm
+.macro strip slot, result
+    mov  x0, #8
+    mov  x1, #\slot
+    syscall 20
+    expect x0, \result
+.endm
+
 threads:
     start_thread 0, 0, 3        // an endpoint is not a thread
     start_thread 12, 0, 3       // an empty slot
@@ -547,13 +561,38 @@ threads:
     mov  x8, #9                 // from here on, for the other thread
     map_page 0, 0x40000000, 5     // to write and execute: never
     expect x0, 6
+    map_page 0, 0x40000000, 1     // it has no page tables
+    expect x0, 5
+    mov  x8, #0
+    furnish 4, 3                // we no longer have this page
+    furnish 0, 6                // this is not memory
+    furnish 9, 0                // three pages...
+    furnish 10, 6               // it has some now
+    mov  x8, #9
+    map_page 0, 0x40000000, 1     // ...are too few: this takes four levels
+    expect x0, 5
+    mov  x8, #0
+    map_page 9, 0x50000000, 1     // meanwhile, that memory is off limits
+    expect x0, 6
+    split 9, 1, 13, 6
+    drop_cap 9, 6
+    pass_page 7, 9, 2, 6
+    pass_page 7, 9, 8, 6
+    strip 10, 6                 // not this one
+    strip 9, 0
+    furnish 10, 0
+    mov  x8, #9
     map_page 0, 0x40000000, 1
     expect x0, 0
     take_from_thread 4, 6       // it is mapped
+    strip 10, 6                 // so the page tables are needed
     unmap_page 0, 0
     take_from_thread 5, 6       // we have a page there, which would be lost
     take_from_thread 4, 0
+    strip 10, 0
     mov  x8, #0                 // for ourselves again
+    map_page 10, 0x50000000, 1    // that is ours again too
+    expect x0, 0
     map_page 4, 0x40000000, 1
     expect x0, 0
     start_thread 8, 0, 0        // it has nothing to execute, so it is stopped

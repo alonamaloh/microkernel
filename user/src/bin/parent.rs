@@ -3,21 +3,22 @@
 #![no_std]
 #![no_main]
 
-use user::{exit, println, Gift, Loaded, Memory, Receiver, Thread, LAST_WORDS, NEWS, SEND};
+use user::{exit, println, Error, Gift, Loaded, Memory, Receiver, Thread, LAST_WORDS, NEWS, SEND};
 
 const FROM_CHILD: Receiver = Receiver(1);
 const THREAD: Thread = Thread(2);
 const MEMORY: u64 = 3;
-const EMPTY_SLOTS: [u64; 4] = [4, 5, 6, 7];
+const EMPTY_SLOTS: [u64; 9] = [4, 5, 6, 7, 8, 9, 10, 11, 12];
 
 static CHILD: &[u8] = include_bytes!("../../target/images/child");
+static GIANT: &[u8] = include_bytes!("../../target/images/giant");
 static SIEVE: &[u8] = include_bytes!("../../target/images/sieve");
 
 fn start(program: &[u8], memory: Memory, argument: u64) -> Loaded {
     let to_us = Gift { slot: FROM_CHILD.0, rights: SEND };
     THREAD.give(to_us, 0).unwrap();
     THREAD.give(to_us, LAST_WORDS).unwrap();
-    THREAD.load(program, memory, EMPTY_SLOTS, 0, argument, 1).unwrap()
+    THREAD.load(program, memory, &EMPTY_SLOTS, 0, argument, 1).unwrap()
 }
 
 fn wait_until_it_ends() {
@@ -25,8 +26,8 @@ fn wait_until_it_ends() {
 }
 
 #[no_mangle]
-extern "C" fn main(free_pages: u64) -> ! {
-    let mut memory = Memory { slot: MEMORY, pages: free_pages as usize };
+extern "C" fn main(free_pages: usize, first_page: usize) -> ! {
+    let mut memory = Memory { slot: MEMORY, pages: free_pages, first: first_page };
     const TIMES: u64 = 1000;
     for n in 2..2 + TIMES {
         let loaded = start(CHILD, memory, n);
@@ -50,6 +51,8 @@ extern "C" fn main(free_pages: u64) -> ! {
         for _ in 0..10_000 {
             core::hint::spin_loop();
         }
+        // It may be running, so nobody can take away its page tables now.
+        assert_eq!(THREAD.strip(memory), Err(Error::NoCapability));
         let asked = THREAD.stop().unwrap();
         running += (asked > 1) as u32;
         slow += (asked > 5_000) as u32;
@@ -63,8 +66,18 @@ extern "C" fn main(free_pages: u64) -> ! {
     wait_until_it_ends();
     memory = THREAD.clean_up(loaded).unwrap();
     println!("a program with {used} MB of memory found {primes} primes below 50 million");
+
+    if memory.pages > 0xd_0000 {
+        let loaded = start(GIANT, memory, 0);
+        let good = FROM_CHILD.receive().unwrap().value;
+        let (used, tables) = (loaded.pages() / 256, loaded.table_pages() * 4);
+        wait_until_it_ends();
+        memory = THREAD.clean_up(loaded).unwrap();
+        println!("a program used {used} MB, with {tables} KB of page tables: {good} pages are good");
+    }
+
     // Everything is one piece again.
-    assert_eq!(memory.pages, free_pages as usize);
+    assert_eq!(memory.pages, free_pages);
     println!("I have {} MB of memory left", memory.pages / 256);
     exit()
 }

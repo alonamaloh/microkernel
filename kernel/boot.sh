@@ -2,6 +2,7 @@
 # Boot the last kernel built, without verifying or rebuilding anything.
 #   ./boot.sh        on the Mac's own cores (hvf)
 #   ./boot.sh tcg    emulated: slower, better for debugging
+#   MEMORY=4G ./boot.sh  with another amount of memory
 # Optional further arguments: another kernel file, then extra QEMU options.
 cd "$(dirname "$0")"
 accel="${1:-hvf}"
@@ -18,6 +19,5 @@ if [ "$kernel" = "$default" ] &&
     [ -n "$(find src kernel.ld Cargo.toml .cargo ../user/src ../user/user.ld ../queue/src -newer "$kernel" -type f)" ]; then
     echo "note: sources have changed since this kernel was built" >&2
 fi
-# The amount of memory must match RAM_END in src/machine.rs.
 exec qemu-system-aarch64 -machine virt,gic-version=3 -accel "$accel" -cpu "$cpu" \
-    -smp 2 -m 512M -nographic -kernel "$kernel" "$@"
+    -smp 2 -m "${MEMORY:-512M}" -nographic -kernel "$kernel" "$@"

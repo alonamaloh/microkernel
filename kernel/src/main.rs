@@ -3,6 +3,7 @@
 #![no_std]
 #![no_main]
 
+mod device_tree;
 mod image;
 mod log;
 mod machine;
@@ -12,7 +13,7 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kernel::context::Context;
-use kernel::ipc::{Cap, Caps, Event, Kernel, Object, CORES, ENDPOINTS, SLOTS, THREADS};
+use kernel::ipc::{Cap, Caps, Event, Kernel, Object, CORES, ENDPOINTS, SLOTS};
 use kernel::lock::Lock;
 
 const _: &[u8] = include_bytes!("../kernel.ld"); // rebuild when it changes
@@ -24,10 +25,10 @@ static ENTRIES: [AtomicU64; CORES] = [const { AtomicU64::new(0) }; CORES];
 
 /// The address space that each core is running, and the console server's.
 static RUNNING: [AtomicUsize; CORES] = [const { AtomicUsize::new(0) }; CORES];
-static CONSOLE_SPACE: AtomicUsize = AtomicUsize::new(0);
+const CONSOLE_SPACE: usize = 0; // it is the first program
 
 fn is_running_console(core: u64) -> bool {
-    RUNNING[core as usize].load(Ordering::Relaxed) == CONSOLE_SPACE.load(Ordering::Relaxed)
+    RUNNING[core as usize].load(Ordering::Relaxed) == CONSOLE_SPACE
 }
 
 /// The kernel's state, behind its lock.
@@ -98,9 +99,9 @@ const fn memory(address: u64, pages: u64, live: bool) -> Option<Cap> {
 }
 /// All the memory that nobody else uses.
 #[cfg(not(feature = "hostile"))]
-fn free_memory() -> Option<Cap> {
+fn free_memory(end_of_ram: u64) -> Option<Cap> {
     let start = symbol!(__user_end);
-    memory(start, (machine::RAM_END - start) / 4096, false)
+    memory(start, (end_of_ram - start) / 4096, false)
 }
 /// Control over thread number `t`, which has no program at boot.
 const fn thread(t: usize) -> Option<Cap> {
@@ -139,7 +140,7 @@ struct Program {
 /// Every user program. Servers run ahead of their clients, so that they answer
 /// at once. The busy program gets whatever time is left.
 const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 9 };
-fn programs() -> [Program; PROGRAMS] {
+fn programs(#[allow(unused_variables)] end_of_ram: u64) -> [Program; PROGRAMS] {
     let hostile = cfg!(feature = "hostile");
     [
         Program { // console server
@@ -211,6 +212,8 @@ fn programs() -> [Program; PROGRAMS] {
                 thread(PROGRAMS),
                 #[cfg(feature = "hostile")]
                 memory(symbol!(__user_end), 3, false),
+                #[cfg(feature = "hostile")]
+                memory(symbol!(__user_end) + 3 * 4096, 4, false),
             ]),
             priority: 1,
         },
@@ -251,7 +254,7 @@ fn programs() -> [Program; PROGRAMS] {
                 send(TO_CONSOLE, 4),
                 reply(TO_PARENT),
                 thread(PROGRAMS),
-                free_memory(),
+                free_memory(end_of_ram),
             ]),
             priority: 1,
         },
@@ -272,17 +275,18 @@ extern "C" fn kmain() -> ! {
     // Which hostile program to run: attack.sh has QEMU put the number here.
     #[cfg(feature = "hostile")]
     let test = unsafe { ((machine::HIGH + 0x4900_0000) as *const u64).read_volatile() };
-    let programs = programs();
+    let end_of_ram = device_tree::end_of_ram();
+    let programs = programs(end_of_ram);
+    let kernel_space = mmu::kernel_space(end_of_ram);
     let memory = |p: &Program| mmu::Memory { image: p.image, serial_port: p.serial_port };
-    let spaces: mmu::Spaces<THREADS> = mmu::build(programs.each_ref().map(memory));
-    unsafe { machine::use_kernel_tables(mmu::root_address(spaces.kernel)) };
-    println!("kernel: core 0 running at EL{}, on verified page tables", machine::exception_level());
-    mmu::compare_with_hardware(&spaces);
+    let spaces = mmu::user_spaces(&programs.each_ref().map(memory));
+    unsafe { machine::use_kernel_tables(kernel_space.base) };
+    println!("kernel: core 0 running at EL{}, on verified page tables, with {} MB of memory",
+        machine::exception_level(), (end_of_ram - device_tree::RAM) >> 20);
+    mmu::compare_with_hardware(&kernel_space, &spaces);
     machine::set_up_shared_interrupts();
-    CONSOLE_SPACE.store(spaces.users[0], Ordering::Relaxed); // it is the first program
 
-    let tables = unsafe { mmu::take_tables() };
-    let mut k = Kernel::new(DEVICES, tables, spaces.users);
+    let mut k = Kernel::new(DEVICES, spaces);
     for (t, p) in programs.into_iter().enumerate() {
         #[allow(unused_mut)]
         let mut ctx = Context::starting_at(p.image.entry());
@@ -290,16 +294,18 @@ extern "C" fn kmain() -> ! {
         {
             ctx.x[20] = test;
         }
-        // The first argument: how many pages of memory a program has in slot 3.
-        if let Some(Cap { object: Object::Memory { pages, .. }, .. }) = p.caps[3] {
-            ctx.set_result(pages);
+        // The first two arguments: how many pages of memory a program has in slot 3,
+        // and which. It needs that only to see where large pages fit.
+        if let Some(Cap { object: Object::Memory { frame, pages, .. }, .. }) = p.caps[3] {
+            ctx.x[0] = pages;
+            ctx.x[1] = frame / 4096;
         }
-        let ok = k.start(t, ctx, spaces.users[t], p.caps, p.priority);
+        let ok = k.start(t, ctx, t, p.caps, p.priority);
         assert!(ok, "program {t} has a page that somebody else has too");
     }
     unsafe { (*KERNEL.0.get()).write(Lock::new(k)) };
     println!("kernel: starting user programs on {CORES} cores");
-    start_core_1(mmu::root_address(spaces.kernel));
+    start_core_1(kernel_space.base);
     machine::set_up_interrupts();
     machine::run_threads()
 }
@@ -375,7 +381,12 @@ fn enter(ctx: &mut Context, mut event: Event) {
     let mut changed = false;
     loop {
         ENTRIES[core].fetch_add(1, Ordering::Relaxed);
-        let next = lock.enter(core, ctx, event, machine::update_mmu).expect("event without a thread");
+        // From here on, this core does not look at any program's page tables. So
+        // they can be given back while it is still busy with something else.
+        machine::set_low_tables(None);
+        let next = lock
+            .enter(&machine::Hardware, core, ctx, event)
+            .expect("event without a thread");
         if let Some(other) = next.interrupt {
             machine::interrupt_core(other);
         }
@@ -393,13 +404,12 @@ fn enter(ctx: &mut Context, mut event: Event) {
             continue;
         }
         if let Some(space) = next.space {
-            machine::set_low_tables(Some(mmu::ttbr0(space)));
+            machine::set_low_tables(next.root.map(|root| mmu::ttbr0(space, root)));
             if changed {
                 machine::start_time_slice(); // whoever is next gets a full one
             }
             return;
         }
-        machine::set_low_tables(None);
         machine::stop_timer();
         if next.finished {
             finish();

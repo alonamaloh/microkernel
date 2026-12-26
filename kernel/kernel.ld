@@ -4,7 +4,7 @@
    The kernel runs at HIGH + its physical address, leaving low addresses to
    user programs. AT(...) gives each section its physical address.
    Each region starts on a page boundary, so it can have its own permissions. */
-HIGH = 0xffffff8000000000;
+HIGH = 0xffff000000000000;
 _start_physical = _start - HIGH;    /* the MMU is off when we start */
 ENTRY(_start_physical)
 SECTIONS
@@ -36,9 +36,11 @@ SECTIONS
         __fault_stack_bottom = .; . += 0x4000; __fault_stack_top = .;
     }
     __kernel_end = .;
-    /* Not kernel memory: the user programs' images. The kernel only needs to
-       know where they are, and its own tables do not map them. */
+    /* Not kernel memory: the user programs' images. After them, all memory is
+       free. */
+    __user_start = .;
     .user   : AT(ADDR(.user) - HIGH) ALIGN(4096) { KEEP(*(.user)) . = ALIGN(4096); }
+    . = ALIGN(0x200000);        /* so that large pages fit */
     __user_end = .;
     /DISCARD/ : { *(.comment) *(.eh_frame*) }
 }

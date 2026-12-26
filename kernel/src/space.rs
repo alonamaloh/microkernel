@@ -166,7 +166,7 @@ pub open spec fn rights_of(p: Perms) -> Rights {
 // -------------------------------------------------------------- 3. Tables
 
 /// Proof-only: which part of the address space a table is for. It covers the
-/// pages from `prefix * 512 * span(level)`.
+/// pages from `prefix * 512 * span(level)`. Level -1 means that it is free.
 pub ghost struct Place {
     pub level: int,
     pub prefix: int,
@@ -176,9 +176,13 @@ pub struct Space {
     pub pages: &'static mut [[u64; 512]],
     pub base: u64,    // physical address of `pages`. The first table is the root
     pub used: usize,  // tables in use so far. The others contain garbage
+    pub free: usize,  // the first of those that are free again, or 0
     pub places: Ghost<Seq<Place>>,
     pub parents: Ghost<Seq<(int, int)>>,  // the table and entry pointing here
+    pub frees: Ghost<Seq<int>>,  // the free tables. Each says which is next
 }
+
+pub open spec fn free_place(t: int) -> Place { Place { level: -1, prefix: t } }
 
 pub open spec fn child_place(p: Place, j: int) -> Place {
     Place { level: p.level + 1, prefix: p.prefix * 512 + j }
@@ -234,6 +238,23 @@ impl Space {
             mem(self.pa(t) + 8 * j) == #[trigger] self.entry(t, j)
     }
 
+    /// The simplest such memory.
+    pub open spec fn mem(self) -> spec_fn(int) -> u64 {
+        |pa: int| self.entry((pa - self.base) / 4096, ((pa - self.base) % 4096) / 8)
+    }
+
+    pub proof fn lemma_mem_contains_tables(self)
+        ensures self.in_memory(self.mem()),
+    {
+        assert forall|t: int, j: int| 0 <= t < self.used && 0 <= j < 512 implies
+            (self.mem())(self.pa(t) + 8 * j) == #[trigger] self.entry(t, j) by {
+            let d = t * 4096 + 8 * j;
+            assert(d / 4096 == t && (d % 4096) / 8 == j) by (nonlinear_arith)
+                requires d == t * 4096 + 8 * j, 0 <= t, 0 <= j < 512;
+            assert(self.pa(t) + 8 * j - self.base == d);
+        }
+    }
+
     /// The table an entry points to.
     pub open spec fn kid(self, t: int, j: int) -> int {
         ((self.entry(t, j) & ADDR) - self.base) / 4096
@@ -272,8 +293,10 @@ impl Space {
     /// Each table knows its place, and no two share one.
     #[verifier::opaque]
     pub open spec fn wf_places(self) -> bool {
-        &&& forall|t: int| 0 <= t < self.used ==>
-                0 <= (#[trigger] self.places@[t]).level <= 3 && 0 <= self.places@[t].prefix
+        &&& forall|t: int| 0 <= t < self.used ==> {
+                let p = #[trigger] self.places@[t];
+                0 <= p.level <= 3 && 0 <= p.prefix || p == free_place(t)
+            }
         &&& forall|a: int, b: int| 0 <= a < self.used && 0 <= b < self.used
                 && #[trigger] self.places@[a] == #[trigger] self.places@[b] ==> a == b
     }
@@ -288,6 +311,7 @@ impl Space {
     pub open spec fn entry_ok(self, t: int, j: int, e: u64) -> bool {
         let level = self.places@[t].level;
         ||| e == 0
+        ||| level == -1
         ||| is_leaf(e, level)
         ||| level < 3 && self.points_to(t, j, e, ((e & ADDR) - self.base) / 4096)
     }
@@ -301,17 +325,31 @@ impl Space {
     /// Parents point back up.
     #[verifier::opaque]
     pub open spec fn wf_parents(self) -> bool {
-        forall|k: int| 0 < k < self.used ==> self.is_kid(#[trigger] self.parents@[k], k)
+        forall|k: int| 0 < k < self.used && self.places@[k].level != -1 ==>
+            self.is_kid(#[trigger] self.parents@[k], k)
     }
 
     pub open spec fn is_kid(self, parent: (int, int), k: int) -> bool {
         let (t, j) = parent;
-        &&& 0 <= t < self.used && 0 <= j < 512 && self.places@[t].level < 3
+        &&& 0 <= t < self.used && 0 <= j < 512 && 0 <= self.places@[t].level < 3
         &&& self.points_to(t, j, self.entry(t, j), k)
     }
 
+    /// The free tables form a chain, through their first entries.
+    #[verifier::opaque]
+    pub open spec fn wf_free(self) -> bool {
+        let f = self.frees@;
+        &&& self.free == (if f.len() > 0 { f[0] } else { 0 })
+        &&& forall|i: int| 0 <= i < f.len() ==> {
+                &&& 0 < #[trigger] f[i] < self.used && self.places@[f[i]] == free_place(f[i])
+                &&& self.entry(f[i], 0) == (if i + 1 < f.len() { f[i + 1] } else { 0 })
+            }
+        &&& forall|i: int, j: int| 0 <= i < j < f.len() ==> #[trigger] f[i] != #[trigger] f[j]
+    }
+
     pub open spec fn inv(self) -> bool {
-        self.wf_basic() && self.wf_places() && self.wf_entries() && self.wf_parents()
+        &&& self.wf_basic() && self.wf_places() && self.wf_entries() && self.wf_parents()
+        &&& self.wf_free()
     }
 }
 
@@ -388,7 +426,7 @@ impl Space {
     {
         pages[0] = [0; 512];
         let s = Space {
-            pages, base, used: 1,
+            pages, base, used: 1, free: 0, frees: Ghost(Seq::empty()),
             places: Ghost(Seq::empty().push(Place { level: 0, prefix: 0 })),
             parents: Ghost(Seq::empty().push((0, 0))),
         };
@@ -397,6 +435,7 @@ impl Space {
             reveal(Space::wf_places);
             reveal(Space::wf_entries);
             reveal(Space::wf_parents);
+            reveal(Space::wf_free);
             assert forall|n: int| (#[trigger] s.at(n)) is None by {
                 assert(s.entry(0, index(0, n)) == 0);
             }
@@ -423,18 +462,18 @@ impl Space {
     }
 
     /// The table that such an entry points to.
-    fn follow(&self, Ghost(t): Ghost<int>, level: u64, Ghost(n): Ghost<int>, e: u64) -> (k: usize)
+    fn follow(&self, Ghost(t): Ghost<int>, Ghost(level): Ghost<int>, Ghost(n): Ghost<int>, e: u64) -> (k: usize)
         requires
-            self.inv(), 0 <= t < self.used, 0 <= n < ALL_PAGES, level < 3,
-            self.places@[t] == place_of(level as int, n), plain_table(e),
-            e == self.entry(t, index(level as int, n)),
+            self.inv(), 0 <= t < self.used, 0 <= n < ALL_PAGES, 0 <= level < 3,
+            self.places@[t] == place_of(level, n), plain_table(e),
+            e == self.entry(t, index(level, n)),
         ensures
-            0 < k < self.used, k == self.kid(t, index(level as int, n)),
+            0 < k < self.used, k == self.kid(t, index(level, n)),
             self.places@[k as int] == place_of(level + 1, n),
     {
         proof {
-            self.lemma_link(t, index(level as int, n));
-            lemma_place_of(level as int, n);
+            self.lemma_link(t, index(level, n));
+            lemma_place_of(level, n);
         }
         (((e & 0x0000_ffff_ffff_f000) - self.base) / 4096) as usize
     }
@@ -458,7 +497,7 @@ impl Space {
             let (_, e) = self.find(t, level, n);
             if e == 0 { return None; }
             if level < 3 && is_table(e) {
-                t = self.follow(Ghost(t as int), level, Ghost(n as int), e);
+                t = self.follow(Ghost(t as int), Ghost(level as int), Ghost(n as int), e);
                 level += 1;
             } else {
                 proof { self.lemma_not_table(t as int, index(level as int, n as int)); }
@@ -512,15 +551,17 @@ impl Space {
         {
             let (j, e) = self.find(t, l, n);
             if e == 0 {
-                if !self.add_table(t, j, Ghost(l as int), Ghost(n as int)) { return false; }
-                t = self.used - 1;
+                t = self.add_table(t, j, Ghost(l as int), Ghost(n as int));
+                if t == 0 { return false; }
             } else if is_table(e) {
-                t = self.follow(Ghost(t as int), l, Ghost(n as int), e);
+                t = self.follow(Ghost(t as int), Ghost(l as int), Ghost(n as int), e);
             } else {
                 return false;  // a larger page is in the way
             }
             l += 1;
         }
+        // There may be tables below that are empty by now. They are in the way.
+        if level < 3 { self.prune(t, level, n); }
         let (j, e) = self.find(t, level, n);
         if e != 0 { return false; }
         let e = make_leaf(frame, perms, level);
@@ -580,10 +621,10 @@ impl Space {
                 // Otherwise its level would be `l`.
                 assert(plain_table(e));
             }
-            t = self.follow(Ghost(t as int), l, Ghost(n as int), e);
+            t = self.follow(Ghost(t as int), Ghost(l as int), Ghost(n as int), e);
             l += 1;
         }
-        let (j, e) = self.find(t, level, n);
+        let (j, _) = self.find(t, level, n);
         proof {
             self.lemma_no_deeper(t as int, level as int, n as int);
         }
@@ -699,9 +740,10 @@ impl Space {
         if does_block_fit(r, 1, n) { 1 } else if does_block_fit(r, 2, n) { 2 } else { 3 }
     }
 
-    /// Make a new table for the empty entry `j` of table `t`.
+    /// Make a new table for the empty entry `j` of table `t`. Returns its number,
+    /// or 0 if there is no room.
     fn add_table(&mut self, t: usize, j: usize, Ghost(level): Ghost<int>, Ghost(n): Ghost<int>)
-        -> (ok: bool)
+        -> (k: usize)
         requires
             old(self).inv(), t < old(self).used, 0 <= level < 3, 0 <= n < ALL_PAGES,
             old(self).places@[t as int] == place_of(level, n), j == index(level, n),
@@ -709,24 +751,141 @@ impl Space {
         ensures
             final(self).inv(), final(self).same_memory(*old(self)),
             forall|m: int| #[trigger] final(self).at(m) == old(self).at(m),
-            !ok ==> *final(self) == *old(self),
-            ok ==> final(self).used == old(self).used + 1
-                && final(self).places@[old(self).used as int] == place_of(level + 1, n),
+            k == 0 ==> *final(self) == *old(self),
+            k != 0 ==> k < final(self).used
+                && final(self).places@[k as int] == place_of(level + 1, n),
     {
-        if self.used == self.pages.len() { return false; }
-        let k = self.used;
+        let k = if self.free != 0 {
+            let k = self.free;
+            proof { self.lemma_first_free(); }
+            self.free = self.pages[k][0] as usize;
+            k
+        } else if self.used == self.pages.len() {
+            return 0;
+        } else {
+            self.used = self.used + 1;
+            self.used - 1
+        };
         let pa = self.base + (k as u64) * 4096;
         self.pages[k] = [0; 512];
         self.pages[t][j] = pa | 3;
-        self.used = k + 1;
         proof {
-            self.places@ = self.places@.push(child_place(self.places@[t as int], j as int));
-            self.parents@ = self.parents@.push((t as int, j as int));
+            let place = child_place(self.places@[t as int], j as int);
+            if old(self).free != 0 {
+                self.places@ = self.places@.update(k as int, place);
+                self.parents@ = self.parents@.update(k as int, (t as int, j as int));
+                self.frees@ = self.frees@.drop_first();
+            } else {
+                self.places@ = self.places@.push(place);
+                self.parents@ = self.parents@.push((t as int, j as int));
+            }
             lemma_table_entry(pa);
             lemma_place_of(level, n);
-            self.lemma_table_added(*old(self), t as int, j as int);
+            self.lemma_new_table(*old(self), t as int, j as int, k as int);
+        }
+        k
+    }
+
+    proof fn lemma_first_free(self)
+        requires self.inv(), self.free != 0,
+        ensures
+            0 < self.free < self.used, self.places@[self.free as int] == free_place(self.free as int),
+            0 <= self.entry(self.free as int, 0) < self.used,
+            self.frees@.len() > 0,
+    {
+        reveal(Space::wf_free);
+        let f = self.frees@;
+        assert(f[0] == self.free);
+        if f.len() > 1 { assert(f[1] < self.used); }
+    }
+
+    /// Remove empty tables below the entry of this level for page `n`, in table `t`.
+    fn prune(&mut self, t: usize, level: u64, n: u64)
+        requires
+            old(self).inv(), t < old(self).used, 1 <= level < 3, n < ALL_PAGES,
+            old(self).places@[t as int] == place_of(level as int, n as int),
+        ensures
+            final(self).inv(), final(self).same_memory(*old(self)),
+            final(self).used == old(self).used,
+            forall|m: int| #[trigger] final(self).at(m) == old(self).at(m),
+            // Only tables further down can go away.
+            forall|a: int| 0 <= a < old(self).used && old(self).places@[a].level <= level ==>
+                #[trigger] final(self).places@[a] == old(self).places@[a],
+        decreases 3 - level,
+    {
+        let (_, e) = self.find(t, level, n);
+        if e == 0 || !is_table(e) { return; }
+        let k = self.follow(Ghost(t as int), Ghost(level as int), Ghost(n as int), e);
+        if level == 1 {
+            let first = n - n % 0x4_0000;
+            proof { lemma_block_fits(1, first as int); }
+            let mut i: u64 = 0;
+            while i < 512
+                invariant
+                    self.inv(), self.same_memory(*old(self)), self.used == old(self).used,
+                    i <= 512, k < self.used, first < ALL_PAGES, first + 0x4_0000 <= ALL_PAGES,
+                    first as int % 0x4_0000 == 0, first == n - n % 0x4_0000,
+                    self.places@[k as int] == place_of(2, n as int),
+                    forall|a: int| 0 <= a < old(self).used && old(self).places@[a].level <= 2 ==>
+                        #[trigger] self.places@[a] == old(self).places@[a],
+                    t < self.used, old(self).places@[t as int] == place_of(1, n as int),
+                    old(self).places@[k as int].level == 2, level == 1,
+                    forall|m: int| #[trigger] self.at(m) == old(self).at(m),
+                decreases 512 - i,
+            {
+                proof { lemma_in_large_block(n as int, first as int, i as int); }
+                self.prune(k, 2, first + i * 512);
+                i += 1;
+            }
+        }
+        // It may be gone, or be something else, only if we removed it ourselves.
+        let (j, e) = self.find(t, level, n);
+        if e == 0 || !is_table(e) { return; }
+        let k = self.follow(Ghost(t as int), Ghost(level as int), Ghost(n as int), e);
+        proof { self.lemma_link(t as int, j as int); }
+        if self.is_empty(k) { self.remove_table(t, j, k); }
+    }
+
+    fn is_empty(&self, k: usize) -> (b: bool)
+        requires self.inv(), k < self.used,
+        ensures b ==> forall|i: int| 0 <= i < 512 ==> #[trigger] self.entry(k as int, i) == 0,
+    {
+        let mut i: usize = 0;
+        while i < 512
+            invariant
+                self.inv(), k < self.used, i <= 512,
+                forall|l: int| 0 <= l < i ==> #[trigger] self.entry(k as int, l) == 0,
+            decreases 512 - i,
+        {
+            if self.pages[k][i] != 0 { return false; }
+            i += 1;
         }
         true
+    }
+
+    /// Table `k` is empty, and entry `j` of table `t` points to it. Free it.
+    fn remove_table(&mut self, t: usize, j: usize, k: usize)
+        requires
+            old(self).inv(), t < old(self).used, j < 512, k < old(self).used,
+            0 <= old(self).places@[t as int].level < 3,
+            old(self).points_to(t as int, j as int, old(self).entry(t as int, j as int), k as int),
+            forall|i: int| 0 <= i < 512 ==> #[trigger] old(self).entry(k as int, i) == 0,
+        ensures
+            final(self).inv(), final(self).same_memory(*old(self)),
+            final(self).used == old(self).used,
+            forall|m: int| #[trigger] final(self).at(m) == old(self).at(m),
+            forall|a: int| 0 <= a < old(self).used && a != k ==>
+                #[trigger] final(self).places@[a] == old(self).places@[a],
+    {
+        proof { reveal(Space::wf_places); }
+        self.pages[t][j] = 0;
+        self.pages[k][0] = self.free as u64;
+        self.free = k;
+        proof {
+            self.places@ = self.places@.update(k as int, free_place(k as int));
+            self.frees@ = seq![k as int].add(self.frees@);
+            self.lemma_table_removed(*old(self), t as int, j as int, k as int);
+        }
     }
 }
 
@@ -853,7 +1012,7 @@ impl Space {
     /// Following a pointer.
     proof fn lemma_link(self, t: int, j: int)
         requires
-            self.inv(), 0 <= t < self.used, 0 <= j < 512, self.places@[t].level < 3,
+            self.inv(), 0 <= t < self.used, 0 <= j < 512, 0 <= self.places@[t].level < 3,
             plain_table(self.entry(t, j)),
         ensures
             self.points_to(t, j, self.entry(t, j), self.kid(t, j)),
@@ -875,7 +1034,7 @@ impl Space {
     proof fn lemma_not_table(self, t: int, j: int)
         requires
             self.inv(), 0 <= t < self.used, 0 <= j < 512, self.entry(t, j) != 0,
-            self.places@[t].level < 3 ==> !plain_table(self.entry(t, j)),
+            0 <= self.places@[t].level, self.places@[t].level < 3 ==> !plain_table(self.entry(t, j)),
         ensures is_leaf(self.entry(t, j), self.places@[t].level),
     {
         reveal(Space::wf_entries);
@@ -969,7 +1128,7 @@ impl Space {
     proof fn lemma_reach(self, t: int, n: int)
         requires
             self.inv(), 0 <= t < self.used, 0 <= n < ALL_PAGES,
-            self.places@[t] == place_of(self.places@[t].level, n),
+            0 <= self.places@[t].level, self.places@[t] == place_of(self.places@[t].level, n),
         ensures self.at(n) == self.look(t, self.places@[t].level, n),
         decreases self.places@[t].level,
     {
@@ -1026,6 +1185,7 @@ impl Space {
         let j = index(level, n);
         &&& o.inv() && self.same_memory(o) && self.used == o.used
         &&& self.places@ == o.places@ && self.parents@ == o.parents@
+        &&& self.free == o.free && self.frees@ == o.frees@
         &&& 0 <= t < o.used && 1 <= level <= 3 && 0 <= n < ALL_PAGES && n % span(level) == 0
         &&& o.places@[t] == place_of(level, n)
         &&& level < 3 ==> !plain_table(o.entry(t, j))
@@ -1050,7 +1210,7 @@ impl Space {
         }
         assert(self.wf_parents()) by {
             reveal(Space::wf_parents);
-            assert forall|k: int| 0 < k < self.used implies
+            assert forall|k: int| 0 < k < self.used && self.places@[k].level != -1 implies
                 self.is_kid(#[trigger] self.parents@[k], k) by {
                 assert(o.is_kid(o.parents@[k], k));
                 let (a, b) = o.parents@[k];
@@ -1058,6 +1218,7 @@ impl Space {
                 if a == t && b == j { reveal(Space::wf_places); }
             }
         }
+        assert(self.wf_free()) by { reveal(Space::wf_free); }
     }
 
     /// Other pages are not affected.
@@ -1084,60 +1245,96 @@ impl Space {
         }
     }
 
-    /// `self` is `o` after an empty entry was pointed at a new, empty table.
-    pub open spec fn table_added(self, o: Space, t: int, j: int) -> bool {
-        &&& o.inv() && self.same_memory(o) && self.used == o.used + 1
-        &&& self.used <= self.pages@.len()
-        &&& 0 <= t < o.used && 0 <= j < 512 && o.places@[t].level < 3 && o.entry(t, j) == 0
-        &&& self.entry(t, j) == table_entry(self.pa(o.used as int) as u64)
-        &&& self.places@ == o.places@.push(child_place(o.places@[t], j))
-        &&& self.parents@ == o.parents@.push((t, j))
-        &&& forall|a: int, b: int| 0 <= a < o.used && 0 <= b < 512 && !(a == t && b == j) ==>
-                #[trigger] self.entry(a, b) == o.entry(a, b)
-        &&& forall|b: int| 0 <= b < 512 ==> #[trigger] self.entry(o.used as int, b) == 0
+    /// `self` is `o` after an empty entry was pointed at table `k`, which was not
+    /// in use before, and is empty.
+    pub open spec fn table_added(self, o: Space, t: int, j: int, k: int) -> bool {
+        &&& o.inv() && self.same_memory(o) && self.wf_basic()
+        &&& 0 < k < self.used && (k == o.used || o.places@[k] == free_place(k))
+        &&& self.used == (if k == o.used { o.used + 1 } else { o.used as int })
+        &&& 0 <= t < o.used && 0 <= j < 512 && t != k
+        &&& 0 <= o.places@[t].level < 3 && o.entry(t, j) == 0
+        &&& self.entry(t, j) == table_entry(self.pa(k) as u64)
+        &&& self.places@[k] == child_place(o.places@[t], j)
+        &&& self.parents@[k] == (t, j)
+        &&& forall|a: int| 0 <= a < o.used && a != k ==>
+                #[trigger] self.places@[a] == o.places@[a] && self.parents@[a] == o.parents@[a]
+        &&& forall|a: int, b: int| 0 <= a < o.used && a != k && 0 <= b < 512
+                && !(a == t && b == j) ==> #[trigger] self.entry(a, b) == o.entry(a, b)
+        &&& forall|b: int| 0 <= b < 512 ==> #[trigger] self.entry(k, b) == 0
     }
 
-    proof fn lemma_table_added(self, o: Space, t: int, j: int)
-        requires self.table_added(o, t, j),
+    proof fn lemma_new_table(self, o: Space, t: int, j: int, k: int)
+        requires
+            self.table_added(o, t, j, k),
+            if o.free != 0 {
+                k == o.free && self.free == o.entry(k, 0) as usize
+                    && self.frees@ == o.frees@.drop_first()
+            } else { k == o.used && self.free == o.free && self.frees@ == o.frees@ },
         ensures
             self.inv(),
             forall|m: int| #[trigger] self.at(m) == o.at(m),
     {
-        let k = o.used as int;
         lemma_table_entry(self.pa(k) as u64);
-        self.lemma_table_added_places(o, t, j);
-        assert forall|a: int| 0 <= a < o.used implies
-            #[trigger] self.places@[a] == o.places@[a] && self.parents@[a] == o.parents@[a] by {}
+        self.lemma_table_added_places(o, t, j, k);
+        assert(self.wf_free()) by {
+            reveal(Space::wf_free);
+            let (f, g) = (o.frees@, self.frees@);
+            if o.free != 0 {
+                assert forall|i: int| 0 <= i < g.len() implies #[trigger] g[i] == f[i + 1] by {}
+                assert forall|i: int| 0 <= i < g.len() implies {
+                    &&& 0 < #[trigger] g[i] < self.used && self.places@[g[i]] == free_place(g[i])
+                    &&& self.entry(g[i], 0) == (if i + 1 < g.len() { g[i + 1] } else { 0 })
+                } by {
+                    assert(f[0] != f[i + 1]);
+                    if i + 1 < g.len() { assert(g[i + 1] == f[i + 2]); }
+                }
+                assert(f[0] == k);
+                if g.len() > 0 { assert(g[0] == f[1]); }
+            }
+        }
         assert(self.wf_entries()) by {
             reveal(Space::wf_entries);
             assert forall|a: int, b: int| 0 <= a < self.used && 0 <= b < 512 implies
                 self.entry_ok(a, b, #[trigger] self.entry(a, b)) by {
-                if a < k && !(a == t && b == j) { assert(o.entry_ok(a, b, o.entry(a, b))); }
+                if a != k && !(a == t && b == j) {
+                    assert(o.entry_ok(a, b, o.entry(a, b)));
+                    let l = ((o.entry(a, b) & ADDR) - o.base) / 4096;
+                    assert(o.places@[a].level >= -1) by { reveal(Space::wf_places); }
+                    if o.places@[a].level >= 0 && o.points_to(a, b, o.entry(a, b), l) {
+                        assert(l != k);
+                        assert(self.places@[l] == o.places@[l]);
+                        assert(self.points_to(a, b, self.entry(a, b), l));
+                    }
+                } else if a != k {
+                    assert(self.points_to(t, j, self.entry(t, j), k));
+                    assert(((self.entry(t, j) & ADDR) - self.base) / 4096 == k);
+                }
             }
         }
         assert(self.wf_parents()) by {
             reveal(Space::wf_parents);
-            assert forall|c: int| 0 < c < self.used implies
+            assert forall|c: int| 0 < c < self.used && self.places@[c].level != -1 implies
                 self.is_kid(#[trigger] self.parents@[c], c) by {
-                if c < k {
+                if c != k {
                     assert(o.is_kid(o.parents@[c], c));
+                    assert(o.parents@[c].0 != k);
                     lemma_table_entry(o.pa(c) as u64);
                 }
             }
         }
         assert forall|m: int| #[trigger] self.at(m) == o.at(m) by {
-            if 0 <= m < ALL_PAGES { self.lemma_table_added_look(o, t, j, 0, 0, m); }
+            if 0 <= m < ALL_PAGES { self.lemma_table_added_look(o, t, j, k, 0, 0, m); }
         }
     }
 
     /// The new table's place was free, or the entry would not have been empty.
-    proof fn lemma_table_added_places(self, o: Space, t: int, j: int)
-        requires self.table_added(o, t, j),
+    proof fn lemma_table_added_places(self, o: Space, t: int, j: int, k: int)
+        requires self.table_added(o, t, j, k),
         ensures self.wf_places(),
     {
         reveal(Space::wf_places);
         let new = child_place(o.places@[t], j);
-        assert forall|a: int| 0 <= a < o.used implies #[trigger] o.places@[a] != new by {
+        assert forall|a: int| 0 <= a < o.used && a != k implies #[trigger] o.places@[a] != new by {
             if o.places@[a] == new {
                 reveal(Space::wf_parents);
                 assert(a > 0);
@@ -1148,21 +1345,17 @@ impl Space {
                 lemma_table_entry(o.pa(a) as u64);
             }
         }
-        assert forall|a: int| 0 <= a < o.used implies
-            #[trigger] self.places@[a] == o.places@[a] by {}
-        assert(self.places@[o.used as int] == new);
     }
 
     /// An empty table says the same as a missing one.
-    proof fn lemma_table_added_look(self, o: Space, t: int, j: int, a: int, l: int, m: int)
+    proof fn lemma_table_added_look(self, o: Space, t: int, j: int, k: int, a: int, l: int, m: int)
         requires
-            self.table_added(o, t, j), self.wf_entries(), 0 <= m < ALL_PAGES,
-            0 <= a < o.used, 0 <= l <= 3, o.places@[a] == place_of(l, m),
+            self.table_added(o, t, j, k), 0 <= m < ALL_PAGES,
+            0 <= a < o.used, a != k, 0 <= l <= 3, o.places@[a] == place_of(l, m),
         ensures self.look(a, l, m) == o.look(a, l, m),
         decreases 3 - l,
     {
         let i = index(l, m);
-        let k = o.used as int;
         lemma_table_entry(self.pa(k) as u64);
         if a == t && i == j {
             assert(self.kid(t, j) == k);
@@ -1173,10 +1366,124 @@ impl Space {
             if l < 3 && plain_table(o.entry(a, i)) {
                 o.lemma_link(a, i);
                 lemma_place_of(l, m);
-                self.lemma_table_added_look(o, t, j, o.kid(a, i), l + 1, m);
+                self.lemma_table_added_look(o, t, j, k, o.kid(a, i), l + 1, m);
             }
         }
     }
+
+    /// `self` is `o` after the empty table `k` was freed.
+    proof fn lemma_table_removed(self, o: Space, t: int, j: int, k: int)
+        requires
+            o.inv(), self.same_memory(o), self.used == o.used,
+            0 <= t < o.used, 0 <= j < 512, 0 < k < o.used, 0 <= o.places@[t].level < 3,
+            o.points_to(t, j, o.entry(t, j), k),
+            forall|i: int| 0 <= i < 512 ==> #[trigger] o.entry(k, i) == 0,
+            t != k, self.entry(t, j) == 0, self.entry(k, 0) == o.free,
+            forall|a: int, b: int| 0 <= a < o.used && 0 <= b < 512 && a != k
+                && !(a == t && b == j) ==> #[trigger] self.entry(a, b) == o.entry(a, b),
+            self.places@ == o.places@.update(k, free_place(k)), self.parents@ == o.parents@,
+            self.free == k, self.frees@ == seq![k].add(o.frees@),
+        ensures
+            self.inv(),
+            forall|m: int| #[trigger] self.at(m) == o.at(m),
+    {
+        lemma_table_entry(o.pa(k) as u64);
+        assert(self.wf_places()) by { reveal(Space::wf_places); }
+        assert(o.places@[k].level != -1);
+        assert(self.wf_free()) by {
+            reveal(Space::wf_free);
+            let (f, g) = (o.frees@, self.frees@);
+            assert(g[0] == k);
+            assert forall|i: int| 1 <= i < g.len() implies #[trigger] g[i] == f[i - 1] by {}
+            assert forall|i: int| 0 <= i < g.len() implies {
+                &&& 0 < #[trigger] g[i] < self.used && self.places@[g[i]] == free_place(g[i])
+                &&& self.entry(g[i], 0) == (if i + 1 < g.len() { g[i + 1] } else { 0 })
+            } by {
+                if i > 0 {
+                    assert(f[i - 1] != k && f[i - 1] != t);
+                    if i + 1 < g.len() { assert(g[i + 1] == f[i]); }
+                } else if g.len() > 1 { assert(g[1] == f[0]); }
+            }
+        }
+        assert(self.wf_entries()) by {
+            reveal(Space::wf_entries);
+            assert forall|a: int, b: int| 0 <= a < self.used && 0 <= b < 512 implies
+                self.entry_ok(a, b, #[trigger] self.entry(a, b)) by {
+                if a != k && !(a == t && b == j) {
+                    assert(o.entry_ok(a, b, o.entry(a, b)));
+                    let l = ((o.entry(a, b) & ADDR) - o.base) / 4096;
+                    if 0 <= o.places@[a].level < 3 && o.points_to(a, b, o.entry(a, b), l) && l == k {
+                        // Then both would be for the same place.
+                        lemma_digits(o.places@[a].prefix, b, o.places@[t].prefix, j);
+                        assert(o.places@[a] == o.places@[t]);
+                        reveal(Space::wf_places);
+                    }
+                }
+            }
+        }
+        assert(self.wf_parents()) by {
+            reveal(Space::wf_parents);
+            assert forall|c: int| 0 < c < self.used && self.places@[c].level != -1 implies
+                self.is_kid(#[trigger] self.parents@[c], c) by {
+                assert(c != k);
+                assert(o.is_kid(o.parents@[c], c));
+                let (a, b) = o.parents@[c];
+                lemma_table_entry(o.pa(c) as u64);
+                if a == t && b == j { reveal(Space::wf_places); }
+                if a == k { assert(o.entry(k, b) == 0); }
+            }
+        }
+        assert forall|m: int| #[trigger] self.at(m) == o.at(m) by {
+            if 0 <= m < ALL_PAGES { self.lemma_table_removed_look(o, t, j, k, 0, 0, m); }
+        }
+    }
+
+    proof fn lemma_table_removed_look(
+        self, o: Space, t: int, j: int, k: int, a: int, l: int, m: int)
+        requires
+            o.inv(), 0 <= t < o.used, 0 <= j < 512, 0 < k < o.used, 0 <= o.places@[t].level < 3,
+            self.base == o.base, o.points_to(t, j, o.entry(t, j), k), self.entry(t, j) == 0,
+            forall|i: int| 0 <= i < 512 ==> #[trigger] o.entry(k, i) == 0,
+            forall|b: int, c: int| 0 <= b < o.used && 0 <= c < 512 && b != k
+                && !(b == t && c == j) ==> #[trigger] self.entry(b, c) == o.entry(b, c),
+            0 <= m < ALL_PAGES, 0 <= a < o.used, a != k, 0 <= l <= 3,
+            o.places@[a] == place_of(l, m),
+        ensures self.look(a, l, m) == o.look(a, l, m),
+        decreases 3 - l,
+    {
+        let i = index(l, m);
+        lemma_table_entry(o.pa(k) as u64);
+        if a == t && i == j {
+            assert(o.kid(t, j) == k);
+            assert(o.entry(k, index(l + 1, m)) == 0);
+            assert(o.look(k, l + 1, m) is None);
+        } else {
+            assert(self.entry(a, i) == o.entry(a, i));
+            if l < 3 && plain_table(o.entry(a, i)) {
+                o.lemma_link(a, i);
+                lemma_place_of(l, m);
+                if o.kid(a, i) == k {
+                    lemma_digits(o.places@[a].prefix, i, o.places@[t].prefix, j);
+                    reveal(Space::wf_places);
+                }
+                self.lemma_table_removed_look(o, t, j, k, o.kid(a, i), l + 1, m);
+            }
+        }
+    }
+}
+
+/// Block `i` of 2 MB in the block of 1 GB that contains `n`.
+proof fn lemma_in_large_block(n: int, first: int, i: int)
+    requires 0 <= n < ALL_PAGES, first == n - n % 0x4_0000, 0 <= i < 512,
+    ensures
+        0 <= first + i * 512 < ALL_PAGES,
+        place_of(2, first + i * 512) == place_of(2, n),
+{
+    let q = n / 0x4_0000;
+    assert(first == q * 0x4_0000);
+    assert((first + i * 512) / 512 == q * 512 + i);
+    assert((q * 512 + i) / 512 == q);
+    assert(n / 512 / 512 == q);
 }
 
 /// `p * 512 + i` determines `p` and `i`.

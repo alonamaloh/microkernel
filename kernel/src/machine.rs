@@ -4,16 +4,12 @@
 use core::arch::{asm, global_asm};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
-use kernel::ipc::MmuChange;
+use kernel::ipc::{Machine, MmuChange};
 
 global_asm!(include_str!("boot.s"));
 
-/// Where RAM ends: must match `-m` in boot.sh.
-#[cfg(not(feature = "hostile"))]
-pub const RAM_END: u64 = 0x4000_0000 + (512 << 20);
-
 /// The kernel sees physical address `p` at `HIGH + p`.
-pub const HIGH: u64 = 0xffff_ff80_0000_0000;
+pub const HIGH: u64 = 0xffff_0000_0000_0000;
 
 /// `virt` has a PL011 serial port whose data register is at this physical
 /// address.
@@ -138,6 +134,20 @@ pub fn set_low_tables(ttbr0: Option<u64>) {
     }
     let ttbr0 = ttbr0.unwrap_or(&raw const empty_table as u64 - HIGH);
     unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) ttbr0) };
+}
+
+/// What the verified kernel asks of us.
+pub struct Hardware;
+
+impl Machine for Hardware {
+    fn table_memory(&self, frame: u64, pages: u64) -> &'static mut [[u64; 512]] {
+        // mmu.rs has mapped all the memory that programs can own.
+        unsafe { core::slice::from_raw_parts_mut((HIGH + frame) as *mut _, pages as usize) }
+    }
+
+    fn update_mmu(&self, change: MmuChange) {
+        update_mmu(change)
+    }
 }
 
 /// Make sure that every core's MMU notices this change to the page tables.
