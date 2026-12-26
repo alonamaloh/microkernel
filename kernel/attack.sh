@@ -16,8 +16,8 @@ run() {
 }
 run_once() {
     kind=$1 number=$2 name=$3
-    output=$(perl -e 'alarm 40; exec @ARGV' ./boot.sh "$accel" "$kernel" \
-        -device loader,addr=0x49000000,data="$number",data-len=8 </dev/null 2>&1)
+    output=$(tests/limit 30 ./boot.sh "$accel" "$kernel" \
+        -device loader,addr=0x49000000,data="$number",data-len=8 <<<$'\004' 2>&1)
     ok=no
     # Two threads must have been stopped: the hostile one and the busy one.
     if [ "$(grep -c 'stops its thread' <<<"$output")" = 2 ] && grep -q 'powering off' <<<"$output"; then
@@ -53,4 +53,5 @@ promise 16 "result codes are right"
 promise 17 "yield works"
 promise 18 "20000 calls get the right reply, using both cores"
 promise 19 "calls need both capabilities"
+promise 20 "acknowledging a device needs a capability"
 TESTS

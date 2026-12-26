@@ -135,7 +135,7 @@ pub open spec fn rights_of(p: Perms) -> Rights {
 
 // ------------------------------------------------------------- 3. Builder
 
-pub const TABLES: usize = 32;
+pub const TABLES: usize = 64;
 
 /// Proof-only: which part of which address space a table describes.
 pub ghost struct Place {

@@ -14,13 +14,16 @@ unsafe impl Sync for Shared {}
 static PAGE_TABLES: Shared = Shared(UnsafeCell::new(MaybeUninit::zeroed()));
 
 /// Address spaces, by the number of their top table.
-pub struct Spaces {
+pub struct Spaces<const N: usize> {
     pub kernel: usize,
     test: usize,
-    pub sender: usize,
-    pub console: usize,
-    pub busy: usize,
-    pub square: usize,
+    pub users: [usize; N],
+}
+
+/// The memory a user program gets: one page of code, and perhaps a device.
+pub struct Memory {
+    pub code: u64,  // physical address
+    pub serial_port: bool,
 }
 
 fn tables() -> *mut PageTables {
@@ -65,7 +68,7 @@ const fn user(write: bool, exec: bool) -> Perms {
     Perms { user: true, write, exec, device: false }
 }
 
-/// Where user programs start, and where the console server has its serial port.
+/// Where user programs start, and where some of them have the serial port.
 pub const USER_CODE: u64 = 0x1_0000;
 const USER_UART: u64 = 0x2_0000;
 
@@ -84,7 +87,7 @@ fn map_test_pages(t: &mut PageTables, root: usize) -> Result<(), MapError> {
 }
 
 /// Build the tables. Call once, on core 0, before core 1 starts.
-pub fn build() -> Spaces {
+pub fn build<const N: usize>(programs: [Memory; N]) -> Spaces<N> {
     let t = unsafe { &mut *tables() };
     let l = machine::layout();
     let base = root_address(0);
@@ -94,28 +97,29 @@ pub fn build() -> Spaces {
     t.init(base, l.kernel_start, l.kernel_end);
 
     let mut space = || t.new_space().expect("no room for address spaces");
-    let s = Spaces {
-        kernel: space(), test: space(), sender: space(), console: space(), busy: space(),
-        square: space(),
-    };
-    let page = |frame, perms| Mapping { frame, perms };
-    let uart = Perms { device: true, ..user(true, false) };
-    let built = map_kernel(t, s.kernel)
-        .and_then(|_| map_test_pages(t, s.test))
-        .and_then(|_| t.map(s.sender, USER_CODE, page(l.user_sender, user(false, true))))
-        .and_then(|_| t.map(s.busy, USER_CODE, page(l.user_busy, user(false, true))))
-        .and_then(|_| t.map(s.square, USER_CODE, page(l.user_square, user(false, true))))
-        .and_then(|_| t.map(s.console, USER_CODE, page(l.user_console, user(false, true))))
-        .and_then(|_| t.map(s.console, USER_UART, page(machine::UART, uart)));
+    let s = Spaces { kernel: space(), test: space(), users: [(); N].map(|_| space()) };
+    let mut built = map_kernel(t, s.kernel).and_then(|_| map_test_pages(t, s.test));
+    for (space, memory) in s.users.into_iter().zip(programs) {
+        built = built.and_then(|_| map_user(t, space, memory));
+    }
     if built.is_err() {
         panic!("could not build the address spaces");
     }
     s
 }
 
+fn map_user(t: &mut PageTables, space: usize, memory: Memory) -> Result<(), MapError> {
+    t.map(space, USER_CODE, Mapping { frame: memory.code, perms: user(false, true) })?;
+    if memory.serial_port {
+        let perms = Perms { device: true, ..user(true, false) };
+        t.map(space, USER_UART, Mapping { frame: machine::UART, perms })?;
+    }
+    Ok(())
+}
+
 /// Our proofs trust that `paging::walk` describes the real MMU. Test that:
 /// `translate` is proved equal to `walk`, so compare it with the MMU's answers.
-pub fn compare_with_hardware(s: &Spaces) {
+pub fn compare_with_hardware<const N: usize>(s: &Spaces<N>) {
     let mut asked = 0u64;
     let mut mapped = 0u64;
     let t = unsafe { &*tables() };
@@ -143,7 +147,7 @@ pub fn compare_with_hardware(s: &Spaces) {
         }
     };
 
-    for space in [s.kernel, s.test, s.sender, s.console, s.busy, s.square] {
+    for space in [s.kernel, s.test].into_iter().chain(s.users) {
         if space != s.kernel {
             machine::set_low_tables(Some(ttbr0(space)));
             machine::flush_translations();

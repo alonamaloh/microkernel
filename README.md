@@ -13,8 +13,12 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
     ./check.sh              # check our proofs (about 2 seconds)
     ./run.sh                # verify everything, build and boot (about 20 seconds)
     ./boot.sh               # boot the last build; `./boot.sh tcg` emulates
+    ./type.sh               # type at the shell, and check its answers
     ./attack.sh             # run hostile user programs (about 15 seconds)
     ./stability.sh          # check the proofs under several solver seeds
+
+After booting, you can type numbers at a small shell. Ctrl-D ends the session;
+Ctrl-A followed by X stops QEMU at any time.
 
 ## What is verified
 
@@ -30,6 +34,6 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
 
 Everything else is trusted: `boot.s`, `machine.rs`, `mmu.rs`, `main.rs`, the
 linker script, the compiler and Verus itself. The user programs, in
-`user.s` and `user_sender.s`, are demonstrations that nobody needs to trust.
+`user.s`, `user_keyboard.s` and `user_sender.s`, are demonstrations that nobody needs to trust.
 
 `trial/` is the first experiment with Verus, kept for reference.

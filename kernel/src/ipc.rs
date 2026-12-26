@@ -15,11 +15,14 @@ verus! {
 
 // ---------------------------------------------------------------- 1. Data
 
-pub const THREADS: usize = 4;
+pub const THREADS: usize = 8;
 pub const CORES: usize = 2;
-pub const ENDPOINTS: usize = 4;
+pub const ENDPOINTS: usize = 8;
 pub const SLOTS: usize = 4;  // capabilities per thread
 pub const LEVELS: usize = 4; // priorities, 0 to 3; higher ones run first
+
+/// The badge on messages that come from a device. No capability can have it.
+pub const INTERRUPT_BADGE: u64 = 0xffff_ffff_ffff_ffff;
 
 /// Permission to use one endpoint. Threads never see these, only the number
 /// of the slot holding one, so they cannot forge or alter them.
@@ -62,6 +65,8 @@ pub struct Queue {
 pub struct Endpoint {
     pub waiting: Queue,
     pub receivers: bool,  // are the waiters receivers, or senders?
+    pub device: bool,     // does a device send its interrupts here?
+    pub pending: bool,    // an interrupt that nobody has received yet
 }
 
 pub struct Kernel {
@@ -77,6 +82,7 @@ pub enum Event {
     SystemCall,
     Fault,
     TimeUp,
+    Interrupt { endpoint: usize },  // from the device that uses this endpoint
     Nothing,  // only look again at who should run
 }
 
@@ -86,7 +92,8 @@ pub struct Next {
     pub changed: bool,             // is it a different thread from before?
     pub interrupt: Option<usize>,  // a core that should look at who should run
     pub stopped: Option<usize>,    // a thread that was stopped for a fault
-    pub finished: bool,            // no core has anything to run
+    pub rearm: Option<usize>,      // allow this endpoint's device to interrupt again
+    pub finished: bool,            // nothing runs, and no device can change that
 }
 
 // ---------------------------------------------------------------- 2. Spec
@@ -108,6 +115,8 @@ pub struct Abs {
 pub struct AbsEndpoint {
     pub waiting: Seq<usize>,
     pub receivers: bool,
+    pub device: bool,
+    pub pending: bool,
 }
 
 /// The capability in a slot, if the number makes sense and the slot is full.
@@ -144,6 +153,7 @@ pub open spec fn block_spec(s: Abs, core: int, e: int, state: State) -> Abs {
         endpoints: s.endpoints.update(e, AbsEndpoint {
             waiting: s.endpoints[e].waiting.push(a),
             receivers: state is BlockedReceiving,
+            ..s.endpoints[e]
         }),
         current: s.current.update(core, None),
         ..s
@@ -163,9 +173,22 @@ pub open spec fn wake_spec(s: Abs, e: int) -> Abs {
     }
 }
 
-/// Are threads queued to send to `r`? Then nobody can wait there for a reply.
+/// Is there already something to receive on `r`? Then nobody can wait there
+/// for a reply.
 pub open spec fn reply_busy(s: Abs, r: int) -> bool {
-    s.endpoints[r].waiting.len() > 0 && !s.endpoints[r].receivers
+    s.endpoints[r].pending
+        || s.endpoints[r].waiting.len() > 0 && !s.endpoints[r].receivers
+}
+
+/// A device interrupts. Its message goes to the first thread waiting to receive
+/// on `e`, or else the endpoint remembers it.
+pub open spec fn signal_spec(s: Abs, e: int) -> Abs {
+    let ep = s.endpoints[e];
+    if ep.waiting.len() > 0 && ep.receivers {
+        wake_spec(message_spec(s, ep.waiting[0], 0, INTERRUPT_BADGE), e)
+    } else {
+        Abs { endpoints: s.endpoints.update(e, AbsEndpoint { pending: true, ..ep }), ..s }
+    }
 }
 
 /// The message of the first sender waiting on `e` has been taken. A plain
@@ -189,6 +212,7 @@ pub open spec fn release_spec(s: Abs, e: int) -> Abs {
                 endpoints: popped.endpoints.update(r as int, AbsEndpoint {
                     waiting: popped.endpoints[r as int].waiting.push(b),
                     receivers: true,
+                    ..popped.endpoints[r as int]
                 }),
                 ..s
             }
@@ -232,7 +256,10 @@ pub open spec fn call_spec(s: Abs, core: int, e: usize, badge: u64, msg: u64, r:
 pub open spec fn receive_spec(s: Abs, core: int, e: usize) -> Abs {
     let a = s.current[core].unwrap();
     let ep = s.endpoints[e as int];
-    if ep.waiting.len() > 0 && !ep.receivers {
+    if ep.pending {
+        let s = message_spec(result_spec(s, core, OK), a, 0, INTERRUPT_BADGE);
+        Abs { endpoints: s.endpoints.update(e as int, AbsEndpoint { pending: false, ..ep }), ..s }
+    } else if ep.waiting.len() > 0 && !ep.receivers {
         let b = ep.waiting[0] as int;
         release_spec(message_spec(result_spec(s, core, OK), a,
             message(s.regs[b]), s.states[b]->BlockedSending_badge), e as int)
@@ -261,6 +288,11 @@ pub open spec fn syscall_spec(s: Abs, core: int) -> Abs {
                     call_spec(s, core, c.endpoint, c.badge, msg, r.endpoint),
                 _ => result_spec(s, core, NO_CAPABILITY),
             },
+        // Whoever may receive a device's messages may also acknowledge them.
+        Request::Acknowledge { slot } => match cap_at(s.caps[a], slot) {
+            Some(c) if c.receive => result_spec(s, core, OK),
+            _ => result_spec(s, core, NO_CAPABILITY),
+        },
         Request::Unknown => result_spec(s, core, BAD_CALL),
     }
 }
@@ -333,16 +365,26 @@ pub open spec fn user_ran(s: Abs, core: int, regs: Regs) -> Abs {
 /// ONE KERNEL ENTRY. All a core ever does to the kernel's state, in one step.
 /// `regs` are the registers with which its thread stopped running.
 pub open spec fn handle_spec(s: Abs, core: int, regs: Regs, event: Event) -> Abs {
-    let handled = if s.current[core] is None { s } else {
+    schedule_spec(event_spec(s, core, regs, event), core)
+}
+
+/// The first half: everything but scheduling.
+pub open spec fn event_spec(s: Abs, core: int, regs: Regs, event: Event) -> Abs {
+    if s.current[core] is None {
+        match event {
+            Event::Interrupt { endpoint } => signal_spec(s, endpoint as int),
+            _ => s,
+        }
+    } else {
         let s = user_ran(s, core, regs);
         match event {
             Event::SystemCall => syscall_spec(s, core),
             Event::Fault => fault_spec(s, core),
             Event::TimeUp => preempt_spec(s, core),
+            Event::Interrupt { endpoint } => signal_spec(s, endpoint as int),
             Event::Nothing => s,
         }
-    };
-    schedule_spec(handled, core)
+    }
 }
 
 /// One kernel entry: which core, the registers it brought, and why.
@@ -417,14 +459,17 @@ impl Kernel {
 
 impl Endpoint {
     pub open spec fn view(self) -> AbsEndpoint {
-        AbsEndpoint { waiting: self.waiting.items@, receivers: self.receivers }
+        AbsEndpoint {
+            waiting: self.waiting.items@, receivers: self.receivers, device: self.device,
+            pending: self.pending,
+        }
     }
 }
 
 pub open spec fn caps_ok(caps: Seq<Option<Cap>>) -> bool {
     &&& caps.len() == SLOTS
     &&& forall|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some ==>
-        caps[i].unwrap().endpoint < ENDPOINTS
+        caps[i].unwrap().endpoint < ENDPOINTS && caps[i].unwrap().badge != INTERRUPT_BADGE
 }
 
 /// Do these capabilities allow sending to `e` with this badge?
@@ -472,6 +517,9 @@ impl Abs {
         &&& forall|p: int| 0 <= p < LEVELS ==> (#[trigger] self.ready[p]).no_duplicates()
         &&& forall|e: int| 0 <= e < ENDPOINTS ==>
                 (#[trigger] self.endpoints[e]).waiting.no_duplicates()
+        // Nobody waits for something that has already arrived.
+        &&& forall|e: int| 0 <= e < ENDPOINTS && (#[trigger] self.endpoints[e]).pending ==>
+                self.endpoints[e].waiting.len() == 0 || !self.endpoints[e].receivers
         // Whoever waits is allowed to, and waits in the endpoint's direction.
         &&& forall|t: int| 0 <= t < THREADS ==> match #[trigger] self.states[t] {
                 State::BlockedSending { endpoint, badge, reply } => endpoint < ENDPOINTS
@@ -708,6 +756,36 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize)
     }
 }
 
+/// NO LOST INTERRUPTS. An interrupt's message reaches a waiting thread at once,
+/// or else the next thread that receives on that endpoint.
+pub proof fn theorem_interrupt_is_not_lost(s: Abs, e: usize, core: int)
+    requires s.inv(), e < ENDPOINTS, 0 <= core < CORES, s.current[core] is Some,
+    ensures ({
+        let after = signal_spec(s, e as int);
+        let ep = s.endpoints[e as int];
+        if ep.waiting.len() > 0 && ep.receivers {
+            let t = ep.waiting[0] as int;
+            after.states[t] == State::Ready && badge(after.regs[t]) == INTERRUPT_BADGE
+        } else {
+            badge(receive_spec(after, core, e).regs[s.current[core].unwrap() as int])
+                == INTERRUPT_BADGE
+        }
+    }),
+{
+    let ep = s.endpoints[e as int];
+    if ep.waiting.len() > 0 { assert(ep.waiting.contains(ep.waiting[0])); }
+    let a = s.current[core].unwrap() as int;
+    assert(user_mode(s.regs[a]));
+}
+
+/// NO FORGED INTERRUPTS. No thread can send a message with that badge.
+pub proof fn theorem_interrupts_are_genuine(s: Abs, t: int, e: usize)
+    requires s.inv(), 0 <= t < THREADS,
+    ensures !may_send(s.caps[t], e, INTERRUPT_BADGE),
+{
+    assert(caps_ok(s.caps[t]));
+}
+
 /// NO LOST REPLIES. Once a server has taken a caller's message, a reply that
 /// the server sends without waiting always reaches the caller, provided that
 /// nobody else is using the reply endpoint.
@@ -715,7 +793,8 @@ pub proof fn theorem_reply_is_not_lost(
     s: Abs, core: int, e: usize, r: usize, badge: u64, reply: u64)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, e < ENDPOINTS, r < ENDPOINTS,
-        e != r, s.endpoints[r as int].waiting.len() == 0,
+        e != r, s.endpoints[r as int].waiting.len() == 0, !s.endpoints[r as int].pending,
+        !s.endpoints[e as int].pending,
         // The first thread in the server's queue is making a call.
         s.endpoints[e as int].waiting.len() > 0, !s.endpoints[e as int].receivers,
         s.states[s.endpoints[e as int].waiting[0] as int] is BlockedSending,
@@ -984,19 +1063,28 @@ proof fn lemma_others_kept(a: Seq<Thread>, b: Seq<Thread>, members: Seq<usize>)
 
 impl Kernel {
     /// Boot: every thread inactive, every core idle.
-    pub fn new() -> (k: Kernel)
+    /// `devices` says which endpoints receive a device's interrupts.
+    pub fn new(devices: [bool; ENDPOINTS]) -> (k: Kernel)
         ensures
             k.inv(),
             k@.states =~= Seq::new(THREADS as nat, |i: int| State::Inactive),
             k@.current =~= Seq::new(CORES as nat, |i: int| None::<usize>),
             forall|p: int| 0 <= p < LEVELS ==> (#[trigger] k@.ready[p]).len() == 0,
             top(k@.ready, LEVELS as int) is None,
-            forall|e: int| 0 <= e < ENDPOINTS ==> (#[trigger] k@.endpoints[e]).waiting.len() == 0,
+            forall|e: int| 0 <= e < ENDPOINTS ==> (#[trigger] k@.endpoints[e]).waiting.len() == 0
+                && !k@.endpoints[e].pending && k@.endpoints[e].device == devices[e],
     {
         let k = Kernel {
-            threads: [Self::unused(), Self::unused(), Self::unused(), Self::unused()],
+            threads: [
+                Self::unused(), Self::unused(), Self::unused(), Self::unused(),
+                Self::unused(), Self::unused(), Self::unused(), Self::unused(),
+            ],
             ready: [Queue::empty(), Queue::empty(), Queue::empty(), Queue::empty()],
-            endpoints: [Self::quiet(), Self::quiet(), Self::quiet(), Self::quiet()],
+            endpoints: [
+                Self::quiet(devices[0]), Self::quiet(devices[1]), Self::quiet(devices[2]),
+                Self::quiet(devices[3]), Self::quiet(devices[4]), Self::quiet(devices[5]),
+                Self::quiet(devices[6]), Self::quiet(devices[7]),
+            ],
             current: [None; CORES],
         };
         assert(k@.inv());
@@ -1013,12 +1101,12 @@ impl Kernel {
         }
     }
 
-    fn quiet() -> (e: Endpoint)
+    fn quiet(device: bool) -> (e: Endpoint)
         ensures
-            e.waiting.items@.len() == 0,
+            e.waiting.items@.len() == 0, !e.pending, e.device == device,
             forall|ts: Seq<Thread>| #[trigger] e.waiting.wf(ts),
     {
-        Endpoint { waiting: Queue::empty(), receivers: false }
+        Endpoint { waiting: Queue::empty(), receivers: false, device, pending: false }
     }
 
     /// Do everything that one kernel entry does. Returns `None`, having changed
@@ -1040,28 +1128,48 @@ impl Kernel {
                     }
                     &&& next.interrupt is None ==>
                         forall|c: int| 0 <= c < CORES ==> !#[trigger] outranked(after, c)
-                    &&& next.finished ==>
-                        forall|c: int| 0 <= c < CORES ==> #[trigger] after.current[c] is None
+                    &&& next.finished ==> {
+                        &&& forall|c: int| 0 <= c < CORES ==> #[trigger] after.current[c] is None
+                        &&& forall|e: int| 0 <= e < ENDPOINTS
+                                && (#[trigger] after.endpoints[e]).device ==>
+                                after.endpoints[e].waiting.len() == 0
+                                    || !after.endpoints[e].receivers
+                    }
+                    // Only a thread that may receive a device's messages can
+                    // allow it to interrupt again.
+                    &&& next.rearm is Some ==> old(self)@.current[core as int] is Some
+                        && may_receive(old(self)@.caps[
+                            old(self)@.current[core as int].unwrap() as int], next.rearm.unwrap())
                 },
             },
     {
         let before = self.current[core];
         let mut stopped = None;
+        let mut rearm = None;
+        if let Event::Interrupt { endpoint } = event {
+            if endpoint >= ENDPOINTS { return None; }
+        }
         match before {
             Some(t) => {
                 if !ctx.is_user_mode() { return None; }
                 self.save(core, *ctx);
                 match event {
-                    Event::SystemCall => self.syscall(core),
+                    Event::SystemCall => {
+                        rearm = self.acknowledged(core);
+                        self.syscall(core);
+                    }
                     Event::Fault => {
                         self.fault(core);
                         stopped = Some(t);
                     }
                     Event::TimeUp => self.preempt(core),
+                    Event::Interrupt { endpoint } => self.signal(endpoint),
                     Event::Nothing => {}
                 }
             }
-            None => {}
+            None => {
+                if let Event::Interrupt { endpoint } = event { self.signal(endpoint); }
+            }
         }
         self.schedule(core);
         let interrupt = self.whom_to_interrupt();
@@ -1072,10 +1180,65 @@ impl Kernel {
                 *ctx = self.threads[t].ctx;
                 let changed = match before { Some(b) => b != t, None => true };
                 Some(Next {
-                    space: Some(self.threads[t].space), changed, interrupt, stopped, finished,
+                    space: Some(self.threads[t].space), changed, interrupt, stopped, rearm,
+                    finished,
                 })
             }
-            None => Some(Next { space: None, changed: true, interrupt, stopped, finished }),
+            None => {
+                Some(Next { space: None, changed: true, interrupt, stopped, rearm, finished })
+            }
+        }
+    }
+
+    /// The endpoint whose device the current thread is acknowledging, if it is
+    /// allowed to.
+    fn acknowledged(&self, core: usize) -> (r: Option<usize>)
+        requires self.inv(), core < CORES, self@.current[core as int] is Some,
+        ensures r is Some ==> may_receive(
+            self@.caps[self@.current[core as int].unwrap() as int], r.unwrap()),
+    {
+        let a = self.current[core].unwrap();
+        if let Request::Acknowledge { slot } = self.threads[a].ctx.request() {
+            if let Some(c) = self.lookup(a, slot) {
+                if c.receive {
+                    assert(self@.caps[a as int][slot as int] == Some(c));
+                    return Some(c.endpoint);
+                }
+            }
+        }
+        None
+    }
+
+    /// A device that uses endpoint `e` interrupts.
+    fn signal(&mut self, e: usize)
+        requires old(self).inv(), e < ENDPOINTS,
+        ensures final(self).inv(), final(self)@ == signal_spec(old(self)@, e as int),
+    {
+        match self.first_waiter(e) {
+            Some(b) if self.endpoints[e].receivers => {
+                self.deliver(b, 0, INTERRUPT_BADGE);
+                self.wake(e);
+            }
+            _ => self.set_pending(e, true),
+        }
+        assert(self@ =~= signal_spec(old(self)@, e as int));
+    }
+
+    fn set_pending(&mut self, e: usize, pending: bool)
+        requires
+            old(self).inv(), e < ENDPOINTS,
+            pending ==> old(self)@.endpoints[e as int].waiting.len() == 0
+                || !old(self)@.endpoints[e as int].receivers,
+        ensures
+            final(self).inv(),
+            final(self)@ == pending_spec(old(self)@, e as int, pending),
+    {
+        self.endpoints[e].pending = pending;
+        assert(self@ =~= pending_spec(old(self)@, e as int, pending));
+        proof { lemma_pending_inv(old(self)@, e as int, pending); }
+        assert forall|f: int| 0 <= f < ENDPOINTS implies
+            (#[trigger] self.endpoints@[f]).waiting.wf(self.threads@) by {
+            assert(old(self).endpoints@[f].waiting.wf(old(self).threads@));
         }
     }
 
@@ -1134,7 +1297,12 @@ impl Kernel {
     }
 
     fn is_finished(&self) -> (r: bool)
-        ensures r ==> forall|c: int| 0 <= c < CORES ==> #[trigger] self@.current[c] is None,
+        requires self.inv(),
+        ensures r ==> {
+            &&& forall|c: int| 0 <= c < CORES ==> #[trigger] self@.current[c] is None
+            &&& forall|e: int| 0 <= e < ENDPOINTS && (#[trigger] self@.endpoints[e]).device ==>
+                    self@.endpoints[e].waiting.len() == 0 || !self@.endpoints[e].receivers
+        },
     {
         let mut c = 0;
         while c < CORES
@@ -1144,6 +1312,19 @@ impl Kernel {
         {
             if self.current[c].is_some() { return false; }
             c += 1;
+        }
+        let mut e = 0;
+        while e < ENDPOINTS
+            invariant
+                self.inv(), e <= ENDPOINTS,
+                forall|d: int| 0 <= d < CORES ==> #[trigger] self@.current[d] is None,
+                forall|f: int| 0 <= f < e && (#[trigger] self@.endpoints[f]).device ==>
+                    self@.endpoints[f].waiting.len() == 0 || !self@.endpoints[f].receivers,
+            decreases ENDPOINTS - e,
+        {
+            if self.endpoints[e].device && self.endpoints[e].receivers
+                && self.first_waiter(e).is_some() { return false; }
+            e += 1;
         }
         true
     }
@@ -1260,6 +1441,10 @@ impl Kernel {
                     _ => self.finish(core, NO_CAPABILITY),
                 }
             }
+            Request::Acknowledge { slot } => match self.lookup(a, slot) {
+                Some(c) if c.receive => self.finish(core, OK),
+                _ => self.finish(core, NO_CAPABILITY),
+            },
             Request::Unknown => self.finish(core, BAD_CALL),
         }
     }
@@ -1359,7 +1544,7 @@ impl Kernel {
         ensures b == reply_busy(self@, r as int),
     {
         let first = self.first_waiter(r);
-        first.is_some() && !self.endpoints[r].receivers
+        self.endpoints[r].pending || first.is_some() && !self.endpoints[r].receivers
     }
 
     /// The first sender waiting on `e` has had its message taken.
@@ -1389,7 +1574,7 @@ impl Kernel {
         let _ = self.endpoints[e].waiting.pop(&mut self.threads);
         assert forall|f: int| 0 <= f < ENDPOINTS implies
             (#[trigger] self.endpoints@[f]).waiting.wf(self.threads@) by {}
-        let busy = !self.endpoints[r].receivers
+        let busy = self.endpoints[r].pending || !self.endpoints[r].receivers
             && !self.endpoints[r].waiting.is_empty(Ghost(self.threads@));
         if busy {
             set_state(&mut self.threads, b, State::Ready);
@@ -1480,6 +1665,13 @@ impl Kernel {
             final(self)@ == receive_spec(old(self)@, core as int, e),
     {
         let a = self.current[core].unwrap();
+        if self.endpoints[e].pending {
+            self.finish(core, OK);
+            self.deliver(a, 0, INTERRUPT_BADGE);
+            self.set_pending(e, false);
+            assert(self@ =~= receive_spec(old(self)@, core as int, e));
+            return;
+        }
         match self.first_waiter(e) {
             Some(b) if !self.endpoints[e].receivers => {
                 let msg = self.threads[b].ctx.message();
@@ -1554,6 +1746,7 @@ pub open spec fn may_block(s: Abs, core: int, e: int, state: State) -> bool {
     let caps = s.caps[s.current[core].unwrap() as int];
     &&& s.endpoints[e].waiting.len() == 0
             || s.endpoints[e].receivers == (state is BlockedReceiving)
+    &&& state is BlockedReceiving ==> !s.endpoints[e].pending
     &&& match state {
         State::BlockedSending { endpoint, badge, reply } =>
             endpoint == e && may_send(caps, endpoint, badge) && may_wait_for_reply(caps, reply),
@@ -1578,47 +1771,33 @@ pub proof fn lemma_reachable_step(boot: Abs, s: Abs, core: int, regs: Regs, even
     assert(replay(boot, after) == handle_spec(s, core, regs, event));
 }
 
-/// Every kernel entry keeps the invariant, whatever the user program did.
-pub proof fn theorem_entries_keep_invariant(s: Abs, core: int, regs: Regs, event: Event)
-    requires s.inv(), 0 <= core < CORES, user_mode(regs),
-    ensures handle_spec(s, core, regs, event).inv(),
-{
-    if s.current[core] is Some {
-        lemma_handled_inv(s, core, regs, event);
-        let ran = user_ran(s, core, regs);
-        let handled = match event {
-            Event::SystemCall => syscall_spec(ran, core),
-            Event::Fault => fault_spec(ran, core),
-            Event::TimeUp => preempt_spec(ran, core),
-            Event::Nothing => ran,
-        };
-        lemma_schedule_inv(handled, core);
-    } else {
-        lemma_schedule_inv(s, core);
-    }
+/// May this event happen on this core?
+pub open spec fn event_ok(s: Abs, core: int, regs: Regs, event: Event) -> bool {
+    &&& s.current[core] is Some ==> user_mode(regs)
+    &&& event matches Event::Interrupt { endpoint } ==> endpoint < ENDPOINTS
 }
 
-/// The same before scheduling.
-pub proof fn lemma_handled_inv(s: Abs, core: int, regs: Regs, event: Event)
-    requires s.inv(), 0 <= core < CORES, user_mode(regs), s.current[core] is Some,
-    ensures ({
+/// Every kernel entry keeps the invariant, whatever the user program did.
+pub proof fn theorem_entries_keep_invariant(s: Abs, core: int, regs: Regs, event: Event)
+    requires s.inv(), 0 <= core < CORES, event_ok(s, core, regs, event),
+    ensures
+        event_spec(s, core, regs, event).inv(),
+        handle_spec(s, core, regs, event).inv(),
+{
+    if s.current[core] is Some {
+        theorem_user_code_is_harmless(s, core, regs);
         let ran = user_ran(s, core, regs);
         match event {
-            Event::SystemCall => syscall_spec(ran, core),
-            Event::Fault => fault_spec(ran, core),
-            Event::TimeUp => preempt_spec(ran, core),
-            Event::Nothing => ran,
-        }.inv()
-    }),
-{
-    theorem_user_code_is_harmless(s, core, regs);
-    let ran = user_ran(s, core, regs);
-    match event {
-        Event::SystemCall => { lemma_syscall_inv(ran, core); }
-        Event::Fault => { lemma_fault_inv(ran, core); }
-        Event::TimeUp => { lemma_preempt_inv(ran, core); }
-        Event::Nothing => {}
+            Event::SystemCall => { lemma_syscall_inv(ran, core); }
+            Event::Fault => { lemma_fault_inv(ran, core); }
+            Event::TimeUp => { lemma_preempt_inv(ran, core); }
+            Event::Interrupt { endpoint } => { lemma_signal_inv(ran, endpoint as int); }
+            Event::Nothing => {}
+        }
+    } else if let Event::Interrupt { endpoint } = event {
+        lemma_signal_inv(s, endpoint as int);
     }
+    lemma_schedule_inv(event_spec(s, core, regs, event), core);
 }
 
 /// Scheduling gives ready threads a core, and does nothing else to anyone but
@@ -1665,6 +1844,37 @@ proof fn lemma_fault_inv(s: Abs, core: int)
     let s2 = fault_spec(s, core);
     assert forall|i: int| 0 <= i < THREADS && i != a implies
         #[trigger] s2.states[i] == s.states[i] by {}
+}
+
+pub open spec fn pending_spec(s: Abs, e: int, pending: bool) -> Abs {
+    Abs { endpoints: s.endpoints.update(e, AbsEndpoint { pending, ..s.endpoints[e] }), ..s }
+}
+
+proof fn lemma_pending_inv(s: Abs, e: int, pending: bool)
+    requires
+        s.inv(), 0 <= e < ENDPOINTS,
+        pending ==> s.endpoints[e].waiting.len() == 0 || !s.endpoints[e].receivers,
+    ensures pending_spec(s, e, pending).inv(),
+{
+    let s2 = pending_spec(s, e, pending);
+    assert forall|f: int| 0 <= f < ENDPOINTS implies
+        (#[trigger] s2.endpoints[f]).waiting == s.endpoints[f].waiting
+            && s2.endpoints[f].receivers == s.endpoints[f].receivers by {}
+}
+
+proof fn lemma_signal_inv(s: Abs, e: int)
+    requires s.inv(), 0 <= e < ENDPOINTS,
+    ensures signal_spec(s, e).inv(),
+{
+    let ep = s.endpoints[e];
+    if ep.waiting.len() > 0 && ep.receivers {
+        let b = ep.waiting[0];
+        assert(ep.waiting.contains(b));
+        lemma_message_inv(s, b, 0, INTERRUPT_BADGE);
+        lemma_wake_inv(message_spec(s, b, 0, INTERRUPT_BADGE), e);
+    } else {
+        lemma_pending_inv(s, e, true);
+    }
 }
 
 /// Changing a thread's registers, but not its mode, is harmless.
@@ -1729,7 +1939,10 @@ proof fn lemma_receive_inv(s: Abs, core: int, e: usize)
     let a = s.current[core].unwrap();
     lemma_result_inv(s, core, OK);
     let s1 = result_spec(s, core, OK);
-    if ep.waiting.len() > 0 && !ep.receivers {
+    if ep.pending {
+        lemma_message_inv(s1, a, 0, INTERRUPT_BADGE);
+        lemma_pending_inv(message_spec(s1, a, 0, INTERRUPT_BADGE), e as int, false);
+    } else if ep.waiting.len() > 0 && !ep.receivers {
         let b = ep.waiting[0] as int;
         let badge = s.states[b]->BlockedSending_badge;
         lemma_message_inv(s1, a, message(s.regs[b]), badge);
@@ -1794,6 +2007,7 @@ proof fn lemma_syscall_inv(s: Abs, core: int)
             }
         }
         Request::Yield => { lemma_preempt_inv(result_spec(s, core, OK), core); }
+        Request::Acknowledge { .. } => {}
         Request::Unknown => {}
     }
 }
@@ -1931,15 +2145,21 @@ pub fn walkthrough() -> (r: (u64, u64))
     let (a, b) = (0, 1);
     let sender = Cap { endpoint: 2, send: true, receive: false, badge: 7 };
     let receiver = Cap { endpoint: 2, send: false, receive: true, badge: 0 };
-    let mut k = Kernel::new();
+    let mut k = Kernel::new([false; ENDPOINTS]);
     proof { reveal_with_fuel(top, 5); }
     k.start(b, Context::starting_at(0), 0, [Some(receiver), None, None, None], 1);
     k.start(a, Context::starting_at(0), 0, [Some(sender), None, None, None], 1);
+    let ghost caps = k@.caps;
+    assert(caps[a as int][0] == Some(sender) && caps[b as int][0] == Some(receiver));
+    assert(may_send(caps[a as int], 2, 7) && may_receive(caps[b as int], 2));
+    assert(k@.ready[1] =~= seq![b, a]);
     k.schedule(0);
-    assert(k@.caps[b as int][0] == Some(receiver));
+    assert(k@.current[0] == Some(b) && k@.caps == caps);
     k.receive(0, 2);
+    assert(k@.endpoints[2].waiting =~= seq![b] && k@.caps == caps);
+    assert(k@.ready[1] =~= seq![a]);
     k.schedule(0);
-    assert(k@.caps[a as int][0] == Some(sender));
+    assert(k@.current[0] == Some(a) && k@.caps == caps);
     k.send(0, 2, 7, 42, true);
     assert(message(k@.regs[b as int]) == 42 && badge(k@.regs[b as int]) == 7);
     (k.threads[b].ctx.message(), k.threads[b].ctx.badge())

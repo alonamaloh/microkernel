@@ -1,0 +1,10 @@
+#!/usr/bin/perl
+# limit SECONDS COMMAND...: run a command, and stop it if it takes too long.
+# (QEMU ignores the alarm signal, so the simpler `alarm` + `exec` won't do.)
+my $seconds = shift;
+my $child = fork // die "fork: $!";
+if (!$child) { exec @ARGV or die "$ARGV[0]: $!" }
+$SIG{ALRM} = sub { kill 'KILL', $child; print STDERR "stopped after $seconds seconds\n"; exit 124 };
+alarm $seconds;
+waitpid $child, 0;
+exit($? >> 8);

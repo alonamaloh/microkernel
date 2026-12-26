@@ -1,8 +1,8 @@
-// User programs, one page each (the fourth is in user_sender.s). They run at EL0, each in its own address
+// User programs, one page each (more in user_keyboard.s and user_sender.s). They run at EL0, each in its own address
 // space, and all believe they start at address 0x10000.
 //
 // System calls: x7 = which (1 send, 2 send without waiting, 3 receive, 4 yield,
-// 5 call), x0 = which of our capabilities to use, x1 = message, and for call
+// 5 call, 6 acknowledge a device), x0 = which of our capabilities to use, x1 = message, and for call
 // x3 = which capability receives the reply. Afterwards x0 = result, and after
 // receive or call x1 = message, x2 = the sender's badge.
 
@@ -65,7 +65,14 @@ __user_busy:
     b.ne 1b
     adr  x19, 3f
     bl   say2
-    brk  #0                     // there is no way to exit yet
+    mov  x0, #1                 // tell the shell that it can start
+    mov  x1, #0
+    mov  x7, #1
+    svc  #0
+    mov  x0, #2                 // wait forever: there is no way to exit yet
+    mov  x7, #3
+    svc  #0
+    brk  #0                     // only if we may not even wait
     define_say say2
 3:  .asciz "the busy program is done\n"
     .balign 8

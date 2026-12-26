@@ -7,9 +7,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 global_asm!(include_str!("boot.s"));
 #[cfg(not(feature = "hostile"))]
-global_asm!(concat!(include_str!("user.s"), include_str!("user_sender.s")));
+global_asm!(concat!(
+    include_str!("user.s"), include_str!("user_keyboard.s"), include_str!("user_sender.s")
+));
 #[cfg(feature = "hostile")]
-global_asm!(concat!(include_str!("user.s"), include_str!("../tests/hostile.s")));
+global_asm!(concat!(
+    include_str!("user.s"), include_str!("user_keyboard.s"), include_str!("../tests/hostile.s")
+));
 
 /// The kernel sees physical address `p` at `HIGH + p`.
 pub const HIGH: u64 = 0xffff_ff80_0000_0000;
@@ -90,19 +94,18 @@ pub struct Layout {
     pub data_end: u64,
     pub stacks: [(u64, u64); 3],
     pub kernel_end: u64,
-    pub user_sender: u64,
-    pub user_console: u64,
-    pub user_busy: u64,
-    pub user_square: u64,
+}
+
+/// The physical address of a symbol from the assembly code or linker script.
+#[macro_export]
+macro_rules! symbol {
+    ($name:ident) => {{
+        extern "C" { static $name: u8; }
+        &raw const $name as u64 - $crate::machine::HIGH
+    }};
 }
 
 pub fn layout() -> Layout {
-    macro_rules! symbol {
-        ($name:ident) => {{
-            extern "C" { static $name: u8; }
-            &raw const $name as u64 - HIGH
-        }};
-    }
     Layout {
         kernel_start: symbol!(__kernel_start),
         text_end: symbol!(__text_end),
@@ -114,10 +117,6 @@ pub fn layout() -> Layout {
             (symbol!(__fault_stack_bottom), symbol!(__fault_stack_top)),
         ],
         kernel_end: symbol!(__kernel_end),
-        user_sender: symbol!(__user_sender),
-        user_console: symbol!(__user_console),
-        user_busy: symbol!(__user_busy),
-        user_square: symbol!(__user_square),
     }
 }
 
@@ -156,6 +155,8 @@ pub const GIC_PER_CORE: (u64, u64) = (0x080a_0000, 0x080e_0000);
 
 /// The interrupt number of each core's own ("virtual") timer.
 const TIMER: u64 = 27;
+/// The interrupt number of the serial port, for received characters.
+const SERIAL_PORT: u64 = 33;
 /// The interrupt one core sends another (numbers 0 to 15 are for this).
 const RESCHEDULE: u64 = 0;
 const TIME_SLICE_MS: u64 = 10;
@@ -174,6 +175,24 @@ fn device_read(physical: u64) -> u32 {
 /// core (bit 4), and enable normal interrupts (bit 1).
 pub fn set_up_shared_interrupts() {
     device_write(GIC_SHARED.0, 0x12);
+    // The serial port's interrupt: a normal one, middle priority, to core 0.
+    let word = 4 * (SERIAL_PORT / 32);
+    device_write(GIC_SHARED.0 + 0x80 + word, 1 << (SERIAL_PORT % 32));
+    device_write(GIC_SHARED.0 + 0x400 + (SERIAL_PORT & !3), 0x8080_8080);
+    device_write(GIC_SHARED.0 + 0x6000 + 8 * SERIAL_PORT, 0);
+    device_write(GIC_SHARED.0 + 0x6004 + 8 * SERIAL_PORT, 0);
+    allow_serial_interrupt();
+}
+
+/// Let the serial port interrupt again, now that its driver has served it.
+pub fn allow_serial_interrupt() {
+    device_write(GIC_SHARED.0 + 0x100 + 4 * (SERIAL_PORT / 32), 1 << (SERIAL_PORT % 32));
+}
+
+/// Ignore the serial port's interrupt, until its driver has served it.
+fn block_serial_interrupt() {
+    device_write(GIC_SHARED.0 + 0x180 + 4 * (SERIAL_PORT / 32), 1 << (SERIAL_PORT % 32));
+    while device_read(GIC_SHARED.0) >> 31 != 0 {} // until that has taken effect
 }
 
 /// Let this core receive interrupts from its timer and from other cores. They
@@ -226,10 +245,12 @@ pub fn wait_for_interrupt() {
 pub enum Interrupt {
     Timer,
     Reschedule,
+    SerialPort,
     None,
 }
 
-/// Which interrupt is this? If it is the timer, start the next time slice.
+/// Which interrupt is this? The timer starts its next time slice. The serial
+/// port stays quiet until `allow_serial_interrupt`.
 pub fn acknowledge_interrupt() -> Interrupt {
     let id: u64;
     unsafe { asm!("mrs {}, icc_iar1_el1", "dsb sy", out(reg) id) };
@@ -240,6 +261,10 @@ pub fn acknowledge_interrupt() -> Interrupt {
             Interrupt::Timer
         }
         RESCHEDULE => Interrupt::Reschedule,
+        SERIAL_PORT => {
+            block_serial_interrupt();
+            Interrupt::SerialPort
+        }
         _ => panic!("unexpected interrupt {id}"),
     };
     unsafe { asm!("msr icc_eoir1_el1, {}", "isb", in(reg) id) };

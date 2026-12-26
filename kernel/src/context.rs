@@ -35,6 +35,7 @@ pub const TRY_SEND: u64 = 2;
 pub const RECEIVE: u64 = 3;
 pub const YIELD: u64 = 4;
 pub const CALL: u64 = 5;  // send, then wait for the reply, in one step
+pub const ACKNOWLEDGE: u64 = 6;  // the device was served: allow its next interrupt
 
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
@@ -48,6 +49,7 @@ pub enum Request {
     Receive { slot: u64 },
     Yield,
     Call { slot: u64, msg: u64, reply_slot: u64 },
+    Acknowledge { slot: u64 },
     Unknown,
 }
 
@@ -57,6 +59,7 @@ pub open spec fn request(r: Regs) -> Request {
     else if r.x[7] == RECEIVE { Request::Receive { slot: r.x[0] } }
     else if r.x[7] == YIELD { Request::Yield }
     else if r.x[7] == CALL { Request::Call { slot: r.x[0], msg: r.x[1], reply_slot: r.x[3] } }
+    else if r.x[7] == ACKNOWLEDGE { Request::Acknowledge { slot: r.x[0] } }
     else { Request::Unknown }
 }
 
@@ -103,6 +106,7 @@ impl Context {
         else if self.x[7] == RECEIVE { Request::Receive { slot } }
         else if self.x[7] == YIELD { Request::Yield }
         else if self.x[7] == CALL { Request::Call { slot, msg, reply_slot: self.x[3] } }
+        else if self.x[7] == ACKNOWLEDGE { Request::Acknowledge { slot } }
         else { Request::Unknown }
     }
 

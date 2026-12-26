@@ -36,7 +36,7 @@
 .balign 4096
 .global __user_sender
 __user_sender:
-    cmp  x20, #19
+    cmp  x20, #20
     b.hi failed
     adr  x0, menu
     add  x0, x0, x20, lsl #2    // each entry is one 4-byte branch
@@ -62,6 +62,7 @@ menu:
     b    yield_often            // 17
     b    many_calls             // 18
     b    call_without_rights    // 19
+    b    acknowledge            // 20
 
 // --- Attacks
 
@@ -199,6 +200,18 @@ call_without_rights:
     mov  x3, #-1                // no such slot
     syscall 5
     expect x0, 3
+    b    passed
+
+acknowledge:
+    mov  x0, #0                 // we may only send here
+    syscall 6
+    expect x0, 3
+    mov  x0, #100               // no such slot
+    syscall 6
+    expect x0, 3
+    mov  x0, #2                 // we may receive here, though it has no device
+    syscall 6
+    expect x0, 0
     b    passed
 
 passed:

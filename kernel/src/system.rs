@@ -76,6 +76,7 @@ pub open spec fn next(s: System, s2: System, step: Step) -> bool {
         }
         Step::Kernel { core, event } => {
             &&& 0 <= core < CORES
+            &&& event matches Event::Interrupt { endpoint } ==> endpoint < ENDPOINTS
             &&& s2.kernel == handle_spec(s.kernel, core, s.cpu[core], event)
             &&& s2.cpu == match s2.kernel.current[core] {
                     Some(t) => s.cpu.update(core, s2.kernel.regs[t as int]),
@@ -142,6 +143,12 @@ pub open spec fn actor(s: System, step: Step) -> Option<usize> {
     }
 }
 
+/// Is this step a device interrupt that `v` may receive?
+pub open spec fn interrupts(s: System, step: Step, v: int) -> bool {
+    step matches Step::Kernel { event: Event::Interrupt { endpoint }, .. }
+        && may_receive(s.kernel.caps[v], endpoint)
+}
+
 /// Thread `v`'s registers, wherever they are.
 pub open spec fn registers(s: System, v: int) -> Regs {
     match s.kernel.states[v] {
@@ -183,7 +190,8 @@ pub proof fn theorem_invariant(states: Seq<System>, steps: Seq<Step>, i: int)
 /// INTEGRITY. If thread `a` could not influence thread `v` at boot, then in
 /// every run, no step on `a`'s behalf disturbs `v`: not its registers, not its
 /// memory, not what it is waiting for. Neither does any step on nobody's
-/// behalf, such as an idle core looking for work.
+/// behalf, such as an idle core looking for work, or an interrupt from a device
+/// that `v` does not serve.
 ///
 /// This is about what `a` does directly. It can still ask a server that both
 /// of them use, and what the server then does is up to the server. `a` can also
@@ -195,6 +203,7 @@ pub proof fn theorem_integrity(states: Seq<System>, steps: Seq<Step>, v: int, i:
             Some(a) => a != v && !can_influence(states[0], a as int, v),
             None => true,
         },
+        !interrupts(states[i], steps[i], v),
     ensures undisturbed(states[i], states[i + 1], v),
 {
     theorem_invariant(states, steps, i);
@@ -303,7 +312,9 @@ proof fn lemma_step_inv(s: System, s2: System, step: Step)
 
 /// A kernel entry keeps the invariant, and leaves other cores' threads alone.
 proof fn lemma_kernel_step(s: System, core: int, event: Event)
-    requires inv(s), 0 <= core < CORES,
+    requires
+        inv(s), 0 <= core < CORES,
+        event matches Event::Interrupt { endpoint } ==> endpoint < ENDPOINTS,
     ensures ({
         let k2 = handle_spec(s.kernel, core, s.cpu[core], event);
         &&& k2.inv()
@@ -311,11 +322,7 @@ proof fn lemma_kernel_step(s: System, core: int, event: Event)
                 #[trigger] k2.current[c] == s.kernel.current[c]
     }),
 {
-    let regs = if s.kernel.current[core] is Some { s.cpu[core] } else { s.kernel.regs[0] };
-    assert(user_mode(s.kernel.regs[0]));
-    theorem_entries_keep_invariant(s.kernel, core, regs, event);
-    assert(handle_spec(s.kernel, core, regs, event)
-        == handle_spec(s.kernel, core, s.cpu[core], event));
+    theorem_entries_keep_invariant(s.kernel, core, s.cpu[core], event);
 }
 
 /// While the page tables stay in memory, the MMU's answers never change.
@@ -368,6 +375,7 @@ proof fn lemma_step_integrity(s: System, s2: System, step: Step, v: int)
         inv(s), next(s, s2, step), 0 <= v < THREADS,
         actor(s, step) != Some(v as usize),
         actor(s, step) is Some ==> !can_influence(s, actor(s, step).unwrap() as int, v),
+        !interrupts(s, step, v),
     ensures undisturbed(s, s2, v),
 {
     lemma_step_authority(s, s2, step);
@@ -401,6 +409,8 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
         s.kernel.current[core] != Some(v as usize),
         s.kernel.current[core] is Some ==>
             !can_communicate(s, s.kernel.current[core].unwrap() as int, v),
+        event matches Event::Interrupt { endpoint } ==>
+            endpoint < ENDPOINTS && !may_receive(s.kernel.caps[v], endpoint),
     ensures ({
         let k2 = handle_spec(s.kernel, core, s.cpu[core], event);
         &&& k2.regs[v] == s.kernel.regs[v]
@@ -409,7 +419,13 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
     }),
 {
     let k = s.kernel;
-    if let Some(a) = k.current[core] {
+    let handled = event_spec(k, core, s.cpu[core], event);
+    theorem_entries_keep_invariant(k, core, s.cpu[core], event);
+    if let Event::Interrupt { endpoint } = event {
+        // Whoever gets the message was waiting there, so may receive there.
+        let waiting = k.endpoints[endpoint as int].waiting;
+        if waiting.len() > 0 { assert(waiting.contains(waiting[0])); }
+    } else if let Some(a) = k.current[core] {
         let ran = user_ran(k, core, s.cpu[core]);
         theorem_user_code_is_harmless(k, core, s.cpu[core]);
         theorem_isolation(ran, core, v);
@@ -426,27 +442,16 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
             }
             _ => {}
         }
-        let handled = match event {
-            Event::SystemCall => syscall_spec(ran, core),
-            Event::Fault => fault_spec(ran, core),
-            Event::TimeUp => preempt_spec(ran, core),
-            Event::Nothing => ran,
-        };
-        assert(handled.states[v] == k.states[v] && handled.regs[v] == k.regs[v]);
-        assert(handled.inv()) by {
-            lemma_handled_inv(k, core, s.cpu[core], event);
-        }
-        lemma_schedule_integrity(handled, core, v);
-    } else {
-        lemma_schedule_integrity(k, core, v);
     }
+    assert(handled.states[v] == k.states[v] && handled.regs[v] == k.regs[v]);
+    lemma_schedule_integrity(handled, core, v);
 }
 
 // ------------------------------------------------------- 5. Sanity checks
 
 /// A theorem says nothing if its assumptions can never hold. This builds a
 /// kernel and page tables with our real code, and checks that they do hold.
-/// Thread 0 may send to thread 1; threads 2 and 3 are on their own. Never run.
+/// Thread 0 may send to thread 1; the others are on their own. Never run.
 pub fn example(tables: &mut PageTables, base: u64) -> (ok: bool)
     requires base % 4096 == 0, base + TABLES * 4096 <= 0x1_0000_0000_0000,
 {
@@ -454,15 +459,24 @@ pub fn example(tables: &mut PageTables, base: u64) -> (ok: bool)
     let Some(space) = tables.new_space() else { return false; };
     let send = Some(Cap { endpoint: 0, send: true, receive: false, badge: 1 });
     let receive = Some(Cap { endpoint: 0, send: false, receive: true, badge: 0 });
-    let mut k = Kernel::new();
+    let mut k = Kernel::new([false; ENDPOINTS]);
     let boot = Context::starting_at(0);
     k.start(0, boot, space, [send, None, None, None], 1);
     k.start(1, boot, space, [receive, None, None, None], 1);
-    k.start(2, boot, space, [None; SLOTS], 1);
-    k.start(3, boot, space, [None; SLOTS], 1);
+    let mut t = 2;
+    while t < THREADS
+        invariant
+            k.inv(), 2 <= t <= THREADS, user_mode(boot@),
+            forall|i: int| 0 <= i < t ==> #[trigger] k@.spaces[i] == space,
+            forall|i: int| t <= i < THREADS ==> #[trigger] k@.states[i] == State::Inactive,
+            k@.caps[0][0] == send, k@.caps[1][0] == receive,
+            t > 2 ==> forall|i: int| 0 <= i < SLOTS ==> #[trigger] k@.caps[2][i] is None,
+        decreases THREADS - t,
+    {
+        k.start(t, boot, space, [None; SLOTS], 1);
+        t += 1;
+    }
     proof {
-        assert(k@.caps[0][0] == send && k@.caps[1][0] == receive);
-        assert forall|i: int| 0 <= i < SLOTS implies #[trigger] k@.caps[2][i] is None by {}
         lemma_example(k@, *tables, space);
     }
     true
