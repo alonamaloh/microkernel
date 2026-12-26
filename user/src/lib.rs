@@ -51,17 +51,48 @@ pub struct Message {
     pub value: u64,
     /// Identifies the sender. The kernel fills it in, so nobody can lie.
     pub badge: u64,
+    /// Did a capability come with it?
+    pub gift: bool,
 }
 
-fn system_call(number: u64, slot: u64, message: u64, reply: u64) -> Result<Message, Error> {
-    let (result, value, badge): (u64, u64, u64);
-    // The kernel preserves every register except x0, x1 and x2.
+/// A copy of one of our capabilities, to pass on. The kernel allows this only
+/// for some of them. The copy never has more rights than ours.
+#[derive(Clone, Copy)]
+pub struct Gift {
+    pub slot: u64,
+    pub rights: u64,
+}
+
+pub const SEND: u64 = 1;
+pub const RECEIVE: u64 = 2;
+pub const GRANT: u64 = 4; // the right to pass it on again
+
+/// What goes into the registers for a system call. Not all calls use all.
+#[derive(Default)]
+struct Call {
+    number: u64,
+    slot: u64,
+    message: u64,
+    reply: u64,
+    gift: Option<Gift>,
+    /// The slot in which to put a capability that comes with a message.
+    into: Option<u64>,
+}
+
+fn system_call(call: Call) -> Result<Message, Error> {
+    // For these two, 0 means none, and slots count from 1.
+    let (pass, rights) = call.gift.map_or((0, 0), |g| (g.slot + 1, g.rights));
+    let into = call.into.map_or(0, |slot| slot + 1);
+    let (result, value, badge, gift): (u64, u64, u64, u64);
+    // The kernel preserves every register except x0, x1, x2 and x4.
     unsafe {
-        asm!("svc #0", in("x7") number, in("x3") reply, inout("x0") slot => result,
-             inout("x1") message => value, out("x2") badge, options(nostack));
+        asm!("svc #0", in("x7") call.number, in("x3") call.reply, in("x5") rights,
+             in("x6") into, inout("x0") call.slot => result,
+             inout("x1") call.message => value, out("x2") badge, inout("x4") pass => gift,
+             options(nostack));
     }
     match result {
-        0 => Ok(Message { value, badge }),
+        0 => Ok(Message { value, badge, gift: gift != 0 }),
         1 => Err(Error::WouldBlock),
         3 => Err(Error::NoCapability),
         4 => Err(Error::ReplyBusy),
@@ -72,29 +103,50 @@ fn system_call(number: u64, slot: u64, message: u64, reply: u64) -> Result<Messa
 impl Sender {
     /// Send, waiting until somebody receives it.
     pub fn send(self, value: u64) -> Result<(), Error> {
-        system_call(1, self.0, value, 0).map(|_| ())
+        system_call(Call { number: 1, slot: self.0, message: value, ..Default::default() })
+            .map(|_| ())
+    }
+
+    /// Send, and pass on a copy of a capability.
+    pub fn send_with(self, value: u64, gift: Gift) -> Result<(), Error> {
+        system_call(Call {
+            number: 1, slot: self.0, message: value, gift: Some(gift), ..Default::default()
+        })
+        .map(|_| ())
     }
 
     /// Send only if somebody is already waiting to receive.
     pub fn try_send(self, value: u64) -> Result<(), Error> {
-        system_call(2, self.0, value, 0).map(|_| ())
+        system_call(Call { number: 2, slot: self.0, message: value, ..Default::default() })
+            .map(|_| ())
     }
 
-    /// Send, then wait for the answer on `reply`, in one step.
+    /// Send, then wait for the answer on `reply`, in one step. The server gets
+    /// a copy of `reply` that only allows sending, to answer with.
     pub fn call(self, value: u64, reply: Receiver) -> Result<u64, Error> {
-        system_call(5, self.0, value, reply.0).map(|m| m.value)
+        system_call(Call {
+            number: 5, slot: self.0, message: value, reply: reply.0,
+            gift: Some(Gift { slot: reply.0, rights: SEND }), into: None,
+        })
+        .map(|m| m.value)
     }
 }
 
 impl Receiver {
     /// Wait for a message.
     pub fn receive(self) -> Result<Message, Error> {
-        system_call(3, self.0, 0, 0)
+        system_call(Call { number: 3, slot: self.0, ..Default::default() })
+    }
+
+    /// Wait for a message. If a capability comes with it, put that in slot
+    /// `into`, replacing what was there.
+    pub fn receive_into(self, into: Sender) -> Result<Message, Error> {
+        system_call(Call { number: 3, slot: self.0, into: Some(into.0), ..Default::default() })
     }
 
     /// We have served the device behind this endpoint: it may interrupt again.
     pub fn acknowledge(self) -> Result<(), Error> {
-        system_call(6, self.0, 0, 0).map(|_| ())
+        system_call(Call { number: 6, slot: self.0, ..Default::default() }).map(|_| ())
     }
 
     /// Never continue. There is no way to exit yet.

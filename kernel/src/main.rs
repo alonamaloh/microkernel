@@ -47,10 +47,15 @@ const DEVICES: [bool; ENDPOINTS] = {
 };
 
 const fn send(endpoint: usize, badge: u64) -> Option<Cap> {
-    Some(Cap { endpoint, send: true, receive: false, badge })
+    Some(Cap { endpoint, send: true, receive: false, grant: false, badge })
 }
 const fn receive(endpoint: usize) -> Option<Cap> {
-    Some(Cap { endpoint, send: false, receive: true, badge: 0 })
+    Some(Cap { endpoint, send: false, receive: true, grant: false, badge: 0 })
+}
+/// For a client to receive replies. It may pass on copies, so that servers can
+/// send there: this is the only capability that can spread.
+const fn reply(endpoint: usize) -> Option<Cap> {
+    Some(Cap { endpoint, send: true, receive: true, grant: true, badge: 0 })
 }
 
 struct Program {
@@ -86,13 +91,14 @@ fn programs() -> [Program; 6] {
         Program { // square server
             image: image!("square"),
             serial_port: false,
-            caps: [receive(TO_SQUARE), send(REPLY_TO_SENDER, 0), send(REPLY_TO_SHELL, 0), None],
+            // Clients say where to send the reply. That goes into slot 1.
+            caps: [receive(TO_SQUARE), None, None, None],
             priority: 2,
         },
         Program { // shell
             image: image!("shell"),
             serial_port: false,
-            caps: [send(TO_CONSOLE, 3), receive(INPUT), send(TO_SQUARE, 2), receive(REPLY_TO_SHELL)],
+            caps: [send(TO_CONSOLE, 3), receive(INPUT), send(TO_SQUARE, 2), reply(REPLY_TO_SHELL)],
             priority: 2,
         },
         Program { // sender, or a hostile program in its place
@@ -104,7 +110,7 @@ fn programs() -> [Program; 6] {
             caps: [
                 send(TO_CONSOLE, 1),
                 send(TO_SQUARE, 1),
-                receive(REPLY_TO_SENDER),
+                reply(REPLY_TO_SENDER),
                 #[cfg(not(feature = "hostile"))]
                 None,
                 #[cfg(feature = "hostile")]

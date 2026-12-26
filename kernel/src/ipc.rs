@@ -31,10 +31,19 @@ pub struct Cap {
     pub endpoint: usize,
     pub send: bool,
     pub receive: bool,
-    pub badge: u64,  // tells the receiver who is sending
+    pub grant: bool,  // may its holder pass on copies?
+    pub badge: u64,   // tells the receiver who is sending
 }
 
 pub type Caps = [Option<Cap>; SLOTS];
+
+/// What travels from a sender to a receiver.
+#[derive(Clone, Copy)]
+pub struct Mail {
+    pub msg: u64,
+    pub badge: u64,
+    pub gift: Option<Cap>,  // a copy of one of the sender's capabilities
+}
 
 #[derive(Clone, Copy)]
 pub enum State {
@@ -42,8 +51,12 @@ pub enum State {
     Ready,
     Running(usize),                                 // on which core
     /// With `reply`, it will wait there once its message is taken (a call).
-    BlockedSending { endpoint: usize, badge: u64, reply: Option<usize> },
-    BlockedReceiving { endpoint: usize },
+    /// `into`: the slot for a capability that comes with what it receives.
+    BlockedSending {
+        endpoint: usize, badge: u64, gift: Option<Cap>,
+        reply: Option<usize>, into: Option<usize>,
+    },
+    BlockedReceiving { endpoint: usize, into: Option<usize> },
     Faulted,                                        // never runs again
 }
 
@@ -124,6 +137,31 @@ pub open spec fn cap_at(caps: Seq<Option<Cap>>, slot: u64) -> Option<Cap> {
     if slot < SLOTS { caps[slot as int] } else { None }
 }
 
+/// The copy that a thread with these capabilities passes on: `Some(None)` if it
+/// asks for nothing, and `None` if it asks for something it may not do.
+pub open spec fn gift_spec(caps: Seq<Option<Cap>>, pass: Option<Pass>) -> Option<Option<Cap>> {
+    match pass {
+        None => Some(None),
+        Some(p) => match cap_at(caps, p.slot) {
+            Some(c) if c.grant => Some(Some(Cap {
+                send: c.send && p.send,
+                receive: c.receive && p.receive,
+                grant: p.grant,
+                ..c
+            })),
+            _ => None,
+        },
+    }
+}
+
+/// Check the number of the slot for an incoming capability, in the same way.
+pub open spec fn into_spec(into: Option<u64>) -> Option<Option<usize>> {
+    match into {
+        None => Some(None),
+        Some(i) => if i < SLOTS { Some(Some(i as usize)) } else { None },
+    }
+}
+
 /// The ready queues after `t` joins the back of the one for its priority.
 pub open spec fn enqueue(s: Abs, t: usize) -> Seq<Seq<usize>> {
     let p = s.priorities[t as int] as int;
@@ -180,12 +218,16 @@ pub open spec fn reply_busy(s: Abs, r: int) -> bool {
         || s.endpoints[r].waiting.len() > 0 && !s.endpoints[r].receivers
 }
 
+pub open spec fn interrupt_mail() -> Mail {
+    Mail { msg: 0, badge: INTERRUPT_BADGE, gift: None }
+}
+
 /// A device interrupts. Its message goes to the first thread waiting to receive
 /// on `e`, or else the endpoint remembers it.
 pub open spec fn signal_spec(s: Abs, e: int) -> Abs {
     let ep = s.endpoints[e];
     if ep.waiting.len() > 0 && ep.receivers {
-        wake_spec(message_spec(s, ep.waiting[0], 0, INTERRUPT_BADGE), e)
+        arrive_spec(s, e, interrupt_mail())
     } else {
         Abs { endpoints: s.endpoints.update(e, AbsEndpoint { pending: true, ..ep }), ..s }
     }
@@ -208,7 +250,9 @@ pub open spec fn release_spec(s: Abs, e: int) -> Abs {
             Abs { regs: s2.regs.update(b as int, with_result(s2.regs[b as int], REPLY_BUSY)), ..s2 }
         } else {
             Abs {
-                states: s.states.update(b as int, State::BlockedReceiving { endpoint: r }),
+                states: s.states.update(b as int, State::BlockedReceiving {
+                    endpoint: r, into: s.states[b as int]->BlockedSending_into,
+                }),
                 endpoints: popped.endpoints.update(r as int, AbsEndpoint {
                     waiting: popped.endpoints[r as int].waiting.push(b),
                     receivers: true,
@@ -220,17 +264,51 @@ pub open spec fn release_spec(s: Abs, e: int) -> Abs {
     }
 }
 
-pub open spec fn message_spec(s: Abs, t: usize, m: u64, badge: u64) -> Abs {
-    Abs { regs: s.regs.update(t as int, with_message(s.regs[t as int], m, badge)), ..s }
+/// Thread `t` finds the message in its registers.
+pub open spec fn message_spec(s: Abs, t: usize, mail: Mail, into: Option<usize>) -> Abs {
+    let regs = with_message(
+        s.regs[t as int], mail.msg, mail.badge, mail.gift is Some && into is Some);
+    Abs { regs: s.regs.update(t as int, regs), ..s }
 }
 
-pub open spec fn send_spec(s: Abs, core: int, e: usize, badge: u64, msg: u64, wait: bool) -> Abs {
+/// A thread's capabilities after it receives `mail`. It gets a capability only
+/// if the sender passed one on, and the receiver has said where to put it.
+pub open spec fn with_gift(
+    caps: Seq<Option<Cap>>, mail: Mail, into: Option<usize>) -> Seq<Option<Cap>> {
+    match (mail.gift, into) {
+        (Some(c), Some(i)) => caps.update(i as int, Some(c)),
+        _ => caps,
+    }
+}
+
+pub open spec fn give_spec(s: Abs, t: usize, mail: Mail, into: Option<usize>) -> Abs {
+    Abs { caps: s.caps.update(t as int, with_gift(s.caps[t as int], mail, into)), ..s }
+}
+
+/// The first thread waiting to receive on `e` gets this, and becomes ready.
+pub open spec fn arrive_spec(s: Abs, e: int, mail: Mail) -> Abs {
+    let b = s.endpoints[e].waiting[0];
+    let into = s.states[b as int]->BlockedReceiving_into;
+    give_spec(wake_spec(message_spec(s, b, mail, into), e), b, mail, into)
+}
+
+/// What a blocked sender is sending.
+pub open spec fn mail_of(s: Abs, b: int) -> Mail {
+    Mail {
+        msg: message(s.regs[b]),
+        badge: s.states[b]->BlockedSending_badge,
+        gift: s.states[b]->BlockedSending_gift,
+    }
+}
+
+pub open spec fn send_spec(s: Abs, core: int, e: usize, mail: Mail, wait: bool) -> Abs {
     let ep = s.endpoints[e as int];
     if ep.waiting.len() > 0 && ep.receivers {
-        wake_spec(message_spec(result_spec(s, core, OK), ep.waiting[0], msg, badge), e as int)
+        arrive_spec(result_spec(s, core, OK), e as int, mail)
     } else if wait {
-        block_spec(result_spec(s, core, OK), core, e as int,
-            State::BlockedSending { endpoint: e, badge, reply: None })
+        block_spec(result_spec(s, core, OK), core, e as int, State::BlockedSending {
+            endpoint: e, badge: mail.badge, gift: mail.gift, reply: None, into: None,
+        })
     } else {
         result_spec(s, core, WOULD_BLOCK)
     }
@@ -238,34 +316,36 @@ pub open spec fn send_spec(s: Abs, core: int, e: usize, badge: u64, msg: u64, wa
 
 /// Send to `e`, then wait on `r`, with no moment in between when a reply could
 /// find nobody waiting.
-pub open spec fn call_spec(s: Abs, core: int, e: usize, badge: u64, msg: u64, r: usize) -> Abs {
+pub open spec fn call_spec(
+    s: Abs, core: int, e: usize, mail: Mail, r: usize, into: Option<usize>) -> Abs {
     let ep = s.endpoints[e as int];
     if ep.waiting.len() > 0 && ep.receivers {
-        let sent = send_spec(s, core, e, badge, msg, true);
+        let sent = send_spec(s, core, e, mail, true);
         if reply_busy(sent, r as int) {
             result_spec(sent, core, REPLY_BUSY)
         } else {
-            block_spec(sent, core, r as int, State::BlockedReceiving { endpoint: r })
+            block_spec(sent, core, r as int, State::BlockedReceiving { endpoint: r, into })
         }
     } else {
-        block_spec(result_spec(s, core, OK), core, e as int,
-            State::BlockedSending { endpoint: e, badge, reply: Some(r) })
+        block_spec(result_spec(s, core, OK), core, e as int, State::BlockedSending {
+            endpoint: e, badge: mail.badge, gift: mail.gift, reply: Some(r), into,
+        })
     }
 }
 
-pub open spec fn receive_spec(s: Abs, core: int, e: usize) -> Abs {
+pub open spec fn receive_spec(s: Abs, core: int, e: usize, into: Option<usize>) -> Abs {
     let a = s.current[core].unwrap();
     let ep = s.endpoints[e as int];
     if ep.pending {
-        let s = message_spec(result_spec(s, core, OK), a, 0, INTERRUPT_BADGE);
+        let s = message_spec(result_spec(s, core, OK), a, interrupt_mail(), into);
         Abs { endpoints: s.endpoints.update(e as int, AbsEndpoint { pending: false, ..ep }), ..s }
     } else if ep.waiting.len() > 0 && !ep.receivers {
-        let b = ep.waiting[0] as int;
-        release_spec(message_spec(result_spec(s, core, OK), a,
-            message(s.regs[b]), s.states[b]->BlockedSending_badge), e as int)
+        let mail = mail_of(s, ep.waiting[0] as int);
+        let received = message_spec(result_spec(s, core, OK), a, mail, into);
+        release_spec(give_spec(received, a, mail, into), e as int)
     } else {
         block_spec(result_spec(s, core, OK), core, e as int,
-            State::BlockedReceiving { endpoint: e })
+            State::BlockedReceiving { endpoint: e, into })
     }
 }
 
@@ -273,19 +353,23 @@ pub open spec fn receive_spec(s: Abs, core: int, e: usize) -> Abs {
 pub open spec fn syscall_spec(s: Abs, core: int) -> Abs {
     let a = s.current[core].unwrap() as int;
     match request(s.regs[a]) {
-        Request::Send { slot, msg, wait } => match cap_at(s.caps[a], slot) {
-            Some(c) if c.send => send_spec(s, core, c.endpoint, c.badge, msg, wait),
-            _ => result_spec(s, core, NO_CAPABILITY),
-        },
-        Request::Receive { slot } => match cap_at(s.caps[a], slot) {
-            Some(c) if c.receive => receive_spec(s, core, c.endpoint),
+        Request::Send { slot, msg, wait, pass } =>
+            match (cap_at(s.caps[a], slot), gift_spec(s.caps[a], pass)) {
+                (Some(c), Some(gift)) if c.send =>
+                    send_spec(s, core, c.endpoint, Mail { msg, badge: c.badge, gift }, wait),
+                _ => result_spec(s, core, NO_CAPABILITY),
+            },
+        Request::Receive { slot, into } => match (cap_at(s.caps[a], slot), into_spec(into)) {
+            (Some(c), Some(into)) if c.receive => receive_spec(s, core, c.endpoint, into),
             _ => result_spec(s, core, NO_CAPABILITY),
         },
         Request::Yield => preempt_spec(result_spec(s, core, OK), core),
-        Request::Call { slot, msg, reply_slot } =>
-            match (cap_at(s.caps[a], slot), cap_at(s.caps[a], reply_slot)) {
-                (Some(c), Some(r)) if c.send && r.receive =>
-                    call_spec(s, core, c.endpoint, c.badge, msg, r.endpoint),
+        Request::Call { slot, msg, reply_slot, pass, into } =>
+            match (cap_at(s.caps[a], slot), cap_at(s.caps[a], reply_slot),
+                gift_spec(s.caps[a], pass), into_spec(into)) {
+                (Some(c), Some(r), Some(gift), Some(into)) if c.send && r.receive =>
+                    call_spec(s, core, c.endpoint, Mail { msg, badge: c.badge, gift },
+                        r.endpoint, into),
                 _ => result_spec(s, core, NO_CAPABILITY),
             },
         // Whoever may receive a device's messages may also acknowledge them.
@@ -484,6 +568,29 @@ pub open spec fn may_receive(caps: Seq<Option<Cap>>, e: usize) -> bool {
         && caps[i].unwrap().endpoint == e && caps[i].unwrap().receive
 }
 
+/// Is `c` a copy of `d`, perhaps with fewer rights?
+pub open spec fn weaker(c: Cap, d: Cap) -> bool {
+    &&& c.endpoint == d.endpoint && c.badge == d.badge
+    &&& c.send ==> d.send
+    &&& c.receive ==> d.receive
+    &&& c.grant ==> d.grant
+}
+
+/// Do these capabilities allow passing on `gift`?
+pub open spec fn may_give(caps: Seq<Option<Cap>>, gift: Option<Cap>) -> bool {
+    gift is Some ==> exists|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some
+        && caps[i].unwrap().grant && weaker(gift.unwrap(), caps[i].unwrap())
+}
+
+/// Do these capabilities allow sending all this to `e`?
+pub open spec fn may_mail(caps: Seq<Option<Cap>>, e: usize, mail: Mail) -> bool {
+    may_send(caps, e, mail.badge) && may_give(caps, mail.gift)
+}
+
+pub open spec fn slot_ok(into: Option<usize>) -> bool {
+    into is Some ==> into.unwrap() < SLOTS
+}
+
 pub open spec fn may_wait_for_reply(caps: Seq<Option<Cap>>, reply: Option<usize>) -> bool {
     reply is Some ==> reply.unwrap() < ENDPOINTS && may_receive(caps, reply.unwrap())
 }
@@ -492,7 +599,7 @@ pub open spec fn may_wait_for_reply(caps: Seq<Option<Cap>>, reply: Option<usize>
 pub open spec fn waits_on(state: State, e: int) -> bool {
     match state {
         State::BlockedSending { endpoint, .. } => endpoint == e,
-        State::BlockedReceiving { endpoint } => endpoint == e,
+        State::BlockedReceiving { endpoint, .. } => endpoint == e,
         _ => false,
     }
 }
@@ -522,11 +629,14 @@ impl Abs {
                 self.endpoints[e].waiting.len() == 0 || !self.endpoints[e].receivers
         // Whoever waits is allowed to, and waits in the endpoint's direction.
         &&& forall|t: int| 0 <= t < THREADS ==> match #[trigger] self.states[t] {
-                State::BlockedSending { endpoint, badge, reply } => endpoint < ENDPOINTS
+                State::BlockedSending { endpoint, badge, gift, reply, into } =>
+                    endpoint < ENDPOINTS && slot_ok(into)
                     && !self.endpoints[endpoint as int].receivers
                     && may_send(self.caps[t], endpoint, badge)
+                    && may_give(self.caps[t], gift)
                     && may_wait_for_reply(self.caps[t], reply),
-                State::BlockedReceiving { endpoint } => endpoint < ENDPOINTS
+                State::BlockedReceiving { endpoint, into } =>
+                    endpoint < ENDPOINTS && slot_ok(into)
                     && self.endpoints[endpoint as int].receivers
                     && may_receive(self.caps[t], endpoint),
                 _ => true,
@@ -626,21 +736,28 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int)
     ensures ({
         let a = s.current[core].unwrap() as int;
         let after = syscall_spec(s, core);
-        let untouched = after.states[t] == s.states[t] && after.regs[t] == s.regs[t];
+        let untouched = after.states[t] == s.states[t] && after.regs[t] == s.regs[t]
+            && after.caps[t] == s.caps[t];
         match s.states[t] {
-            // It was waiting to receive: only a permitted sender can wake it,
-            // and the message carries a badge the sender really has.
-            State::BlockedReceiving { endpoint } => untouched
-                || after.states[t] == State::Ready && exists|b: u64|
-                    #[trigger] may_send(s.caps[a], endpoint, b)
-                    && after.regs[t] == with_message(s.regs[t], message(s.regs[a]), b),
+            // It was waiting to receive: only a permitted sender can wake it.
+            // The badge, and the capability that comes with the message if `t`
+            // has agreed to accept one, are the sender's to give.
+            State::BlockedReceiving { endpoint, into } => untouched
+                || after.states[t] == State::Ready && exists|mail: Mail|
+                    #[trigger] may_mail(s.caps[a], endpoint, mail)
+                    && mail.msg == message(s.regs[a])
+                    && after.regs[t] == with_message(s.regs[t], mail.msg, mail.badge,
+                        mail.gift is Some && into is Some)
+                    && after.caps[t] == with_gift(s.caps[t], mail, into),
             // It was waiting to send: only a permitted receiver can take the
             // message. Then it continues, or waits for its reply as it asked.
-            State::BlockedSending { endpoint, reply, .. } => untouched
-                || may_receive(s.caps[a], endpoint) && match after.states[t] {
+            State::BlockedSending { endpoint, reply, into, .. } => untouched
+                || after.caps[t] == s.caps[t]
+                && may_receive(s.caps[a], endpoint) && match after.states[t] {
                     State::Ready => after.regs[t] == s.regs[t] || reply is Some
                         && after.regs[t] == with_result(s.regs[t], REPLY_BUSY),
-                    State::BlockedReceiving { endpoint: r } => reply == Some(r)
+                    State::BlockedReceiving { endpoint: r, into: i } =>
+                        reply == Some(r) && i == into
                         && after.regs[t] == s.regs[t],
                     _ => false,
                 },
@@ -652,9 +769,13 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int)
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]));
     match request(s.regs[a]) {
-        Request::Send { slot, .. } => { lemma_isolation_send(s, core, slot); }
-        Request::Call { slot, .. } => { lemma_isolation_send(s, core, slot); }
-        Request::Receive { slot } => {
+        Request::Send { slot, msg, pass, .. } => {
+            lemma_isolation_send(s, core, slot, msg, pass);
+        }
+        Request::Call { slot, msg, pass, .. } => {
+            lemma_isolation_send(s, core, slot, msg, pass);
+        }
+        Request::Receive { slot, .. } => {
             if let Some(c) = cap_at(s.caps[a], slot) {
                 let ep = s.endpoints[c.endpoint as int];
                 if c.receive && ep.waiting.len() > 0 && !ep.receivers {
@@ -669,22 +790,25 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int)
 }
 
 /// The first half of a send or a call: whom it can wake.
-proof fn lemma_isolation_send(s: Abs, core: int, slot: u64)
+proof fn lemma_isolation_send(s: Abs, core: int, slot: u64, msg: u64, pass: Option<Pass>)
     requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
-    ensures
-        match cap_at(s.caps[s.current[core].unwrap() as int], slot) {
-            Some(c) if c.send => {
+    ensures ({
+        let caps = s.caps[s.current[core].unwrap() as int];
+        match (cap_at(caps, slot), gift_spec(caps, pass)) {
+            (Some(c), Some(gift)) if c.send => {
                 let ep = s.endpoints[c.endpoint as int];
-                &&& may_send(s.caps[s.current[core].unwrap() as int], c.endpoint, c.badge)
+                &&& may_mail(caps, c.endpoint, Mail { msg, badge: c.badge, gift })
                 &&& ep.waiting.len() > 0 && ep.receivers ==> ep.waiting[0] < THREADS
-                    && s.states[ep.waiting[0] as int]
-                        == (State::BlockedReceiving { endpoint: c.endpoint })
+                    && s.states[ep.waiting[0] as int] is BlockedReceiving
+                    && s.states[ep.waiting[0] as int]->BlockedReceiving_endpoint == c.endpoint
             },
             _ => true,
-        },
+        }
+    }),
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]));
+    lemma_gift(s.caps[a], pass);
     if let Some(c) = cap_at(s.caps[a], slot) {
         assert(s.caps[a][slot as int] == Some(c));
         let ep = s.endpoints[c.endpoint as int];
@@ -692,14 +816,96 @@ proof fn lemma_isolation_send(s: Abs, core: int, slot: u64)
     }
 }
 
-/// No system call changes anyone's capabilities, address space or priority, so
-/// nobody can gain authority they were not given at boot.
-pub proof fn theorem_authority_is_fixed(s: Abs, core: int)
-    ensures
-        syscall_spec(s, core).caps == s.caps,
-        syscall_spec(s, core).spaces == s.spaces,
-        syscall_spec(s, core).priorities == s.priorities,
+/// A gift is always a weaker copy of something that the giver may pass on.
+proof fn lemma_gift(caps: Seq<Option<Cap>>, pass: Option<Pass>)
+    ensures gift_spec(caps, pass) is Some ==> may_give(caps, gift_spec(caps, pass).unwrap()),
 {
+    if let Some(p) = pass {
+        if let Some(c) = cap_at(caps, p.slot) {
+            assert(caps[p.slot as int] == Some(c));
+        }
+    }
+}
+
+/// Could thread `t` be given capability `c` now? Some thread `x` must have it,
+/// be allowed to pass it on, and be allowed to send to `t`.
+pub open spec fn may_be_given(s: Abs, t: int, c: Cap) -> bool {
+    exists|x: int, e: usize, b: u64| 0 <= x < THREADS
+        && #[trigger] may_send(s.caps[x], e, b) && may_receive(s.caps[t], e)
+        && may_give(s.caps[x], Some(c))
+}
+
+/// AUTHORITY SPREADS ONLY WITH PERMISSION. After a system call, every slot of
+/// every thread is as it was, or holds something that its owner was allowed to
+/// pass on. Address spaces and priorities never change.
+pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: int)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < THREADS, 0 <= i < SLOTS,
+    ensures ({
+        let after = syscall_spec(s, core);
+        &&& after.spaces == s.spaces && after.priorities == s.priorities
+        &&& after.caps[t][i] == s.caps[t][i]
+                || after.caps[t][i] is Some && may_be_given(s, t, after.caps[t][i].unwrap())
+    }),
+{
+    let a = s.current[core].unwrap() as int;
+    let after = syscall_spec(s, core);
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    if after.caps[t][i] != s.caps[t][i] {
+        let c = after.caps[t][i].unwrap();
+        if t != a {
+            // It was waiting to receive, and `a` sent it something.
+            theorem_isolation(s, core, t);
+            let e = s.states[t]->BlockedReceiving_endpoint;
+            let into = s.states[t]->BlockedReceiving_into;
+            let mail = choose|mail: Mail| #[trigger] may_mail(s.caps[a], e, mail)
+                && after.caps[t] == with_gift(s.caps[t], mail, into);
+            assert(mail.gift == Some(c));
+            assert(may_send(s.caps[a], e, mail.badge) && may_receive(s.caps[t], e));
+        } else {
+            // It received something from a thread that was waiting to send.
+            lemma_own_gift(s, core, i);
+        }
+    }
+}
+
+/// If a system call changes its caller's capabilities, then it was a receive,
+/// and somebody was waiting to send that capability.
+proof fn lemma_own_gift(s: Abs, core: int, i: int)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= i < SLOTS,
+    ensures ({
+        let a = s.current[core].unwrap() as int;
+        let now = syscall_spec(s, core).caps[a][i];
+        now == s.caps[a][i] || now is Some && may_be_given(s, a, now.unwrap())
+    }),
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]));
+    match request(s.regs[a]) {
+        Request::Send { slot, msg, pass, .. } => {
+            lemma_isolation_send(s, core, slot, msg, pass);
+        }
+        Request::Call { slot, msg, pass, .. } => {
+            lemma_isolation_send(s, core, slot, msg, pass);
+        }
+        Request::Receive { slot, .. } => {
+            if let Some(c) = cap_at(s.caps[a], slot) {
+                assert(s.caps[a][slot as int] == Some(c));
+                let ep = s.endpoints[c.endpoint as int];
+                if c.receive && ep.waiting.len() > 0 && !ep.receivers {
+                    let b = ep.waiting[0];
+                    assert(ep.waiting.contains(b));
+                    assert(s.states[b as int] is BlockedSending);
+                    let mail = mail_of(s, b as int);
+                    assert(may_receive(s.caps[a], c.endpoint));
+                    assert(may_send(s.caps[b as int], c.endpoint, mail.badge));
+                    assert(may_give(s.caps[b as int], mail.gift));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Is some thread, whose message the caller may receive, making a call with
@@ -738,7 +944,7 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize)
                 if r.receive { assert(may_receive(s.caps[a], r.endpoint)); }
             }
         }
-        Request::Receive { slot } => {
+        Request::Receive { slot, .. } => {
             if let Some(c) = cap_at(s.caps[a], slot) {
                 assert(s.caps[a][slot as int] == Some(c));
                 if c.receive {
@@ -758,7 +964,7 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize)
 
 /// NO LOST INTERRUPTS. An interrupt's message reaches a waiting thread at once,
 /// or else the next thread that receives on that endpoint.
-pub proof fn theorem_interrupt_is_not_lost(s: Abs, e: usize, core: int)
+pub proof fn theorem_interrupt_is_not_lost(s: Abs, e: usize, core: int, into: Option<usize>)
     requires s.inv(), e < ENDPOINTS, 0 <= core < CORES, s.current[core] is Some,
     ensures ({
         let after = signal_spec(s, e as int);
@@ -767,7 +973,7 @@ pub proof fn theorem_interrupt_is_not_lost(s: Abs, e: usize, core: int)
             let t = ep.waiting[0] as int;
             after.states[t] == State::Ready && badge(after.regs[t]) == INTERRUPT_BADGE
         } else {
-            badge(receive_spec(after, core, e).regs[s.current[core].unwrap() as int])
+            badge(receive_spec(after, core, e, into).regs[s.current[core].unwrap() as int])
                 == INTERRUPT_BADGE
         }
     }),
@@ -790,7 +996,7 @@ pub proof fn theorem_interrupts_are_genuine(s: Abs, t: int, e: usize)
 /// the server sends without waiting always reaches the caller, provided that
 /// nobody else is using the reply endpoint.
 pub proof fn theorem_reply_is_not_lost(
-    s: Abs, core: int, e: usize, r: usize, badge: u64, reply: u64)
+    s: Abs, core: int, e: usize, into: Option<usize>, r: usize, reply: Mail)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, e < ENDPOINTS, r < ENDPOINTS,
         e != r, s.endpoints[r as int].waiting.len() == 0, !s.endpoints[r as int].pending,
@@ -801,21 +1007,21 @@ pub proof fn theorem_reply_is_not_lost(
         s.states[s.endpoints[e as int].waiting[0] as int]->BlockedSending_reply == Some(r),
     ensures ({
         let caller = s.endpoints[e as int].waiting[0] as int;
-        let served = receive_spec(s, core, e);
-        let after = send_spec(served, core, r, badge, reply, false);
+        let served = receive_spec(s, core, e, into);
+        let after = send_spec(served, core, r, reply, false);
         &&& after.states[caller] == State::Ready
-        &&& message(after.regs[caller]) == reply
+        &&& message(after.regs[caller]) == reply.msg
     }),
 {
     let ep = s.endpoints[e as int];
     let caller = ep.waiting[0];
     assert(ep.waiting.contains(caller));
     assert(s.states[caller as int] is BlockedSending);
-    let served = receive_spec(s, core, e);
+    let served = receive_spec(s, core, e, into);
     let a = s.current[core].unwrap();
     assert(a != caller);
-    let taken = message_spec(result_spec(s, core, OK), a, message(s.regs[caller as int]),
-        s.states[caller as int]->BlockedSending_badge);
+    let mail = mail_of(s, caller as int);
+    let taken = give_spec(message_spec(result_spec(s, core, OK), a, mail, into), a, mail, into);
     assert(served == release_spec(taken, e as int));
     assert(taken.endpoints == s.endpoints && taken.states == s.states);
     assert(!reply_busy(taken, r as int));
@@ -823,9 +1029,8 @@ pub proof fn theorem_reply_is_not_lost(
     assert(served.endpoints[r as int].receivers);
     // The server is still running, so its reply finds the caller waiting.
     assert(served.current[core] == Some(a));
-    let after = send_spec(served, core, r, badge, reply, false);
-    assert(after.regs[caller as int]
-        == with_message(served.regs[caller as int], reply, badge));
+    let after = send_spec(served, core, r, reply, false);
+    assert(message(after.regs[caller as int]) == reply.msg);
     assert(served.regs[caller as int].x == s.regs[caller as int].x);
 }
 
@@ -986,17 +1191,31 @@ pub fn set_context(ts: &mut [Thread; THREADS], t: usize, ctx: Context)
     proof { reveal(Queue::wf); }
 }
 
-pub fn set_message(ts: &mut [Thread; THREADS], t: usize, m: u64, badge: u64)
+pub fn set_cap(ts: &mut [Thread; THREADS], t: usize, slot: usize, cap: Cap)
+    requires t < THREADS, slot < SLOTS,
+    ensures
+        only_thread_changed(old(ts)@, final(ts)@, t as int),
+        final(ts)@[t as int].caps@ == old(ts)@[t as int].caps@.update(slot as int, Some(cap)),
+        final(ts)@[t as int].ctx == old(ts)@[t as int].ctx,
+        final(ts)@[t as int].state == old(ts)@[t as int].state,
+        final(ts)@[t as int].space == old(ts)@[t as int].space,
+        final(ts)@[t as int].priority == old(ts)@[t as int].priority,
+{
+    ts[t].caps[slot] = Some(cap);
+    proof { reveal(Queue::wf); }
+}
+
+pub fn set_message(ts: &mut [Thread; THREADS], t: usize, m: u64, badge: u64, gift: bool)
     requires t < THREADS,
     ensures
         only_thread_changed(old(ts)@, final(ts)@, t as int),
         final(ts)@[t as int].state == old(ts)@[t as int].state,
-        final(ts)@[t as int].ctx@ == with_message(old(ts)@[t as int].ctx@, m, badge),
+        final(ts)@[t as int].ctx@ == with_message(old(ts)@[t as int].ctx@, m, badge, gift),
         final(ts)@[t as int].space == old(ts)@[t as int].space,
         final(ts)@[t as int].caps == old(ts)@[t as int].caps,
         final(ts)@[t as int].priority == old(ts)@[t as int].priority,
 {
-    ts[t].ctx.set_message(m, badge);
+    ts[t].ctx.set_message(m, badge, gift);
     proof { reveal(Queue::wf); }
 }
 
@@ -1215,9 +1434,8 @@ impl Kernel {
         ensures final(self).inv(), final(self)@ == signal_spec(old(self)@, e as int),
     {
         match self.first_waiter(e) {
-            Some(b) if self.endpoints[e].receivers => {
-                self.deliver(b, 0, INTERRUPT_BADGE);
-                self.wake(e);
+            Some(_) if self.endpoints[e].receivers => {
+                self.arrive(e, Mail { msg: 0, badge: INTERRUPT_BADGE, gift: None });
             }
             _ => self.set_pending(e, true),
         }
@@ -1413,17 +1631,19 @@ impl Kernel {
         let a = self.current[core].unwrap();
         assert(caps_ok(self@.caps[a as int]));
         match self.threads[a].ctx.request() {
-            Request::Send { slot, msg, wait } => match self.lookup(a, slot) {
-                Some(c) if c.send => {
-                    assert(self@.caps[a as int][slot as int] == Some(c));
-                    self.send(core, c.endpoint, c.badge, msg, wait)
+            Request::Send { slot, msg, wait, pass } => {
+                match (self.lookup(a, slot), self.gift(a, pass)) {
+                    (Some(c), Some(gift)) if c.send => {
+                        assert(self@.caps[a as int][slot as int] == Some(c));
+                        self.send(core, c.endpoint, Mail { msg, badge: c.badge, gift }, wait)
+                    }
+                    _ => self.finish(core, NO_CAPABILITY),
                 }
-                _ => self.finish(core, NO_CAPABILITY),
-            },
-            Request::Receive { slot } => match self.lookup(a, slot) {
-                Some(c) if c.receive => {
+            }
+            Request::Receive { slot, into } => match (self.lookup(a, slot), check_slot(into)) {
+                (Some(c), Some(into)) if c.receive => {
                     assert(self@.caps[a as int][slot as int] == Some(c));
-                    self.receive(core, c.endpoint)
+                    self.receive(core, c.endpoint, into)
                 }
                 _ => self.finish(core, NO_CAPABILITY),
             },
@@ -1431,12 +1651,14 @@ impl Kernel {
                 self.finish(core, OK);
                 self.preempt(core);
             }
-            Request::Call { slot, msg, reply_slot } => {
-                match (self.lookup(a, slot), self.lookup(a, reply_slot)) {
-                    (Some(c), Some(r)) if c.send && r.receive => {
+            Request::Call { slot, msg, reply_slot, pass, into } => {
+                match (self.lookup(a, slot), self.lookup(a, reply_slot),
+                    self.gift(a, pass), check_slot(into)) {
+                    (Some(c), Some(r), Some(gift), Some(into)) if c.send && r.receive => {
                         assert(self@.caps[a as int][slot as int] == Some(c));
                         assert(self@.caps[a as int][reply_slot as int] == Some(r));
-                        self.call(core, c.endpoint, c.badge, msg, r.endpoint)
+                        let mail = Mail { msg, badge: c.badge, gift };
+                        self.call(core, c.endpoint, mail, r.endpoint, into)
                     }
                     _ => self.finish(core, NO_CAPABILITY),
                 }
@@ -1454,6 +1676,27 @@ impl Kernel {
         ensures c == cap_at(self@.caps[t as int], slot),
     {
         if slot < SLOTS as u64 { self.threads[t].caps[slot as usize] } else { None }
+    }
+
+    /// The copy of a capability that thread `t` wants to pass on, if it may.
+    fn gift(&self, t: usize, pass: Option<Pass>) -> (g: Option<Option<Cap>>)
+        requires self.inv(), t < THREADS,
+        ensures
+            g == gift_spec(self@.caps[t as int], pass),
+            g is Some ==> may_give(self@.caps[t as int], g.unwrap()),
+    {
+        proof { lemma_gift(self@.caps[t as int], pass); }
+        let Some(p) = pass else { return Some(None); };
+        match self.lookup(t, p.slot) {
+            Some(c) if c.grant => Some(Some(Cap {
+                endpoint: c.endpoint,
+                send: c.send && p.send,
+                receive: c.receive && p.receive,
+                grant: p.grant,
+                badge: c.badge,
+            })),
+            _ => None,
+        }
     }
 
     /// Send the thread on `core` to the back of the ready queue for its priority.
@@ -1492,12 +1735,46 @@ impl Kernel {
         assert(self@ =~= result_spec(old(self)@, core as int, v));
     }
 
-    fn deliver(&mut self, t: usize, m: u64, badge: u64)
+    fn deliver(&mut self, t: usize, mail: Mail, into: Option<usize>)
         requires old(self).inv(), t < THREADS,
-        ensures final(self).inv(), final(self)@ == message_spec(old(self)@, t, m, badge),
+        ensures final(self).inv(), final(self)@ == message_spec(old(self)@, t, mail, into),
     {
-        set_message(&mut self.threads, t, m, badge);
-        assert(self@ =~= message_spec(old(self)@, t, m, badge));
+        let gift = mail.gift.is_some() && into.is_some();
+        set_message(&mut self.threads, t, mail.msg, mail.badge, gift);
+        assert(self@ =~= message_spec(old(self)@, t, mail, into));
+    }
+
+    /// Put the capability that came with `mail`, if any, where `t` wants it.
+    fn give(&mut self, t: usize, mail: Mail, into: Option<usize>)
+        requires
+            old(self).inv(), t < THREADS, can_run(old(self)@.states[t as int]),
+            slot_ok(into), mail_ok(mail),
+        ensures final(self).inv(), final(self)@ == give_spec(old(self)@, t, mail, into),
+    {
+        if let (Some(c), Some(i)) = (mail.gift, into) {
+            set_cap(&mut self.threads, t, i, c);
+        }
+        assert(self@ =~= give_spec(old(self)@, t, mail, into));
+        proof { lemma_give_inv(old(self)@, t, mail, into); }
+    }
+
+    /// The first thread waiting to receive on `e` gets this.
+    fn arrive(&mut self, e: usize, mail: Mail)
+        requires
+            old(self).inv(), e < ENDPOINTS, old(self)@.endpoints[e as int].waiting.len() > 0,
+            old(self)@.endpoints[e as int].receivers, mail_ok(mail),
+        ensures final(self).inv(), final(self)@ == arrive_spec(old(self)@, e as int, mail),
+    {
+        let b = self.first_waiter(e).unwrap();
+        assert(self@.states[b as int] is BlockedReceiving);
+        let into = match self.threads[b].state {
+            State::BlockedReceiving { into, .. } => into,
+            _ => None,  // proved impossible
+        };
+        self.deliver(b, mail, into);
+        self.wake(e);
+        // Only now: while it waits, it must keep the capability it waits with.
+        self.give(b, mail, into);
     }
 
     fn block(&mut self, core: usize, e: usize, state: State)
@@ -1556,9 +1833,9 @@ impl Kernel {
     {
         let b = self.first_waiter(e).unwrap();
         assert(self@.states[b as int] is BlockedSending);
-        let reply = match self.threads[b].state {
-            State::BlockedSending { reply, .. } => reply,
-            _ => None,  // proved impossible
+        let (reply, into) = match self.threads[b].state {
+            State::BlockedSending { reply, into, .. } => (reply, into),
+            _ => (None, None),  // proved impossible
         };
         let Some(r) = reply else {
             self.wake(e);
@@ -1583,7 +1860,7 @@ impl Kernel {
             assert(old(self)@.priorities[b as int] < LEVELS);
             self.ready[p].push(&mut self.threads, b);
         } else {
-            set_state(&mut self.threads, b, State::BlockedReceiving { endpoint: r });
+            set_state(&mut self.threads, b, State::BlockedReceiving { endpoint: r, into });
             self.endpoints[r].waiting.push(&mut self.threads, b);
             self.endpoints[r].receivers = true;
         }
@@ -1591,27 +1868,30 @@ impl Kernel {
         proof { lemma_release_inv(old(self)@, e as int); }
     }
 
-    fn call(&mut self, core: usize, e: usize, badge: u64, msg: u64, r: usize)
+    fn call(&mut self, core: usize, e: usize, mail: Mail, r: usize, into: Option<usize>)
         requires
-            old(self).inv(), core < CORES, e < ENDPOINTS, r < ENDPOINTS,
+            old(self).inv(), core < CORES, e < ENDPOINTS, r < ENDPOINTS, slot_ok(into),
             old(self)@.current[core as int] is Some,
-            may_send(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], e, badge),
+            may_mail(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], e, mail),
             may_receive(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], r),
         ensures
             final(self).inv(),
-            final(self)@ == call_spec(old(self)@, core as int, e, badge, msg, r),
+            final(self)@ == call_spec(old(self)@, core as int, e, mail, r, into),
     {
         let receiver = self.first_waiter(e);
         if receiver.is_some() && self.endpoints[e].receivers {
-            self.send(core, e, badge, msg, true);
+            self.send(core, e, mail, true);
+            proof { lemma_sender_keeps_caps(old(self)@, core as int, e, mail); }
             if self.is_reply_busy(r) {
                 self.finish(core, REPLY_BUSY);
             } else {
-                self.block(core, r, State::BlockedReceiving { endpoint: r });
+                self.block(core, r, State::BlockedReceiving { endpoint: r, into });
             }
         } else {
             self.finish(core, OK);
-            self.block(core, e, State::BlockedSending { endpoint: e, badge, reply: Some(r) });
+            self.block(core, e, State::BlockedSending {
+                endpoint: e, badge: mail.badge, gift: mail.gift, reply: Some(r), into,
+            });
         }
     }
 
@@ -1629,25 +1909,27 @@ impl Kernel {
         self.endpoints[e].waiting.head
     }
 
-    fn send(&mut self, core: usize, e: usize, badge: u64, msg: u64, wait: bool)
+    fn send(&mut self, core: usize, e: usize, mail: Mail, wait: bool)
         requires
             old(self).inv(), core < CORES, e < ENDPOINTS,
             old(self)@.current[core as int] is Some,
-            may_send(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], e, badge),
+            may_mail(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], e, mail),
         ensures
             final(self).inv(),
-            final(self)@ == send_spec(old(self)@, core as int, e, badge, msg, wait),
+            final(self)@ == send_spec(old(self)@, core as int, e, mail, wait),
     {
+        proof { lemma_mail_ok(self@, self@.current[core as int].unwrap() as int, e, mail); }
         match self.first_waiter(e) {
-            Some(b) if self.endpoints[e].receivers => {
+            Some(_) if self.endpoints[e].receivers => {
                 self.finish(core, OK);
-                self.deliver(b, msg, badge);
-                self.wake(e);
+                self.arrive(e, mail);
             }
             _ => {
                 if wait {
                     self.finish(core, OK);
-                    self.block(core, e, State::BlockedSending { endpoint: e, badge, reply: None });
+                    self.block(core, e, State::BlockedSending {
+                        endpoint: e, badge: mail.badge, gift: mail.gift, reply: None, into: None,
+                    });
                 } else {
                     self.finish(core, WOULD_BLOCK);
                 }
@@ -1655,38 +1937,41 @@ impl Kernel {
         }
     }
 
-    fn receive(&mut self, core: usize, e: usize)
+    fn receive(&mut self, core: usize, e: usize, into: Option<usize>)
         requires
-            old(self).inv(), core < CORES, e < ENDPOINTS,
+            old(self).inv(), core < CORES, e < ENDPOINTS, slot_ok(into),
             old(self)@.current[core as int] is Some,
             may_receive(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], e),
         ensures
             final(self).inv(),
-            final(self)@ == receive_spec(old(self)@, core as int, e),
+            final(self)@ == receive_spec(old(self)@, core as int, e, into),
     {
         let a = self.current[core].unwrap();
         if self.endpoints[e].pending {
             self.finish(core, OK);
-            self.deliver(a, 0, INTERRUPT_BADGE);
+            self.deliver(a, Mail { msg: 0, badge: INTERRUPT_BADGE, gift: None }, into);
             self.set_pending(e, false);
-            assert(self@ =~= receive_spec(old(self)@, core as int, e));
+            assert(self@ =~= receive_spec(old(self)@, core as int, e, into));
             return;
         }
         match self.first_waiter(e) {
             Some(b) if !self.endpoints[e].receivers => {
                 let msg = self.threads[b].ctx.message();
                 assert(self@.states[b as int] is BlockedSending);
-                let badge = match self.threads[b].state {
-                    State::BlockedSending { badge, .. } => badge,
-                    _ => 0,  // proved impossible
+                let (badge, gift) = match self.threads[b].state {
+                    State::BlockedSending { badge, gift, .. } => (badge, gift),
+                    _ => (0, None),  // proved impossible
                 };
+                let mail = Mail { msg, badge, gift };
+                proof { lemma_mail_ok(self@, b as int, e, mail); }
                 self.finish(core, OK);
-                self.deliver(a, msg, badge);
+                self.deliver(a, mail, into);
+                self.give(a, mail, into);
                 self.release(e);
             }
             _ => {
                 self.finish(core, OK);
-                self.block(core, e, State::BlockedReceiving { endpoint: e });
+                self.block(core, e, State::BlockedReceiving { endpoint: e, into });
             }
         }
     }
@@ -1739,7 +2024,77 @@ impl Kernel {
     }
 }
 
+/// Check the number of the slot for an incoming capability.
+fn check_slot(into: Option<u64>) -> (r: Option<Option<usize>>)
+    ensures r == into_spec(into), r is Some ==> slot_ok(r.unwrap()),
+{
+    match into {
+        None => Some(None),
+        Some(i) => if i < SLOTS as u64 { Some(Some(i as usize)) } else { None },
+    }
+}
+
 // The specification by itself preserves the invariant.
+
+/// Whether a thread is running or only ready to is up to the scheduler.
+pub open spec fn can_run(state: State) -> bool {
+    state is Running || state is Ready
+}
+
+/// Does this carry a capability that a thread can have, if any?
+pub open spec fn mail_ok(mail: Mail) -> bool {
+    mail.gift is Some ==>
+        mail.gift.unwrap().endpoint < ENDPOINTS && mail.gift.unwrap().badge != INTERRUPT_BADGE
+}
+
+proof fn lemma_mail_ok(s: Abs, t: int, e: usize, mail: Mail)
+    requires s.inv(), 0 <= t < THREADS, may_mail(s.caps[t], e, mail),
+    ensures mail_ok(mail),
+{
+    assert(caps_ok(s.caps[t]));
+}
+
+/// Receiving a capability is harmless, once the thread is not waiting.
+proof fn lemma_give_inv(s: Abs, t: usize, mail: Mail, into: Option<usize>)
+    requires s.inv(), t < THREADS, can_run(s.states[t as int]), slot_ok(into), mail_ok(mail),
+    ensures give_spec(s, t, mail, into).inv(),
+{
+    let s2 = give_spec(s, t, mail, into);
+    assert(caps_ok(s.caps[t as int]));
+    assert forall|i: int| 0 <= i < THREADS implies caps_ok(#[trigger] s2.caps[i]) by {
+        assert(caps_ok(s.caps[i]));
+    }
+}
+
+proof fn lemma_arrive_inv(s: Abs, e: int, mail: Mail)
+    requires
+        s.inv(), 0 <= e < ENDPOINTS, s.endpoints[e].waiting.len() > 0, s.endpoints[e].receivers,
+        mail_ok(mail),
+    ensures arrive_spec(s, e, mail).inv(), arrive_spec(s, e, mail).current == s.current,
+{
+    let b = s.endpoints[e].waiting[0];
+    assert(s.endpoints[e].waiting.contains(b));
+    assert(s.states[b as int] is BlockedReceiving);
+    let into = s.states[b as int]->BlockedReceiving_into;
+    lemma_message_inv(s, b, mail, into);
+    lemma_wake_inv(message_spec(s, b, mail, into), e);
+    lemma_give_inv(wake_spec(message_spec(s, b, mail, into), e), b, mail, into);
+}
+
+/// Only the receiver's capabilities change when a message arrives.
+proof fn lemma_sender_keeps_caps(s: Abs, core: int, e: usize, mail: Mail)
+    requires
+        s.inv(), 0 <= core < CORES, e < ENDPOINTS, s.current[core] is Some,
+        s.endpoints[e as int].waiting.len() > 0, s.endpoints[e as int].receivers,
+    ensures ({
+        let a = s.current[core].unwrap() as int;
+        send_spec(s, core, e, mail, true).caps[a] == s.caps[a]
+    }),
+{
+    let b = s.endpoints[e as int].waiting[0];
+    assert(s.endpoints[e as int].waiting.contains(b));
+    assert(s.states[b as int] is BlockedReceiving);
+}
 
 /// May the current thread go to sleep on endpoint `e` in this state?
 pub open spec fn may_block(s: Abs, core: int, e: int, state: State) -> bool {
@@ -1748,9 +2103,11 @@ pub open spec fn may_block(s: Abs, core: int, e: int, state: State) -> bool {
             || s.endpoints[e].receivers == (state is BlockedReceiving)
     &&& state is BlockedReceiving ==> !s.endpoints[e].pending
     &&& match state {
-        State::BlockedSending { endpoint, badge, reply } =>
-            endpoint == e && may_send(caps, endpoint, badge) && may_wait_for_reply(caps, reply),
-        State::BlockedReceiving { endpoint } => endpoint == e && may_receive(caps, endpoint),
+        State::BlockedSending { endpoint, badge, gift, reply, into } =>
+            endpoint == e && may_send(caps, endpoint, badge) && may_give(caps, gift)
+                && may_wait_for_reply(caps, reply) && slot_ok(into),
+        State::BlockedReceiving { endpoint, into } =>
+            endpoint == e && may_receive(caps, endpoint) && slot_ok(into),
         _ => false,
     }
 }
@@ -1868,10 +2225,7 @@ proof fn lemma_signal_inv(s: Abs, e: int)
 {
     let ep = s.endpoints[e];
     if ep.waiting.len() > 0 && ep.receivers {
-        let b = ep.waiting[0];
-        assert(ep.waiting.contains(b));
-        lemma_message_inv(s, b, 0, INTERRUPT_BADGE);
-        lemma_wake_inv(message_spec(s, b, 0, INTERRUPT_BADGE), e);
+        lemma_arrive_inv(s, e, interrupt_mail());
     } else {
         lemma_pending_inv(s, e, true);
     }
@@ -1897,81 +2251,89 @@ proof fn lemma_result_inv(s: Abs, core: int, v: u64)
     lemma_regs_inv(s, a, with_result(s.regs[a], v));
 }
 
-proof fn lemma_message_inv(s: Abs, t: usize, m: u64, badge: u64)
+proof fn lemma_message_inv(s: Abs, t: usize, mail: Mail, into: Option<usize>)
     requires s.inv(), t < THREADS,
-    ensures message_spec(s, t, m, badge).inv(),
+    ensures message_spec(s, t, mail, into).inv(),
 {
     assert(user_mode(s.regs[t as int]));
-    lemma_regs_inv(s, t as int, with_message(s.regs[t as int], m, badge));
+    lemma_regs_inv(s, t as int, message_spec(s, t, mail, into).regs[t as int]);
 }
 
-proof fn lemma_send_inv(s: Abs, core: int, e: usize, badge: u64, msg: u64, wait: bool)
+proof fn lemma_send_inv(s: Abs, core: int, e: usize, mail: Mail, wait: bool)
     requires
         s.inv(), 0 <= core < CORES, e < ENDPOINTS, s.current[core] is Some,
-        may_send(s.caps[s.current[core].unwrap() as int], e, badge),
+        may_mail(s.caps[s.current[core].unwrap() as int], e, mail),
     ensures
-        send_spec(s, core, e, badge, msg, wait).inv(),
+        send_spec(s, core, e, mail, wait).inv(),
         s.endpoints[e as int].waiting.len() > 0 && s.endpoints[e as int].receivers ==>
-            send_spec(s, core, e, badge, msg, wait).current == s.current,
+            send_spec(s, core, e, mail, wait).current == s.current,
 {
     let ep = s.endpoints[e as int];
     lemma_result_inv(s, core, OK);
     lemma_result_inv(s, core, WOULD_BLOCK);
     let s1 = result_spec(s, core, OK);
     if ep.waiting.len() > 0 && ep.receivers {
-        let b = ep.waiting[0];
-        assert(ep.waiting.contains(b));
-        lemma_message_inv(s1, b, msg, badge);
-        lemma_wake_inv(message_spec(s1, b, msg, badge), e as int);
+        lemma_mail_ok(s, s.current[core].unwrap() as int, e, mail);
+        lemma_arrive_inv(s1, e as int, mail);
     } else if wait {
-        lemma_block_inv(s1, core, e as int,
-            State::BlockedSending { endpoint: e, badge, reply: None });
+        lemma_block_inv(s1, core, e as int, State::BlockedSending {
+            endpoint: e, badge: mail.badge, gift: mail.gift, reply: None, into: None,
+        });
     }
 }
 
-proof fn lemma_receive_inv(s: Abs, core: int, e: usize)
+proof fn lemma_receive_inv(s: Abs, core: int, e: usize, into: Option<usize>)
     requires
-        s.inv(), 0 <= core < CORES, e < ENDPOINTS, s.current[core] is Some,
+        s.inv(), 0 <= core < CORES, e < ENDPOINTS, s.current[core] is Some, slot_ok(into),
         may_receive(s.caps[s.current[core].unwrap() as int], e),
-    ensures receive_spec(s, core, e).inv(),
+    ensures receive_spec(s, core, e, into).inv(),
 {
     let ep = s.endpoints[e as int];
     let a = s.current[core].unwrap();
     lemma_result_inv(s, core, OK);
     let s1 = result_spec(s, core, OK);
     if ep.pending {
-        lemma_message_inv(s1, a, 0, INTERRUPT_BADGE);
-        lemma_pending_inv(message_spec(s1, a, 0, INTERRUPT_BADGE), e as int, false);
+        lemma_message_inv(s1, a, interrupt_mail(), into);
+        lemma_pending_inv(message_spec(s1, a, interrupt_mail(), into), e as int, false);
     } else if ep.waiting.len() > 0 && !ep.receivers {
         let b = ep.waiting[0] as int;
-        let badge = s.states[b]->BlockedSending_badge;
-        lemma_message_inv(s1, a, message(s.regs[b]), badge);
-        lemma_release_inv(message_spec(s1, a, message(s.regs[b]), badge), e as int);
+        assert(ep.waiting.contains(ep.waiting[0]));
+        assert(s.states[b] is BlockedSending);
+        let mail = mail_of(s, b);
+        lemma_mail_ok(s, b, e, mail);
+        lemma_message_inv(s1, a, mail, into);
+        let s2 = message_spec(s1, a, mail, into);
+        lemma_give_inv(s2, a, mail, into);
+        lemma_release_inv(give_spec(s2, a, mail, into), e as int);
     } else {
-        lemma_block_inv(s1, core, e as int, State::BlockedReceiving { endpoint: e });
+        lemma_block_inv(s1, core, e as int, State::BlockedReceiving { endpoint: e, into });
     }
 }
 
-proof fn lemma_call_inv(s: Abs, core: int, e: usize, badge: u64, msg: u64, r: usize)
+proof fn lemma_call_inv(
+    s: Abs, core: int, e: usize, mail: Mail, r: usize, into: Option<usize>)
     requires
         s.inv(), 0 <= core < CORES, e < ENDPOINTS, r < ENDPOINTS, s.current[core] is Some,
-        may_send(s.caps[s.current[core].unwrap() as int], e, badge),
+        slot_ok(into),
+        may_mail(s.caps[s.current[core].unwrap() as int], e, mail),
         may_receive(s.caps[s.current[core].unwrap() as int], r),
-    ensures call_spec(s, core, e, badge, msg, r).inv(),
+    ensures call_spec(s, core, e, mail, r, into).inv(),
 {
     let ep = s.endpoints[e as int];
     if ep.waiting.len() > 0 && ep.receivers {
-        lemma_send_inv(s, core, e, badge, msg, true);
-        let sent = send_spec(s, core, e, badge, msg, true);
+        lemma_send_inv(s, core, e, mail, true);
+        lemma_sender_keeps_caps(s, core, e, mail);
+        let sent = send_spec(s, core, e, mail, true);
         if reply_busy(sent, r as int) {
             lemma_result_inv(sent, core, REPLY_BUSY);
         } else {
-            lemma_block_inv(sent, core, r as int, State::BlockedReceiving { endpoint: r });
+            lemma_block_inv(sent, core, r as int, State::BlockedReceiving { endpoint: r, into });
         }
     } else {
         lemma_result_inv(s, core, OK);
-        lemma_block_inv(result_spec(s, core, OK), core, e as int,
-            State::BlockedSending { endpoint: e, badge, reply: Some(r) });
+        lemma_block_inv(result_spec(s, core, OK), core, e as int, State::BlockedSending {
+            endpoint: e, badge: mail.badge, gift: mail.gift, reply: Some(r), into,
+        });
     }
 }
 
@@ -1985,24 +2347,30 @@ proof fn lemma_syscall_inv(s: Abs, core: int)
     lemma_result_inv(s, core, NO_CAPABILITY);
     lemma_result_inv(s, core, BAD_CALL);
     match request(s.regs[a]) {
-        Request::Send { slot, msg, wait } => {
-            if let Some(c) = cap_at(s.caps[a], slot) {
+        Request::Send { slot, msg, wait, pass } => {
+            lemma_gift(s.caps[a], pass);
+            if let (Some(c), Some(gift)) = (cap_at(s.caps[a], slot), gift_spec(s.caps[a], pass)) {
                 assert(s.caps[a][slot as int] == Some(c));
-                if c.send { lemma_send_inv(s, core, c.endpoint, c.badge, msg, wait); }
+                if c.send {
+                    lemma_send_inv(s, core, c.endpoint, Mail { msg, badge: c.badge, gift }, wait);
+                }
             }
         }
-        Request::Receive { slot } => {
-            if let Some(c) = cap_at(s.caps[a], slot) {
+        Request::Receive { slot, into } => {
+            if let (Some(c), Some(into)) = (cap_at(s.caps[a], slot), into_spec(into)) {
                 assert(s.caps[a][slot as int] == Some(c));
-                if c.receive { lemma_receive_inv(s, core, c.endpoint); }
+                if c.receive { lemma_receive_inv(s, core, c.endpoint, into); }
             }
         }
-        Request::Call { slot, msg, reply_slot } => {
-            if let (Some(c), Some(r)) = (cap_at(s.caps[a], slot), cap_at(s.caps[a], reply_slot)) {
+        Request::Call { slot, msg, reply_slot, pass, into } => {
+            lemma_gift(s.caps[a], pass);
+            if let (Some(c), Some(r), Some(gift), Some(into)) = (cap_at(s.caps[a], slot),
+                cap_at(s.caps[a], reply_slot), gift_spec(s.caps[a], pass), into_spec(into)) {
                 assert(s.caps[a][slot as int] == Some(c));
                 assert(s.caps[a][reply_slot as int] == Some(r));
                 if c.send && r.receive {
-                    lemma_call_inv(s, core, c.endpoint, c.badge, msg, r.endpoint);
+                    lemma_call_inv(s, core, c.endpoint, Mail { msg, badge: c.badge, gift },
+                        r.endpoint, into);
                 }
             }
         }
@@ -2137,14 +2505,17 @@ proof fn lemma_nobody_waiting(s: Abs, e: int)
 
 // --------------------------------------------------------- 7. Walkthrough
 
-/// B waits, A sends 42 using a capability with badge 7. Never run: it checks
-/// that the contracts above are strong enough to predict what happens.
-pub fn walkthrough() -> (r: (u64, u64))
-    ensures r == (42u64, 7u64),
+/// B waits, A sends 42 using a capability with badge 7, and passes on a copy
+/// of that capability, but not the right to grant it. Never run: it checks that
+/// the contracts above are strong enough to predict what happens.
+pub fn walkthrough() -> (r: (u64, u64, Option<Cap>))
+    ensures
+        r == (42u64, 7u64,
+            Some(Cap { endpoint: 2, send: true, receive: false, grant: false, badge: 7 })),
 {
     let (a, b) = (0, 1);
-    let sender = Cap { endpoint: 2, send: true, receive: false, badge: 7 };
-    let receiver = Cap { endpoint: 2, send: false, receive: true, badge: 0 };
+    let sender = Cap { endpoint: 2, send: true, receive: false, grant: true, badge: 7 };
+    let receiver = Cap { endpoint: 2, send: false, receive: true, grant: false, badge: 0 };
     let mut k = Kernel::new([false; ENDPOINTS]);
     proof { reveal_with_fuel(top, 5); }
     k.start(b, Context::starting_at(0), 0, [Some(receiver), None, None, None], 1);
@@ -2155,14 +2526,17 @@ pub fn walkthrough() -> (r: (u64, u64))
     assert(k@.ready[1] =~= seq![b, a]);
     k.schedule(0);
     assert(k@.current[0] == Some(b) && k@.caps == caps);
-    k.receive(0, 2);
+    k.receive(0, 2, Some(3));
     assert(k@.endpoints[2].waiting =~= seq![b] && k@.caps == caps);
     assert(k@.ready[1] =~= seq![a]);
     k.schedule(0);
     assert(k@.current[0] == Some(a) && k@.caps == caps);
-    k.send(0, 2, 7, 42, true);
+    let pass = Pass { slot: 0, send: true, receive: true, grant: false };
+    let gift = k.gift(a, Some(pass)).unwrap();
+    k.send(0, 2, Mail { msg: 42, badge: 7, gift }, true);
     assert(message(k@.regs[b as int]) == 42 && badge(k@.regs[b as int]) == 7);
-    (k.threads[b].ctx.message(), k.threads[b].ctx.badge())
+    assert(k@.caps[b as int][3] == gift);
+    (k.threads[b].ctx.message(), k.threads[b].ctx.badge(), k.threads[b].caps[3])
 }
 
 } // verus!

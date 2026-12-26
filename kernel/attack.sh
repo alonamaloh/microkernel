@@ -58,5 +58,6 @@ promise 16 "result codes are right"
 promise 17 "yield works"
 promise 18 "20000 calls get the right reply, using both cores"
 promise 19 "calls need both capabilities"
+promise 25 "passing a capability needs permission"
 promise 20 "acknowledging a device needs a capability"
 TESTS

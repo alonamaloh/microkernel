@@ -49,9 +49,10 @@
     msr  fpsr, x0
 .endm
 
-// The registers a system call must preserve, or an interrupt as well.
+// The registers a system call must preserve, or an interrupt as well. Not x4,
+// which has to be 0 here: we pass on no capability.
 .macro for_registers operation, base
-.irp n, 2,3,4,5,6,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29
+.irp n, 2,3,5,6,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29
     \operation \n, (\base + \n * 0x10101)
 .endr
 .endm
@@ -67,7 +68,7 @@
 .text
 .global main
 main:
-    cmp  x20, #24
+    cmp  x20, #25
     b.hi failed
     adr  x0, menu
     add  x0, x0, x20, lsl #2    // each entry is one 4-byte branch
@@ -98,6 +99,7 @@ menu:
     b    write_constants        // 22
     b    overflow_stack         // 23
     b    floats_and_interrupts  // 24
+    b    pass_without_rights    // 25
 
 // --- Attacks
 
@@ -248,10 +250,13 @@ many_calls:
     mov  x1, x20
     mov  x2, #0
     mov  x3, #2
+    mov  x4, #3                 // the server may use slot 2...
+    mov  x5, #1                 // ...to send
+    mov  x6, #0
     syscall 5
     cbnz x0, failed
-    mul  x4, x20, x20
-    cmp  x1, x4
+    mul  x9, x20, x20
+    cmp  x1, x9
     b.ne failed
     subs x20, x20, #1
     b.ne 1b
@@ -262,7 +267,7 @@ call_without_rights:
     mov  x3, #0                 // cannot receive the reply with this
     syscall 5
     expect x0, 3
-    mov  x0, #2                 // cannot send with this
+    mov  x0, #4                 // no such slot to send with
     mov  x3, #2
     syscall 5
     expect x0, 3
@@ -270,6 +275,37 @@ call_without_rights:
     mov  x3, #-1                // no such slot
     syscall 5
     expect x0, 3
+    b    passed
+
+.macro refused_pass one_plus_slot
+    mov  x0, #1
+    mov  x1, #1
+    mov  x4, #\one_plus_slot
+    mov  x5, #7
+    syscall 1
+    expect x0, 3
+.endm
+
+pass_without_rights:
+    refused_pass 1              // we may print, but not grant that
+    refused_pass 4              // the same for the last slot
+    refused_pass 5              // these slots do not exist
+    refused_pass -1
+    mov  x4, #0
+    mov  x0, #2                 // nor can we receive into one like that
+    mov  x6, #5
+    syscall 3
+    expect x0, 3
+    mov  x0, #1                 // a proper call. The reply brings nothing
+    mov  x1, #9
+    mov  x3, #2
+    mov  x4, #3
+    mov  x5, #1
+    mov  x6, #4
+    syscall 5
+    cbnz x0, failed
+    cbnz x4, failed
+    expect x1, 81
     b    passed
 
 acknowledge:
@@ -290,6 +326,7 @@ passed:
 failed:
     ldr  x19, =failed_text
 say:
+    mov  x4, #0                 // pass on nothing
 1:  ldrb w1, [x19], #1
     mov  x0, #0
     syscall 1

@@ -3,7 +3,7 @@
 //!
 //! Read it in this order:
 //!   1. Machine    cores, memory, page tables, and the steps they can take
-//!   2. Influence  who can affect whom, according to the boot configuration
+//!   2. Influence  who can affect whom, and who can ever hold what
 //!   3. Theorems   the invariant holds forever, and integrity
 //!   4. Proofs
 
@@ -130,8 +130,29 @@ pub open spec fn can_change_memory(s: System, a: int, v: int) -> bool {
     exists|pa: int| #[trigger] can_write(s, a, pa) && can_read(s, v, pa)
 }
 
-pub open spec fn can_influence(s: System, a: int, v: int) -> bool {
-    can_communicate(s, a, v) || can_change_memory(s, a, v)
+/// A policy is a list of all the capabilities that each thread may EVER hold.
+pub type Policy = spec_fn(int, Cap) -> bool;
+
+/// Does the policy allow everything that threads hold in this state?
+pub open spec fn allows(policy: Policy, s: Abs) -> bool {
+    forall|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS
+        && (#[trigger] s.caps[t][i]) is Some ==> policy(t, s.caps[t][i].unwrap())
+}
+
+/// Does the policy take into account what threads can pass on? If it lets `x`
+/// hold `d` with the right to grant it, and send to `t`, then it must also let
+/// `t` hold any copy of `d`.
+pub open spec fn is_closed(policy: Policy) -> bool {
+    forall|x: int, t: int, to: Cap, from: Cap, d: Cap, c: Cap|
+        #[trigger] policy(x, to) && #[trigger] policy(t, from) && #[trigger] policy(x, d)
+            && to.send && from.receive && to.endpoint == from.endpoint
+            && d.grant && #[trigger] weaker(c, d) ==> policy(t, c)
+}
+
+/// By this policy, can `a` ever communicate with `v`, in either direction?
+pub open spec fn may_ever_communicate(policy: Policy, a: int, v: int) -> bool {
+    exists|c: Cap, d: Cap| #[trigger] policy(a, c) && #[trigger] policy(v, d)
+        && c.endpoint == d.endpoint && (c.send && d.receive || c.receive && d.send)
 }
 
 /// The thread on whose behalf a step happens, if any.
@@ -155,11 +176,6 @@ pub open spec fn registers(s: System, v: int) -> Regs {
         State::Running(core) => s.cpu[core as int],
         _ => s.kernel.regs[v],
     }
-}
-
-/// Whether `v` is running or only ready to is up to the scheduler.
-pub open spec fn can_run(state: State) -> bool {
-    state is Running || state is Ready
 }
 
 /// Nothing about thread `v` changed, except perhaps whether it has a core.
@@ -187,20 +203,57 @@ pub proof fn theorem_invariant(states: Seq<System>, steps: Seq<Step>, i: int)
     }
 }
 
-/// INTEGRITY. If thread `a` could not influence thread `v` at boot, then in
-/// every run, no step on `a`'s behalf disturbs `v`: not its registers, not its
-/// memory, not what it is waiting for. Neither does any step on nobody's
-/// behalf, such as an idle core looking for work, or an interrupt from a device
-/// that `v` does not serve.
+/// THE POLICY HOLDS FOREVER. Write down who may ever hold what. If that covers
+/// what threads have at boot, and what they are allowed to pass on, then nobody
+/// ever holds anything else.
+pub proof fn theorem_policy(states: Seq<System>, steps: Seq<Step>, i: int, policy: Policy)
+    requires
+        is_run(states, steps), 0 <= i < states.len(),
+        allows(policy, states[0].kernel), is_closed(policy),
+    ensures allows(policy, states[i].kernel),
+    decreases i,
+{
+    if i > 0 {
+        theorem_policy(states, steps, i - 1, policy);
+        theorem_invariant(states, steps, i - 1);
+        lemma_step_policy(states[i - 1], states[i], steps[i - 1], policy);
+    }
+}
+
+/// If nobody may pass on anything at boot, then what threads have at boot is
+/// already such a policy: nobody ever gains anything.
+pub proof fn theorem_nothing_to_grant(s: Abs)
+    requires
+        forall|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS
+            && (#[trigger] s.caps[t][i]) is Some ==> !s.caps[t][i].unwrap().grant,
+    ensures allows(held_in(s), s), is_closed(held_in(s)),
+{
+}
+
+/// The policy that allows exactly what threads have in this state.
+pub open spec fn held_in(s: Abs) -> Policy {
+    |t: int, c: Cap| 0 <= t < THREADS
+        && exists|i: int| 0 <= i < SLOTS && #[trigger] s.caps[t][i] == Some(c)
+}
+
+/// INTEGRITY. Suppose that, by a policy as above, thread `a` can never
+/// communicate with thread `v`, and that `a` cannot write memory that `v` reads.
+/// Then in every run, no step on `a`'s behalf disturbs `v`: not its registers,
+/// not its memory, not its capabilities, not what it is waiting for. Neither
+/// does any step on nobody's behalf, such as an idle core looking for work, or
+/// an interrupt from a device that `v` does not serve.
 ///
 /// This is about what `a` does directly. It can still ask a server that both
 /// of them use, and what the server then does is up to the server. `a` can also
 /// take CPU time from `v`, as far as their priorities allow.
-pub proof fn theorem_integrity(states: Seq<System>, steps: Seq<Step>, v: int, i: int)
+pub proof fn theorem_integrity(
+    states: Seq<System>, steps: Seq<Step>, policy: Policy, v: int, i: int)
     requires
         is_run(states, steps), 0 <= v < THREADS, 0 <= i < steps.len(),
+        allows(policy, states[0].kernel), is_closed(policy),
         match actor(states[i], steps[i]) {
-            Some(a) => a != v && !can_influence(states[0], a as int, v),
+            Some(a) => a != v && !may_ever_communicate(policy, a as int, v)
+                && !can_change_memory(states[0], a as int, v),
             None => true,
         },
         !interrupts(states[i], steps[i], v),
@@ -210,26 +263,27 @@ pub proof fn theorem_integrity(states: Seq<System>, steps: Seq<Step>, v: int, i:
     let step = steps[i];
     if let Some(a) = actor(states[i], step) {
         assert(a < THREADS);
-        theorem_influence_is_fixed(states, steps, i, a as int, v);
+        theorem_memory_is_fixed(states, steps, i, a as int, v);
+        theorem_policy(states, steps, i, policy);
+        lemma_policy_communicate(states[i], policy, a as int, v);
     }
     lemma_step_integrity(states[i], states[i + 1], step, v);
 }
 
-/// NOBODY GAINS INFLUENCE. What the boot configuration allows is all there
-/// will ever be.
-pub proof fn theorem_influence_is_fixed(
+/// NOBODY GAINS MEMORY. Address spaces are the way they were at boot.
+pub proof fn theorem_memory_is_fixed(
     states: Seq<System>, steps: Seq<Step>, i: int, a: int, v: int)
     requires
         is_run(states, steps), 0 <= i < states.len(), 0 <= a < THREADS, 0 <= v < THREADS,
-    ensures can_influence(states[i], a, v) == can_influence(states[0], a, v),
+    ensures can_change_memory(states[i], a, v) == can_change_memory(states[0], a, v),
     decreases i,
 {
     if i > 0 {
-        theorem_influence_is_fixed(states, steps, i - 1, a, v);
+        theorem_memory_is_fixed(states, steps, i - 1, a, v);
         theorem_invariant(states, steps, i - 1);
         theorem_invariant(states, steps, i);
         let (s, s2, step) = (states[i - 1], states[i], steps[i - 1]);
-        lemma_step_authority(s, s2, step);
+        lemma_step_spaces(s, s2, step);
         lemma_same_reach(s, s2, a);
         lemma_same_reach(s, s2, v);
         assert forall|pa: int| #[trigger] can_write(s2, a, pa) == can_write(s, a, pa) by {}
@@ -270,17 +324,94 @@ proof fn lemma_tables_stay(s: System, s2: System)
     }
 }
 
-proof fn lemma_step_authority(s: System, s2: System, step: Step)
+proof fn lemma_step_spaces(s: System, s2: System, step: Step)
     requires inv(s), next(s, s2, step),
-    ensures s2.kernel.caps == s.kernel.caps, s2.kernel.spaces == s.kernel.spaces,
+    ensures s2.kernel.spaces == s.kernel.spaces,
 {
+}
+
+/// One step of the policy theorem.
+proof fn lemma_step_policy(s: System, s2: System, step: Step, policy: Policy)
+    requires inv(s), next(s, s2, step), allows(policy, s.kernel), is_closed(policy),
+    ensures allows(policy, s2.kernel),
+{
+    let (k, k2) = (s.kernel, s2.kernel);
+    assert forall|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS
+        && (#[trigger] k2.caps[t][i]) is Some implies policy(t, k2.caps[t][i].unwrap()) by {
+        if k2.caps[t][i] == k.caps[t][i] {
+            assert(k.caps[t][i] is Some);
+        } else if let Step::Kernel { core, event } = step {
+            assert(event is SystemCall && k.current[core] is Some) by {
+                if !(event is SystemCall && k.current[core] is Some) {
+                    lemma_only_calls_give(k, core, s.cpu[core], event);
+                }
+            }
+            let ran = user_ran(k, core, s.cpu[core]);
+            theorem_user_code_is_harmless(k, core, s.cpu[core]);
+            theorem_authority_needs_permission(ran, core, t, i);
+            assert(k2.caps == syscall_spec(ran, core).caps);
+            let c = k2.caps[t][i].unwrap();
+            assert(may_be_given(ran, t, c));
+            let (x, e, b) = choose|x: int, e: usize, b: u64| 0 <= x < THREADS
+                && #[trigger] may_send(k.caps[x], e, b) && may_receive(k.caps[t], e)
+                && may_give(k.caps[x], Some(c));
+            let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] k.caps[x][j]) is Some
+                && k.caps[x][j].unwrap().endpoint == e && k.caps[x][j].unwrap().send;
+            let l = choose|l: int| 0 <= l < SLOTS && (#[trigger] k.caps[t][l]) is Some
+                && k.caps[t][l].unwrap().endpoint == e && k.caps[t][l].unwrap().receive;
+            let g = choose|g: int| 0 <= g < SLOTS && (#[trigger] k.caps[x][g]) is Some
+                && k.caps[x][g].unwrap().grant && weaker(c, k.caps[x][g].unwrap());
+            let (to, from, d) =
+                (k.caps[x][j].unwrap(), k.caps[t][l].unwrap(), k.caps[x][g].unwrap());
+            assert(policy(x, to) && policy(t, from) && policy(x, d) && weaker(c, d));
+        }
+    }
+}
+
+/// No event but a system call changes anyone's capabilities.
+proof fn lemma_only_calls_give(k: Abs, core: int, regs: Regs, event: Event)
+    requires
+        k.inv(), 0 <= core < CORES, event_ok(k, core, regs, event),
+        !(event is SystemCall && k.current[core] is Some),
+    ensures handle_spec(k, core, regs, event).caps =~= k.caps,
+{
+}
+
+/// If the policy rules out communication, then it is impossible right now.
+proof fn lemma_policy_communicate(s: System, policy: Policy, a: int, v: int)
+    requires
+        0 <= a < THREADS, 0 <= v < THREADS, allows(policy, s.kernel),
+        !may_ever_communicate(policy, a, v),
+    ensures !can_communicate(s, a, v),
+{
+    let (ca, cv) = (s.kernel.caps[a], s.kernel.caps[v]);
+    assert forall|e: usize, b: u64| !(#[trigger] may_send(ca, e, b) && may_receive(cv, e)) by {
+        if may_send(ca, e, b) && may_receive(cv, e) {
+            let i = choose|i: int| 0 <= i < SLOTS && (#[trigger] ca[i]) is Some
+                && ca[i].unwrap().endpoint == e && ca[i].unwrap().send;
+            let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] cv[j]) is Some
+                && cv[j].unwrap().endpoint == e && cv[j].unwrap().receive;
+            assert(policy(a, s.kernel.caps[a][i].unwrap()));
+            assert(policy(v, s.kernel.caps[v][j].unwrap()));
+        }
+    }
+    assert forall|e: usize, b: u64| !(#[trigger] may_send(cv, e, b) && may_receive(ca, e)) by {
+        if may_send(cv, e, b) && may_receive(ca, e) {
+            let i = choose|i: int| 0 <= i < SLOTS && (#[trigger] cv[i]) is Some
+                && cv[i].unwrap().endpoint == e && cv[i].unwrap().send;
+            let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] ca[j]) is Some
+                && ca[j].unwrap().endpoint == e && ca[j].unwrap().receive;
+            assert(policy(v, s.kernel.caps[v][i].unwrap()));
+            assert(policy(a, s.kernel.caps[a][j].unwrap()));
+        }
+    }
 }
 
 proof fn lemma_step_inv(s: System, s2: System, step: Step)
     requires inv(s), next(s, s2, step),
     ensures inv(s2),
 {
-    lemma_step_authority(s, s2, step);
+    lemma_step_spaces(s, s2, step);
     match step {
         Step::User { core } => {
             let t = s.kernel.current[core].unwrap() as int;
@@ -374,11 +505,12 @@ proof fn lemma_step_integrity(s: System, s2: System, step: Step, v: int)
     requires
         inv(s), next(s, s2, step), 0 <= v < THREADS,
         actor(s, step) != Some(v as usize),
-        actor(s, step) is Some ==> !can_influence(s, actor(s, step).unwrap() as int, v),
+        actor(s, step) is Some ==> !can_communicate(s, actor(s, step).unwrap() as int, v)
+            && !can_change_memory(s, actor(s, step).unwrap() as int, v),
         !interrupts(s, step, v),
     ensures undisturbed(s, s2, v),
 {
-    lemma_step_authority(s, s2, step);
+    lemma_step_spaces(s, s2, step);
     assert forall|pa: int| #[trigger] can_read(s, v, pa) && !(s.devices)(pa) implies
         (s2.mem)(pa) == (s.mem)(pa) by {
         lemma_user_cannot_write_kernel(s, v, pa);
@@ -414,6 +546,7 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
     ensures ({
         let k2 = handle_spec(s.kernel, core, s.cpu[core], event);
         &&& k2.regs[v] == s.kernel.regs[v]
+        &&& k2.caps[v] == s.kernel.caps[v]
         &&& k2.states[v] == s.kernel.states[v]
                 || s.kernel.states[v] is Ready && k2.states[v] == State::Running(core as usize)
     }),
@@ -432,9 +565,12 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
         // Whoever waits on an endpoint has a capability for it, so if `a` had
         // been able to wake `v`, they could communicate.
         match k.states[v] {
-            State::BlockedReceiving { endpoint } => {
+            State::BlockedReceiving { endpoint, .. } => {
                 assert(may_receive(k.caps[v], endpoint));
-                assert forall|b: u64| !#[trigger] may_send(k.caps[a as int], endpoint, b) by {}
+                assert forall|mail: Mail|
+                    !#[trigger] may_mail(k.caps[a as int], endpoint, mail) by {
+                    assert(!may_send(k.caps[a as int], endpoint, mail.badge));
+                }
             }
             State::BlockedSending { endpoint, badge, .. } => {
                 assert(may_send(k.caps[v], endpoint, badge));
@@ -444,6 +580,7 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
         }
     }
     assert(handled.states[v] == k.states[v] && handled.regs[v] == k.regs[v]);
+    assert(handled.caps[v] == k.caps[v]);
     lemma_schedule_integrity(handled, core, v);
 }
 
@@ -451,14 +588,15 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int)
 
 /// A theorem says nothing if its assumptions can never hold. This builds a
 /// kernel and page tables with our real code, and checks that they do hold.
-/// Thread 0 may send to thread 1; the others are on their own. Never run.
+/// Thread 0 may send to thread 1, and pass on that right; the others are on
+/// their own. Never run.
 pub fn example(tables: &mut PageTables, base: u64) -> (ok: bool)
     requires base % 4096 == 0, base + TABLES * 4096 <= 0x1_0000_0000_0000,
 {
     tables.init(base, base, base + TABLES as u64 * 4096);
     let Some(space) = tables.new_space() else { return false; };
-    let send = Some(Cap { endpoint: 0, send: true, receive: false, badge: 1 });
-    let receive = Some(Cap { endpoint: 0, send: false, receive: true, badge: 0 });
+    let send = Some(Cap { endpoint: 0, send: true, receive: false, grant: true, badge: 1 });
+    let receive = Some(Cap { endpoint: 0, send: false, receive: true, grant: false, badge: 0 });
     let mut k = Kernel::new([false; ENDPOINTS]);
     let boot = Context::starting_at(0);
     k.start(0, boot, space, [send, None, None, None], 1);
@@ -470,7 +608,10 @@ pub fn example(tables: &mut PageTables, base: u64) -> (ok: bool)
             forall|i: int| 0 <= i < t ==> #[trigger] k@.spaces[i] == space,
             forall|i: int| t <= i < THREADS ==> #[trigger] k@.states[i] == State::Inactive,
             k@.caps[0][0] == send, k@.caps[1][0] == receive,
-            t > 2 ==> forall|i: int| 0 <= i < SLOTS ==> #[trigger] k@.caps[2][i] is None,
+            forall|u: int, i: int| 0 <= u < 2 && 1 <= i < SLOTS ==>
+                #[trigger] k@.caps[u][i] is None,
+            forall|u: int, i: int| 2 <= u < t && 0 <= i < SLOTS ==>
+                #[trigger] k@.caps[u][i] is None,
         decreases THREADS - t,
     {
         k.start(t, boot, space, [None; SLOTS], 1);
@@ -487,9 +628,13 @@ proof fn lemma_example(k: Abs, tables: PageTables, space: usize)
         k.inv(), tables.inv(), tables.is_root(space as int),
         forall|t: int| 0 <= t < THREADS ==> #[trigger] k.spaces[t] == space,
         tables.maps@[space as int] == Map::<int, Mapping>::empty(),
-        k.caps[0][0] == Some(Cap { endpoint: 0, send: true, receive: false, badge: 1 }),
-        k.caps[1][0] == Some(Cap { endpoint: 0, send: false, receive: true, badge: 0 }),
-        forall|i: int| 0 <= i < SLOTS ==> #[trigger] k.caps[2][i] is None,
+        k.caps[0][0] == Some(
+            Cap { endpoint: 0, send: true, receive: false, grant: true, badge: 1 }),
+        k.caps[1][0] == Some(
+            Cap { endpoint: 0, send: false, receive: true, grant: false, badge: 0 }),
+        forall|u: int, i: int| 0 <= u < 2 && 1 <= i < SLOTS ==> #[trigger] k.caps[u][i] is None,
+        forall|u: int, i: int| 2 <= u < THREADS && 0 <= i < SLOTS ==>
+            #[trigger] k.caps[u][i] is None,
 {
     let s = System {
         kernel: k,
@@ -503,12 +648,14 @@ proof fn lemma_example(k: Abs, tables: PageTables, space: usize)
     assert(inv(s));
     // So a run exists: at least the one with no steps.
     assert(is_run(seq![s], Seq::empty()));
-    // Thread 0 can influence thread 1...
-    assert(may_send(k.caps[0], 0, 1) && may_receive(k.caps[1], 0));
-    assert(can_influence(s, 0, 1));
-    // ...but nobody can influence thread 2, so integrity protects it from all.
+    // Threads 0 and 1 may pass around whatever concerns endpoint 0.
+    let policy: Policy = |t: int, c: Cap| 0 <= t < 2 && c.endpoint == 0;
+    assert(allows(policy, k) && is_closed(policy));
+    assert(policy(0, k.caps[0][0].unwrap()) && policy(1, k.caps[1][0].unwrap()));
+    assert(may_ever_communicate(policy, 0, 1));
+    // But nobody can ever influence thread 2, so integrity protects it from all.
     assert forall|a: int| 0 <= a < THREADS && a != 2 implies
-        !#[trigger] can_influence(s, a, 2) by {
+        !#[trigger] may_ever_communicate(policy, a, 2) && !can_change_memory(s, a, 2) by {
         assert(k.spaces[a] == space);
         assert forall|pa: int| !#[trigger] can_write(s, a, pa) by {
             assert forall|va: int, rights: Rights|

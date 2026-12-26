@@ -35,7 +35,13 @@ pub struct Regs {
 // The system-call convention:
 //   going in:    x7 which call, x0 which capability, x1 the message,
 //                x3 which capability to receive the reply with (CALL only)
-//   coming out:  x0 the result, x1 the message, x2 the sender's badge
+//     SEND, TRY_SEND and CALL can pass on a copy of a capability:
+//                x4 0 for none, or 1 + the number of its slot
+//                x5 what the copy allows: 1 send + 2 receive + 4 grant
+//     RECEIVE and CALL can accept one:
+//                x6 0 for no, or 1 + the slot to put it in, replacing its contents
+//   coming out:  x0 the result, x1 the message, x2 the sender's badge,
+//                x4 1 if a capability came with the message, or else 0
 pub const SEND: u64 = 1;
 pub const TRY_SEND: u64 = 2;
 pub const RECEIVE: u64 = 3;
@@ -49,22 +55,49 @@ pub const BAD_CALL: u64 = 2;
 pub const NO_CAPABILITY: u64 = 3;
 pub const REPLY_BUSY: u64 = 4;  // sent, but others are sending to our reply endpoint
 
+/// Which capability to pass on, and with which of its rights.
+#[derive(Clone, Copy)]
+pub struct Pass {
+    pub slot: u64,
+    pub send: bool,
+    pub receive: bool,
+    pub grant: bool,
+}
+
 #[derive(Clone, Copy)]
 pub enum Request {
-    Send { slot: u64, msg: u64, wait: bool },
-    Receive { slot: u64 },
+    Send { slot: u64, msg: u64, wait: bool, pass: Option<Pass> },
+    Receive { slot: u64, into: Option<u64> },
     Yield,
-    Call { slot: u64, msg: u64, reply_slot: u64 },
+    Call { slot: u64, msg: u64, reply_slot: u64, pass: Option<Pass>, into: Option<u64> },
     Acknowledge { slot: u64 },
     Unknown,
 }
 
+pub open spec fn pass(r: Regs) -> Option<Pass> {
+    if r.x[4] == 0 { None } else {
+        Some(Pass {
+            slot: (r.x[4] - 1) as u64,
+            send: r.x[5] & 1 != 0,
+            receive: r.x[5] & 2 != 0,
+            grant: r.x[5] & 4 != 0,
+        })
+    }
+}
+
+pub open spec fn into(r: Regs) -> Option<u64> {
+    if r.x[6] == 0 { None } else { Some((r.x[6] - 1) as u64) }
+}
+
 pub open spec fn request(r: Regs) -> Request {
-    if r.x[7] == SEND { Request::Send { slot: r.x[0], msg: r.x[1], wait: true } }
-    else if r.x[7] == TRY_SEND { Request::Send { slot: r.x[0], msg: r.x[1], wait: false } }
-    else if r.x[7] == RECEIVE { Request::Receive { slot: r.x[0] } }
+    let (slot, msg) = (r.x[0], r.x[1]);
+    if r.x[7] == SEND { Request::Send { slot, msg, wait: true, pass: pass(r) } }
+    else if r.x[7] == TRY_SEND { Request::Send { slot, msg, wait: false, pass: pass(r) } }
+    else if r.x[7] == RECEIVE { Request::Receive { slot, into: into(r) } }
     else if r.x[7] == YIELD { Request::Yield }
-    else if r.x[7] == CALL { Request::Call { slot: r.x[0], msg: r.x[1], reply_slot: r.x[3] } }
+    else if r.x[7] == CALL {
+        Request::Call { slot, msg, reply_slot: r.x[3], pass: pass(r), into: into(r) }
+    }
     else if r.x[7] == ACKNOWLEDGE { Request::Acknowledge { slot: r.x[0] } }
     else { Request::Unknown }
 }
@@ -73,8 +106,8 @@ pub open spec fn message(r: Regs) -> u64 { r.x[1] }
 
 pub open spec fn badge(r: Regs) -> u64 { r.x[2] }
 
-pub open spec fn with_message(r: Regs, m: u64, badge: u64) -> Regs {
-    Regs { x: r.x.update(1, m).update(2, badge), ..r }
+pub open spec fn with_message(r: Regs, m: u64, badge: u64, gift: bool) -> Regs {
+    Regs { x: r.x.update(1, m).update(2, badge).update(4, if gift { 1 } else { 0 }), ..r }
 }
 
 pub open spec fn with_result(r: Regs, v: u64) -> Regs { Regs { x: r.x.update(0, v), ..r } }
@@ -113,12 +146,23 @@ impl Context {
     pub fn request(&self) -> (r: Request)
         ensures r == request(self@),
     {
-        let (slot, msg) = (self.x[0], self.x[1]);
-        if self.x[7] == SEND { Request::Send { slot, msg, wait: true } }
-        else if self.x[7] == TRY_SEND { Request::Send { slot, msg, wait: false } }
-        else if self.x[7] == RECEIVE { Request::Receive { slot } }
+        let (slot, msg, rights) = (self.x[0], self.x[1], self.x[5]);
+        let pass = if self.x[4] == 0 { None } else {
+            Some(Pass {
+                slot: self.x[4] - 1,
+                send: rights & 1 != 0,
+                receive: rights & 2 != 0,
+                grant: rights & 4 != 0,
+            })
+        };
+        let into = if self.x[6] == 0 { None } else { Some(self.x[6] - 1) };
+        if self.x[7] == SEND { Request::Send { slot, msg, wait: true, pass } }
+        else if self.x[7] == TRY_SEND { Request::Send { slot, msg, wait: false, pass } }
+        else if self.x[7] == RECEIVE { Request::Receive { slot, into } }
         else if self.x[7] == YIELD { Request::Yield }
-        else if self.x[7] == CALL { Request::Call { slot, msg, reply_slot: self.x[3] } }
+        else if self.x[7] == CALL {
+            Request::Call { slot, msg, reply_slot: self.x[3], pass, into }
+        }
         else if self.x[7] == ACKNOWLEDGE { Request::Acknowledge { slot } }
         else { Request::Unknown }
     }
@@ -135,12 +179,13 @@ impl Context {
         self.x[2]
     }
 
-    pub fn set_message(&mut self, m: u64, badge: u64)
-        ensures final(self)@ == with_message(old(self)@, m, badge),
+    pub fn set_message(&mut self, m: u64, badge: u64, gift: bool)
+        ensures final(self)@ == with_message(old(self)@, m, badge, gift),
     {
         self.x[1] = m;
         self.x[2] = badge;
-        assert(self@ =~= with_message(old(self)@, m, badge));
+        self.x[4] = if gift { 1 } else { 0 };
+        assert(self@ =~= with_message(old(self)@, m, badge, gift));
     }
 
     pub fn set_result(&mut self, v: u64)

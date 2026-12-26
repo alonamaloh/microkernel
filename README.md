@@ -32,6 +32,12 @@ Ctrl-A followed by X stops QEMU at any time.
 | `context.rs` | Saved registers and system-call decoding |
 | `paging.rs` | Page tables |
 
+The main theorem, `theorem_integrity`, is about a *policy*: a list of the
+capabilities that each thread may ever hold. Threads can pass on capabilities
+that carry the `grant` right, so the policy has to take that into account. If
+it does, then no thread ever holds anything outside it, and threads that it keeps
+apart can never disturb each other.
+
 Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `mmu.rs`,
 `image.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
 

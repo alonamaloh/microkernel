@@ -2,7 +2,7 @@
 #![no_std]
 #![no_main]
 
-use user::{println, stop, Error, Receiver, Sender};
+use user::{println, stop, Error, Gift, Receiver, Sender, SEND};
 
 const SQUARE: Sender = Sender(1);
 const SQUARE_REPLY: Receiver = Receiver(2);
@@ -22,6 +22,11 @@ extern "C" fn main() -> ! {
     assert_eq!(Sender(3).send(0), Err(Error::NoCapability));
     assert_eq!(Sender(u64::MAX).send(0), Err(Error::NoCapability));
     println!("using capabilities I do not have: refused");
+
+    // We may print, but not let others print in our name.
+    let console = Gift { slot: 0, rights: SEND };
+    assert_eq!(SQUARE.send_with(1, console), Err(Error::NoCapability));
+    println!("passing on a capability without permission: refused");
 
     let kernel = 0xffff_ff80_4020_0000 as *const u64;
     let secret = unsafe { kernel.read_volatile() };
