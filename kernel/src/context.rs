@@ -43,14 +43,25 @@ pub struct Regs {
 //                x6 0 for no, or 1 + the slot to put it in. That replaces a
 //                   capability for an endpoint, but never one for a page
 //     These have a capability in x0:
+//     In MAP, UNMAP and DROP, x8 can say whose capability that is: 0 for ours, or
+//     1 + the slot of our capability for another thread, which is not running
 //     SIGNAL     tells whoever receives there that something happened. Never
 //                waits: the endpoint remembers who signalled, but not how often
 //     MAP        makes a page visible in our address space, at the address in x1.
-//                x5 is what we expect: 1 if we can write + 2 if it is live
+//                x5 is what we expect: 1 if we can write + 2 if it is live,
+//                + 4 to execute it, which excludes the others
 //     UNMAP      undoes that
 //     DROP       gives up a capability that we do not own
 //     REVOKE     takes back all copies of one that we own. With 0 in x5, it
 //                fails if there are any; with 1, they disappear
+//     These have a capability for a thread in x0. It must not be running,
+//     except for STOP:
+//     GIVE       passes on a capability: see x4, x5 and x6 above
+//     TAKE       moves a page or a thread from its slot x1 to our slot, in x6
+//     START      at address x1, with x2 in its x0, and priority x3, which cannot
+//                be higher than ours
+//     STOP       fails with WOULD_BLOCK while another core still runs it
+//     EXIT       ends the current thread
 //   coming out:  x0 the result, x1 the message, x2 the sender's badge,
 //                x4 1 if a capability came with the message, or else 0
 pub const SEND: u64 = 1;
@@ -65,6 +76,11 @@ pub const UNMAP: u64 = 8;
 pub const DROP: u64 = 9;
 pub const REVOKE: u64 = 10;
 pub const SIGNAL: u64 = 11;
+pub const GIVE: u64 = 12;
+pub const TAKE: u64 = 13;
+pub const START: u64 = 14;
+pub const STOP: u64 = 15;
+pub const EXIT: u64 = 16;
 
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
@@ -92,11 +108,16 @@ pub enum Request {
     Yield,
     Call { slot: u64, msg: u64, reply_slot: u64, pass: Option<Pass>, into: Option<u64> },
     Acknowledge { slot: u64 },
-    Map { slot: u64, address: u64, write: bool, live: bool },
-    Unmap { slot: u64 },
-    Drop { slot: u64 },
+    Map { target: Option<u64>, slot: u64, address: u64, write: bool, live: bool, exec: bool },
+    Unmap { target: Option<u64>, slot: u64 },
+    Drop { target: Option<u64>, slot: u64 },
     Revoke { slot: u64, force: bool },
     Signal { slot: u64 },
+    Give { thread: u64, pass: Option<Pass>, into: Option<u64> },
+    Take { thread: u64, slot: u64, into: Option<u64> },
+    Start { thread: u64, pc: u64, argument: u64, priority: u64 },
+    Stop { thread: u64 },
+    Exit,
     Unknown,
 }
 
@@ -116,6 +137,25 @@ pub open spec fn into(r: Regs) -> Option<u64> {
     if r.x[6] == 0 { None } else { Some((r.x[6] - 1) as u64) }
 }
 
+pub open spec fn target(r: Regs) -> Option<u64> {
+    if r.x[8] == 0 { None } else { Some((r.x[8] - 1) as u64) }
+}
+
+/// The registers of a thread that starts at `pc`: all zero, in user mode, with
+/// ordinary interrupts on, and the other three kinds off.
+pub open spec fn fresh(pc: u64) -> Regs {
+    Regs {
+        x: Seq::new(31, |i: int| 0u64), sp: 0, pc, pstate: 0x340, tls: 0, fpcr: 0, fpsr: 0,
+        v: Seq::new(32, |i: int| 0u128),
+    }
+}
+
+pub proof fn lemma_fresh(pc: u64)
+    ensures user_mode(fresh(pc)),
+{
+    assert(0x340u64 & 0x9f == 0) by (bit_vector);
+}
+
 pub open spec fn request(r: Regs) -> Request {
     let (slot, msg) = (r.x[0], r.x[1]);
     if r.x[7] == SEND { Request::Send { slot, msg, wait: true, pass: pass(r) } }
@@ -127,12 +167,22 @@ pub open spec fn request(r: Regs) -> Request {
     }
     else if r.x[7] == ACKNOWLEDGE { Request::Acknowledge { slot: r.x[0] } }
     else if r.x[7] == MAP {
-        Request::Map { slot, address: msg, write: r.x[5] & 1 != 0, live: r.x[5] & 2 != 0 }
+        Request::Map {
+            target: target(r), slot, address: msg, write: r.x[5] & 1 != 0,
+            live: r.x[5] & 2 != 0, exec: r.x[5] & 4 != 0,
+        }
     }
-    else if r.x[7] == UNMAP { Request::Unmap { slot } }
-    else if r.x[7] == DROP { Request::Drop { slot } }
+    else if r.x[7] == UNMAP { Request::Unmap { target: target(r), slot } }
+    else if r.x[7] == DROP { Request::Drop { target: target(r), slot } }
     else if r.x[7] == REVOKE { Request::Revoke { slot, force: r.x[5] & 1 != 0 } }
     else if r.x[7] == SIGNAL { Request::Signal { slot } }
+    else if r.x[7] == GIVE { Request::Give { thread: slot, pass: pass(r), into: into(r) } }
+    else if r.x[7] == TAKE { Request::Take { thread: slot, slot: msg, into: into(r) } }
+    else if r.x[7] == START {
+        Request::Start { thread: slot, pc: msg, argument: r.x[2], priority: r.x[3] }
+    }
+    else if r.x[7] == STOP { Request::Stop { thread: slot } }
+    else if r.x[7] == EXIT { Request::Exit }
     else { Request::Unknown }
 }
 
@@ -161,14 +211,16 @@ impl Context {
     /// A program about to execute its first instruction, at `pc`.
     pub fn starting_at(pc: u64) -> (c: Context)
         ensures
-            user_mode(c@), c@.pc == pc, c@.x =~= Seq::new(31, |i: int| 0u64),
+            c@ == fresh(pc), user_mode(c@), c@.pc == pc, c@.x =~= Seq::new(31, |i: int| 0u64),
             c@.fpcr == 0, c@.fpsr == 0, c@.v =~= Seq::new(32, |i: int| 0u128),
     {
         assert(0x340u64 & 0x9f == 0) by (bit_vector);
         // 0x340: EL0, ordinary interrupts on, the other three kinds off.
-        Context {
+        let c = Context {
             x: [0; 31], sp: 0, pc, pstate: 0x340, tls: 0, fpcr: 0, fpsr: 0, v: [0; 32],
-        }
+        };
+        assert(c@ =~= fresh(pc));
+        c
     }
 
     pub fn is_user_mode(&self) -> (b: bool)
@@ -191,6 +243,7 @@ impl Context {
             })
         };
         let into = if self.x[6] == 0 { None } else { Some(self.x[6] - 1) };
+        let target = if self.x[8] == 0 { None } else { Some(self.x[8] - 1) };
         if self.x[7] == SEND { Request::Send { slot, msg, wait: true, pass } }
         else if self.x[7] == TRY_SEND { Request::Send { slot, msg, wait: false, pass } }
         else if self.x[7] == RECEIVE { Request::Receive { slot, into } }
@@ -200,12 +253,22 @@ impl Context {
         }
         else if self.x[7] == ACKNOWLEDGE { Request::Acknowledge { slot } }
         else if self.x[7] == MAP {
-            Request::Map { slot, address: msg, write: rights & 1 != 0, live: rights & 2 != 0 }
+            Request::Map {
+                target, slot, address: msg, write: rights & 1 != 0,
+                live: rights & 2 != 0, exec: rights & 4 != 0,
+            }
         }
-        else if self.x[7] == UNMAP { Request::Unmap { slot } }
-        else if self.x[7] == DROP { Request::Drop { slot } }
+        else if self.x[7] == UNMAP { Request::Unmap { target, slot } }
+        else if self.x[7] == DROP { Request::Drop { target, slot } }
         else if self.x[7] == REVOKE { Request::Revoke { slot, force: rights & 1 != 0 } }
         else if self.x[7] == SIGNAL { Request::Signal { slot } }
+        else if self.x[7] == GIVE { Request::Give { thread: slot, pass, into } }
+        else if self.x[7] == TAKE { Request::Take { thread: slot, slot: msg, into } }
+        else if self.x[7] == START {
+            Request::Start { thread: slot, pc: msg, argument: self.x[2], priority: self.x[3] }
+        }
+        else if self.x[7] == STOP { Request::Stop { thread: slot } }
+        else if self.x[7] == EXIT { Request::Exit }
         else { Request::Unknown }
     }
 

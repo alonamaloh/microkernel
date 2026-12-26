@@ -142,7 +142,11 @@ pub fn update_mmu(change: MmuChange) {
     match change {
         MmuChange::Nothing => {}
         // MMUs never remember that nothing was there, so no need to flush.
-        MmuChange::Added => unsafe { asm!("dsb ishst", "isb") },
+        MmuChange::Added { code: false } => unsafe { asm!("dsb ishst", "isb") },
+        // The page may have held other instructions before.
+        MmuChange::Added { code: true } => unsafe {
+            asm!("dsb ishst", "ic ialluis", "dsb ish", "isb")
+        },
         // "is" makes this reach all cores. We also wait for accesses that began
         // with an old translation.
         MmuChange::Removed => unsafe {

@@ -2,7 +2,7 @@
 #![no_std]
 #![no_main]
 
-use user::{println, Page, QueueReceiver, Receiver, Sender};
+use user::{exit, println, Page, QueueReceiver, Receiver, Sender};
 
 const PRODUCER: Receiver = Receiver(1);
 const REPLY: Sender = Sender(2);
@@ -16,5 +16,5 @@ extern "C" fn main() -> ! {
         assert_eq!(queue.receive(), Some(n * n));
     }
     println!("a million numbers came through the queue, all in order");
-    PRODUCER.wait_forever()
+    exit()
 }

@@ -2,7 +2,7 @@
 #![no_std]
 #![no_main]
 
-use user::{QueueSender, Receiver, Sender};
+use user::{exit, QueueSender, Receiver, Sender};
 
 const CONSUMER: Sender = Sender(1);
 const SIGNALS: Receiver = Receiver(2);
@@ -13,5 +13,5 @@ extern "C" fn main() -> ! {
     for n in 0..1_000_000u64 {
         assert!(queue.send(n * n));
     }
-    SIGNALS.wait_forever()
+    exit()
 }

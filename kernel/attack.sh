@@ -70,5 +70,6 @@ promise 29 "mapping pages works, and needs permission"
 promise 30 "taking back a page works at once, on both cores"
 promise 31 "a page that was moved is gone"
 promise 32 "signals are remembered"
+promise 33 "controlling a thread needs permission"
 promise 20 "acknowledging a device needs a capability"
 TESTS

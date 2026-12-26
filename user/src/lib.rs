@@ -20,9 +20,9 @@ global_asm!(
     ".text",
     ".global _start",
     "_start:",
-    "adrp x0, __stack_top",
-    "add  x0, x0, :lo12:__stack_top",
-    "mov  sp, x0",
+    "adrp x1, __stack_top", // x0 is an argument from whoever started us
+    "add  x1, x1, :lo12:__stack_top",
+    "mov  sp, x1",
     "bl   main",
     "brk  #0",
 );
@@ -281,9 +281,15 @@ impl Drop for LiveView {
 
 /// These calls all use their registers in the same way.
 fn page_call(number: u64, slot: u64, address: u64, options: u64) -> Result<(), Error> {
+    page_call_for(0, number, slot, address, options)
+}
+
+/// The same, for a slot of another thread: 1 + the slot of our capability for it.
+fn page_call_for(
+    whom: u64, number: u64, slot: u64, address: u64, options: u64) -> Result<(), Error> {
     let result: u64;
     unsafe {
-        asm!("svc #0", in("x7") number, in("x1") address, in("x5") options,
+        asm!("svc #0", in("x7") number, in("x1") address, in("x5") options, in("x8") whom,
              inout("x0") slot => result, options(nostack));
     }
     check(result)
@@ -315,6 +321,135 @@ impl Drop for WriteView {
     fn drop(&mut self) {
         let _ = page_call(8, self.0 .0, 0, 0);
     }
+}
+
+/// Control over another thread: an empty shell with slots and an address space.
+#[derive(Clone, Copy)]
+pub struct Thread(pub u64);
+
+pub const SLOTS: u64 = 16;
+/// If this slot allows sending somewhere, then the kernel signals there when the
+/// thread ends, for whatever reason.
+pub const LAST_WORDS: u64 = SLOTS - 1;
+
+impl Thread {
+    /// Put a capability in one of its slots.
+    pub fn give(self, gift: Gift, slot: u64) -> Result<(), Error> {
+        let result: u64;
+        unsafe {
+            asm!("svc #0", in("x7") 12u64, in("x4") gift.slot + 1, in("x5") gift.rights,
+                 in("x6") slot + 1, inout("x0") self.0 => result, options(nostack));
+        }
+        check(result)
+    }
+
+    /// Move something that it owns to our slot `into`.
+    pub fn take(self, slot: u64, into: u64) -> Result<(), Error> {
+        let result: u64;
+        unsafe {
+            asm!("svc #0", in("x7") 13u64, in("x1") slot, in("x6") into + 1,
+                 inout("x0") self.0 => result, options(nostack));
+        }
+        check(result)
+    }
+
+    /// Map a page that is in its slot: 1 to write, 4 to execute, or 0 to read.
+    fn map(self, slot: u64, address: u64, how: u64) -> Result<(), Error> {
+        page_call_for(self.0 + 1, 7, slot, address, how)
+    }
+
+    pub fn start(self, pc: u64, argument: u64, priority: u64) -> Result<(), Error> {
+        let result: u64;
+        unsafe {
+            asm!("svc #0", in("x7") 14u64, in("x1") pc, in("x2") argument, in("x3") priority,
+                 inout("x0") self.0 => result, options(nostack));
+        }
+        check(result)
+    }
+
+    /// Stop it, wherever it is. Afterwards it does nothing more. Returns how
+    /// often we had to ask: another core may still be running it. That gets
+    /// interrupted, so it should not take long.
+    pub fn stop(self) -> Result<u64, Error> {
+        let mut asked = 1;
+        while let Err(e) = page_call(15, self.0, 0, 0) {
+            if e != Error::WouldBlock {
+                return Err(e);
+            }
+            asked += 1;
+            yield_now();
+        }
+        Ok(asked)
+    }
+
+    /// Put a program in our own `pages`, lend them to the thread, and start it.
+    /// It has no other capabilities than the ones it was given before. `place` is
+    /// free in our address space.
+    ///
+    /// The image has to be made for this: see CHILD in build.sh. The pages are in
+    /// use until `clean_up`. Returns how many it needed.
+    pub fn load(self, image: &[u8], pages: &[Page], place: usize, argument: u64, priority: u64)
+        -> Result<usize, Error> {
+        let word = |i: usize| u64::from_le_bytes(image[8 * i..][..8].try_into().unwrap());
+        let [entry, text_end, rodata_end, data_end, stack_bottom, stack_top] =
+            [0, 1, 2, 3, 4, 5].map(word);
+        let parts = [
+            (WINDOW as u64, text_end, 4),
+            (text_end, rodata_end, 0),
+            (rodata_end, data_end, 1),
+            (stack_bottom, stack_top, 1),
+        ];
+        let mut used = 0;
+        for (start, end, how) in parts {
+            for address in (start..end).step_by(PAGE_SIZE) {
+                let page = *pages.get(used).ok_or(Error::CannotMap)?;
+                let from = address as usize - WINDOW;
+                {
+                    let mut view = page.write(place)?;
+                    view.copy_from_slice(&image[from..from + PAGE_SIZE]);
+                    if how == 4 {
+                        publish_code(&view[..]);
+                    }
+                }
+                // Its slots are filled from the end, but not the very last one.
+                let slot = LAST_WORDS - 1 - used as u64;
+                self.give(if how == 1 { page.lend_to_write() } else { page.lend_to_read() }, slot)?;
+                self.map(slot, address, how)?;
+                used += 1;
+            }
+        }
+        self.start(entry, argument, priority)?;
+        Ok(used)
+    }
+
+    /// Stop it, take back our pages, and empty its slots.
+    pub fn clean_up(self, pages: &[Page]) -> Result<(), Error> {
+        self.stop()?;
+        for page in pages {
+            page.take_back(true)?;
+        }
+        for slot in 0..SLOTS {
+            match page_call_for(self.0 + 1, 9, slot, 0, 0) {
+                // It owned something: we have to `take` that first.
+                Err(Error::InUse) => return Err(Error::InUse),
+                _ => {} // gone, or there was nothing
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What we wrote here is code. Push it out of the data cache, to where
+/// instructions are fetched from.
+fn publish_code(code: &[u8]) {
+    for line in code.chunks(16) {
+        unsafe { asm!("dc cvau, {}", in(reg) line.as_ptr(), options(nostack)) };
+    }
+    unsafe { asm!("dsb ish", options(nostack)) };
+}
+
+pub fn yield_now() {
+    let _ = system_call(Call { number: 4, ..Default::default() });
 }
 
 /// One end of a queue: see ../../queue, which is verified. This connects it to
@@ -413,6 +548,12 @@ impl QueueReceiver {
     pub fn receive(&mut self) -> Option<u64> {
         self.0.receive(&mut self.1)
     }
+}
+
+/// End this program.
+pub fn exit() -> ! {
+    unsafe { asm!("svc #0", in("x7") 16u64, options(nostack)) };
+    stop()
 }
 
 /// Do something illegal, so that the kernel stops us.

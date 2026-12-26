@@ -2,7 +2,7 @@
 #![no_std]
 #![no_main]
 
-use user::{print, println, stop, Receiver, Sender};
+use user::{exit, print, println, stop, Receiver, Sender};
 
 const KEYS: Receiver = Receiver(1);
 const SQUARE: Sender = Sender(2);
@@ -73,5 +73,5 @@ extern "C" fn main() -> ! {
         first_key = 0;
     }
     println!("\ngoodbye");
-    KEYS.wait_forever()
+    exit()
 }

@@ -75,7 +75,8 @@ enable_mmu:
     dsb  nsh
     isb
     mrs  x1, sctlr_el1
-    mov  x2, #0x1005            // MMU, data cache, instruction cache
+    ldr  x2, =0x04009005        // MMU, data cache, instruction cache. User code
+                                // may tell the caches that it has written code
     orr  x1, x1, x2
     msr  sctlr_el1, x1
     isb                         // from here on, every address is translated

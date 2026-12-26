@@ -52,8 +52,8 @@ pub const WINDOW: u64 = 512;
 pub const WINDOW_PAGES: u64 = 512;
 
 /// A page of ordinary memory, for user programs.
-pub open spec fn user_page(frame: u64, write: bool) -> Mapping {
-    Mapping { frame, perms: Perms { user: true, write, exec: false, device: false } }
+pub open spec fn user_page(frame: u64, write: bool, exec: bool) -> Mapping {
+    Mapping { frame, perms: Perms { user: true, write, exec, device: false } }
 }
 
 /// Everything that was mapped still is, in the same way.
@@ -152,7 +152,7 @@ pub open spec fn rights_of(p: Perms) -> Rights {
 
 // ------------------------------------------------------------- 3. Builder
 
-pub const TABLES: usize = 64;
+pub const TABLES: usize = 128;
 
 /// Proof-only: which part of which address space a table describes.
 pub ghost struct Place {

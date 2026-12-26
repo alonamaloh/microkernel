@@ -12,7 +12,7 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kernel::context::Context;
-use kernel::ipc::{Cap, Caps, Event, Kernel, Object, CORES, ENDPOINTS, SLOTS};
+use kernel::ipc::{Cap, Caps, Event, Kernel, Object, CORES, ENDPOINTS, SLOTS, THREADS};
 use kernel::lock::Lock;
 
 const _: &[u8] = include_bytes!("../kernel.ld"); // rebuild when it changes
@@ -54,6 +54,8 @@ const TO_VICTIM: usize = 8;
 const TO_CONSUMER: usize = 9;
 #[cfg(not(feature = "hostile"))]
 const TO_PRODUCER: usize = 10;
+#[cfg(not(feature = "hostile"))]
+const TO_PARENT: usize = 11;
 
 const DEVICES: [bool; ENDPOINTS] = {
     let mut devices = [false; ENDPOINTS];
@@ -91,6 +93,10 @@ const fn page(address: u64, live: bool) -> Option<Cap> {
     let object = Object::Memory { frame: address, live };
     Some(Cap { object, send: true, receive: true, grant: true, own: true, ..NOTHING })
 }
+/// Control over thread number `t`, which has no program at boot.
+const fn thread(t: usize) -> Option<Cap> {
+    Some(Cap { object: Object::Thread(t), grant: true, own: true, ..NOTHING })
+}
 /// The kernel's messages, for the console server to print. The kernel writes
 /// them, so nobody else may.
 fn kernel_log() -> Option<Cap> {
@@ -123,7 +129,7 @@ struct Program {
 
 /// Every user program. Servers run ahead of their clients, so that they answer
 /// at once. The busy program gets whatever time is left.
-const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 8 };
+const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 9 };
 fn programs() -> [Program; PROGRAMS] {
     let hostile = cfg!(feature = "hostile");
     [
@@ -192,6 +198,8 @@ fn programs() -> [Program; PROGRAMS] {
                 constant_page(free_page!()),
                 #[cfg(feature = "hostile")]
                 send(TO_VICTIM, 1),
+                #[cfg(feature = "hostile")]
+                thread(PROGRAMS),
             ]),
             priority: 1,
         },
@@ -224,6 +232,26 @@ fn programs() -> [Program; PROGRAMS] {
             ]),
             priority: 1,
         },
+        #[cfg(not(feature = "hostile"))]
+        Program { // creates and destroys other programs, with its own pages
+            image: image!("parent"),
+            serial_port: false,
+            caps: slots([
+                send(TO_CONSOLE, 4),
+                reply(TO_PARENT),
+                thread(PROGRAMS),
+                None,
+                page(free_page!(), false),
+                page(free_page!(), false),
+                page(free_page!(), false),
+                page(free_page!(), false),
+                page(free_page!(), false),
+                page(free_page!(), false),
+                page(free_page!(), false),
+                page(free_page!(), false),
+            ]),
+            priority: 1,
+        },
         #[cfg(feature = "hostile")]
         Program { // borrows a page, and does not want to give it back
             image: image!("victim"),
@@ -243,7 +271,7 @@ extern "C" fn kmain() -> ! {
     let test = unsafe { ((machine::HIGH + 0x4900_0000) as *const u64).read_volatile() };
     let programs = programs();
     let memory = |p: &Program| mmu::Memory { image: p.image, serial_port: p.serial_port };
-    let spaces = mmu::build(programs.each_ref().map(memory));
+    let spaces: mmu::Spaces<THREADS> = mmu::build(programs.each_ref().map(memory));
     unsafe { machine::use_kernel_tables(mmu::root_address(spaces.kernel)) };
     println!("kernel: core 0 running at EL{}, on verified page tables", machine::exception_level());
     mmu::compare_with_hardware(&spaces);
@@ -251,7 +279,7 @@ extern "C" fn kmain() -> ! {
     CONSOLE_SPACE.store(spaces.users[0], Ordering::Relaxed); // it is the first program
 
     let tables = unsafe { mmu::take_tables() };
-    let mut k = Kernel::new(DEVICES, tables, spaces.nobody);
+    let mut k = Kernel::new(DEVICES, tables, spaces.users);
     for (t, p) in programs.into_iter().enumerate() {
         #[allow(unused_mut)]
         let mut ctx = Context::starting_at(p.image.entry());

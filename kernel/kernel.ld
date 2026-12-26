@@ -29,9 +29,9 @@ SECTIONS
     /* The gap below each stack stays unmapped, so overflowing a stack faults. */
     .stacks (NOLOAD) : AT(ADDR(.stacks) - HIGH) {
         . += 0x1000;
-        __stack0_bottom = .;    . += 0x10000;  __stack0_top = .;
+        __stack0_bottom = .;    . += 0x40000;  __stack0_top = .;
         . += 0x1000;
-        __stack1_bottom = .;    . += 0x10000;  __stack1_top = .;
+        __stack1_bottom = .;    . += 0x40000;  __stack1_top = .;
         . += 0x1000;
         __fault_stack_bottom = .; . += 0x4000; __fault_stack_top = .;
     }

@@ -18,8 +18,7 @@ static PAGE_TABLES: Shared = Shared(UnsafeCell::new(MaybeUninit::zeroed()));
 pub struct Spaces<const N: usize> {
     pub kernel: usize,
     test: usize,
-    pub nobody: usize, // for threads that do not exist yet
-    pub users: [usize; N],
+    pub users: [usize; N], // one for each thread, also those without a program
 }
 
 /// The memory a user program gets: its image, and perhaps a device.
@@ -102,7 +101,7 @@ fn map_test_pages(t: &mut PageTables, root: usize) -> Result<(), MapError> {
 }
 
 /// Build the tables. Call once, on core 0, before core 1 starts.
-pub fn build<const N: usize>(programs: [Memory; N]) -> Spaces<N> {
+pub fn build<const N: usize, const P: usize>(programs: [Memory; P]) -> Spaces<N> {
     let t = unsafe { &mut *tables() };
     let l = machine::layout();
     let base = root_address(0);
@@ -112,13 +111,14 @@ pub fn build<const N: usize>(programs: [Memory; N]) -> Spaces<N> {
     t.init(base, l.kernel_start, l.kernel_end);
 
     let mut space = || t.new_space().expect("no room for address spaces");
-    let s = Spaces { kernel: space(), test: space(), nobody: space(), users: [(); N].map(|_| space()) };
+    let s = Spaces { kernel: space(), test: space(), users: [(); N].map(|_| space()) };
     let mut built = map_kernel(t, s.kernel).and_then(|_| map_test_pages(t, s.test));
     for (space, memory) in s.users.into_iter().zip(programs) {
         built = built.and_then(|_| map_user(t, space, memory));
+    }
+    for space in s.users {
         built = built.and_then(|_| t.add_window(space));
     }
-    built = built.and_then(|_| t.add_window(s.nobody));
     if built.is_err() {
         panic!("could not build the address spaces");
     }

@@ -50,6 +50,11 @@ somebody else, by rules like those of Rust's borrow checker:
 and of the translations that the cores remember. `theorem_revoke` says that when
 an owner takes something back, no copy is left anywhere.
 
+Programs can start others, on thread slots that the boot table gives them, and
+with pages that they own. Whoever controls a thread can also stop it, and take
+back everything that it had. `theorem_code_is_constant` says that nobody can
+change a page while it can be executed.
+
 `queue/` is verified too: a fast queue between two programs, through live pages.
 Its theorems say that every item arrives, in order, and that neither side sleeps
 through a wake-up, if both use this library. If one side does not, the other may
@@ -66,7 +71,10 @@ its standard library. Each file in `user/src/bin` is one program, and
 
 To add a program, create `user/src/bin/<name>.rs` and add an entry to
 `programs()` in `kernel/src/main.rs`, which says what it may do. Also raise the
-number `PROGRAMS`: the kernel has room for 8. A program that prints needs
+number `PROGRAMS`: the kernel has room for 16. A program that prints needs
 a badge of its own, up to `MAX_BADGE` in `console.rs`. Then use `./run.sh`.
+
+A program that others start is made in another way: add its name to `children` in
+`user/build.sh`. See `parent.rs` and `child.rs`.
 
 `trial/` is the first experiment with Verus, kept for reference.

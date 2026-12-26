@@ -7,7 +7,8 @@
 // Capabilities: 0 sends to the console, 1 sends to the square server,
 // 2 receives its replies, 3 sends to an endpoint where nobody listens,
 // 4 is a page of memory that we own, 5 another one, which is live, 6 is a page
-// that we can only read, 7 sends to victim.rs.
+// that we can only read, 7 sends to victim.rs, 8 controls a thread that has no
+// program. The others are empty.
 
 .macro syscall number
     mov  x7, #\number
@@ -70,7 +71,7 @@
 .text
 .global main
 main:
-    cmp  x20, #32
+    cmp  x20, #33
     b.hi failed
     adr  x0, menu
     add  x0, x0, x20, lsl #2    // each entry is one 4-byte branch
@@ -109,6 +110,7 @@ menu:
     b    take_back              // 30
     b    move_pages             // 31
     b    signals                // 32
+    b    threads                // 33
 
 // --- Attacks
 
@@ -328,11 +330,11 @@ pass_without_rights:
     refused_pass 1              // we may print, but not grant that
     refused_pass 4              // the same for the last slot
     refused_pass 7              // and for the page we can only read
-    refused_pass 9              // these slots do not exist
+    refused_pass 17             // these slots do not exist
     refused_pass -1
     mov  x4, #0
     mov  x0, #2                 // nor can we receive into one like that
-    mov  x6, #9
+    mov  x6, #17
     syscall 3
     expect x0, 3
     mov  x0, #1                 // a proper call. The reply brings nothing
@@ -453,6 +455,56 @@ move_pages:
     map_page 4, 0x200000, 1     // gone
     expect x0, 3
     revoke 4, 1, 3              // for good
+    b    passed
+
+.macro start_thread slot, priority, result
+    mov  x0, #\slot
+    ldr  x1, =0x200000
+    mov  x3, #\priority
+    syscall 14
+    expect x0, \result
+.endm
+.macro take_from_thread into, result
+    mov  x0, #8
+    mov  x1, #0
+    mov  x6, #(\into + 1)
+    syscall 13
+    expect x0, \result
+.endm
+
+threads:
+    start_thread 0, 0, 3        // an endpoint is not a thread
+    start_thread 9, 0, 3        // an empty slot
+    start_thread 8, 2, 3        // it cannot be more important than us
+    mov  x0, #9                 // stop nobody
+    syscall 15
+    expect x0, 3
+    mov  x0, #8                 // move our page to its slot 0
+    mov  x4, #5
+    mov  x5, #8
+    mov  x6, #1
+    syscall 12
+    expect x0, 0
+    map_page 4, 0x200000, 1     // so we no longer have it
+    expect x0, 3
+    mov  x8, #9                 // from here on, for the other thread
+    map_page 0, 0x200000, 5     // to write and execute: never
+    expect x0, 6
+    map_page 0, 0x200000, 1
+    expect x0, 0
+    take_from_thread 4, 6       // it is mapped
+    unmap_page 0, 0
+    take_from_thread 5, 6       // we have a page there, which would be lost
+    take_from_thread 4, 0
+    mov  x8, #0                 // for ourselves again
+    map_page 4, 0x200000, 1
+    expect x0, 0
+    start_thread 8, 0, 0        // it has nothing to execute, so it is stopped
+1:  mov  x0, #8
+    syscall 15
+    cmp  x0, #1                 // still running on the other core?
+    b.eq 1b
+    expect x0, 0
     b    passed
 
 signals:                        // to ourselves: we can use both ends of slot 2
