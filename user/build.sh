@@ -16,9 +16,10 @@ make_image() { # from this folder, the program with this name
     else mv "target/images/$2.new" "target/images/$2"; fi
 }
 # Programs that others start go first: their parents include them.
-children="child"
+children="child sieve"
 for name in $children; do
-    cargo rustc -q --release --bin "$name" --target-dir target/children -- -C link-arg=--defsym=CHILD=1
+    RUSTFLAGS="-C link-arg=-Tchild.ld" \
+        cargo build -q --release --bin "$name" --target-dir target/children
     make_image target/children "$name"
 done
 cargo build -q --release

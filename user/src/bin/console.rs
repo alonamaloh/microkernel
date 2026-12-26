@@ -11,20 +11,20 @@
 #![no_main]
 
 use core::sync::atomic::Ordering::SeqCst;
-use user::{serial_port, stop, LiveView, Page, Receiver, Sender, NEWS, PAGE_SIZE};
+use user::{serial_port, stop, LiveView, Memory, Receiver, Sender, NEWS, PAGE_SIZE};
 
 const CLIENTS: Receiver = Receiver(0);
 const REPLY: Sender = Sender(1); // to whoever wants to use its page
 const MAX_BADGE: usize = 4;
 
 /// The kernel's messages: see kernel/src/log.rs. We print them as client 0.
-const KERNEL_LOG: Page = Page(6);
+const KERNEL_LOG: Memory = Memory::page(6);
 const KERNEL: usize = 0;
 const DEVICE_BIT: u64 = 1 << 63;
 
 /// The page that we lend to a client.
-fn page_for(client: usize) -> Page {
-    Page(1 + client as u64)
+fn page_for(client: usize) -> Memory {
+    Memory::page(1 + client as u64)
 }
 
 /// What a client has sent, but we have not printed yet.

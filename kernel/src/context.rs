@@ -47,13 +47,16 @@ pub struct Regs {
 //     1 + the slot of our capability for another thread, which is not running
 //     SIGNAL     tells whoever receives there that something happened. Never
 //                waits: the endpoint remembers who signalled, but not how often
-//     MAP        makes a page visible in our address space, at the address in x1.
+//     MAP        makes memory visible in our address space, at the address in x1.
 //                x5 is what we expect: 1 if we can write + 2 if it is live,
 //                + 4 to execute it, which excludes the others
 //     UNMAP      undoes that
 //     DROP       gives up a capability that we do not own
 //     REVOKE     takes back all copies of one that we own. With 0 in x5, it
 //                fails if there are any; with 1, they disappear
+//     SPLIT      cuts memory that we own in two: x1 is the size of the first part,
+//                in pages. The rest goes to our empty slot in x6
+//     MERGE      undoes that: x1 is the slot with the part that comes after
 //     These have a capability for a thread in x0. It must not be running,
 //     except for STOP:
 //     GIVE       passes on a capability: see x4, x5 and x6 above
@@ -81,6 +84,8 @@ pub const TAKE: u64 = 13;
 pub const START: u64 = 14;
 pub const STOP: u64 = 15;
 pub const EXIT: u64 = 16;
+pub const SPLIT: u64 = 17;
+pub const MERGE: u64 = 18;
 
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
@@ -118,6 +123,8 @@ pub enum Request {
     Start { thread: u64, pc: u64, argument: u64, priority: u64 },
     Stop { thread: u64 },
     Exit,
+    Split { slot: u64, at: u64, into: Option<u64> },
+    Merge { slot: u64, other: u64 },
     Unknown,
 }
 
@@ -183,6 +190,8 @@ pub open spec fn request(r: Regs) -> Request {
     }
     else if r.x[7] == STOP { Request::Stop { thread: slot } }
     else if r.x[7] == EXIT { Request::Exit }
+    else if r.x[7] == SPLIT { Request::Split { slot, at: msg, into: into(r) } }
+    else if r.x[7] == MERGE { Request::Merge { slot, other: msg } }
     else { Request::Unknown }
 }
 
@@ -269,6 +278,8 @@ impl Context {
         }
         else if self.x[7] == STOP { Request::Stop { thread: slot } }
         else if self.x[7] == EXIT { Request::Exit }
+        else if self.x[7] == SPLIT { Request::Split { slot, at: msg, into } }
+        else if self.x[7] == MERGE { Request::Merge { slot, other: msg } }
         else { Request::Unknown }
     }
 

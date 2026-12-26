@@ -24,7 +24,7 @@ run_once() {
     # two tests about lending also give a page to the victim. It must lose that in test 30.
     stopped=2
     case $number in 30 | 31) stopped=3 ;; esac
-    [ "$number" = 30 ] && ! grep -q 'illegal access to 0x200000' <<<"$output" && stopped=never
+    [ "$number" = 30 ] && ! grep -q 'illegal access to 0x40000000' <<<"$output" && stopped=never
     if [ "$(grep -c 'stops its thread' <<<"$output")" = $stopped ] && grep -q 'powering off' <<<"$output"; then
         case $kind in
             attack) grep -q 'test:' <<<"$output" || ok=yes ;;
@@ -71,5 +71,6 @@ promise 30 "taking back a page works at once, on both cores"
 promise 31 "a page that was moved is gone"
 promise 32 "signals are remembered"
 promise 33 "controlling a thread needs permission"
+promise 34 "dividing memory works"
 promise 20 "acknowledging a device needs a capability"
 TESTS

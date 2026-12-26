@@ -35,10 +35,10 @@ pub const DEVICE_BIT: u64 = 0x8000_0000_0000_0000;
 #[derive(Clone, Copy)]
 pub enum Object {
     Endpoint(usize),
-    /// A page, by its physical address. If it is `live`, some can read it while
-    /// another writes to it. If not, whoever reads it knows that it is not
-    /// changing: see `compatible`.
-    Memory { frame: u64, live: bool },
+    /// So many pages, from this physical address. If they are `live`, some can
+    /// read them while another writes to them. If not, whoever reads them knows
+    /// that they are not changing: see `compatible`.
+    Memory { frame: u64, pages: u64, live: bool },
     /// Control over a thread, and over its address space. Only one capability for
     /// each thread exists: it can move, but not be copied.
     Thread(usize),
@@ -233,14 +233,30 @@ pub open spec fn whom(s: Abs, a: int, target: Option<u64>) -> Option<usize> {
     }
 }
 
+/// Have these two pieces of memory nothing in common?
+pub open spec fn apart(f: u64, p: u64, g: u64, q: u64) -> bool {
+    f + p * 4096 <= g || g + q * 4096 <= f
+}
+
+pub open spec fn size(o: Object) -> int {
+    match o { Object::Memory { pages, .. } => pages as int, _ => 0 }
+}
+
+/// Is this page part of that object?
+pub open spec fn covers(o: Object, frame: u64) -> bool {
+    o matches Object::Memory { frame: f, pages, .. }
+        && f <= frame < f + pages * 4096 && (frame - f) % 4096 == 0
+}
+
 /// THE SHARING RULE. Can these two capabilities exist at the same time? A page
 /// never has more than one writer. And unless it is live, nobody else can read
 /// it while it has one. A thread is controlled by at most one other. (Endpoints
 /// have no such rule: they can have many senders.)
 pub open spec fn compatible(c: Cap, d: Cap) -> bool {
     match (c.object, d.object) {
-        (Object::Memory { frame: f, live }, Object::Memory { frame: g, live: l }) => f == g ==> {
-            &&& live == l
+        (Object::Memory { frame: f, pages: p, live },
+            Object::Memory { frame: g, pages: q, live: l }) => apart(f, p, g, q) || {
+            &&& f == g && p == q && live == l
             &&& !(c.own && d.own)
             &&& !(c.send && d.send)
             &&& live || !(c.send && d.receive) && !(d.send && c.receive)
@@ -511,7 +527,8 @@ pub open spec fn replace_spec(s: Abs, t: int, i: int, new: Option<Cap>) -> Abs {
     Abs {
         caps: s.caps.update(t, s.caps[t].update(i, new)),
         maps: match s.caps[t][i].unwrap().mapped {
-            Some(k) => s.maps.insert(space, s.maps[space].remove(WINDOW + k)),
+            Some(k) => s.maps.insert(space, without_pages(
+                s.maps[space], WINDOW + k, size(s.caps[t][i].unwrap().object))),
             None => s.maps,
         },
         ..s
@@ -530,15 +547,15 @@ pub open spec fn map_spec(
     let n = address as int / 4096;
     match cap_at(s.caps[t], slot) {
         Some(c) => match c.object {
-            Object::Memory { frame, live: l } => {
-                let page = user_page(frame, write, exec);
+            Object::Memory { frame, pages, live: l } => {
                 if !c.receive || c.send != write || l != live || c.mapped is Some
                     || exec && (write || live) {
                     result_spec(s, core, IN_USE)
-                } else if address % 4096 == 0 && WINDOW <= n < WINDOW + WINDOW_PAGES
-                    && allowed(page, s.fixed.kernel_lo, s.fixed.kernel_hi)
-                    && !s.maps[space].contains_key(n) {
-                    result_spec(place_spec(s, t, slot as int, c, n - WINDOW, page), core, OK)
+                } else if address % 4096 == 0 && WINDOW <= n
+                    && n + pages <= WINDOW + WINDOW_PAGES
+                    && (frame + pages * 4096 <= s.fixed.kernel_lo || s.fixed.kernel_hi <= frame)
+                    && is_free(s.maps[space], n, pages as int) {
+                    result_spec(place_spec(s, t, slot as int, c, n - WINDOW, exec), core, OK)
                 } else {
                     result_spec(s, core, CANNOT_MAP)
                 }
@@ -666,7 +683,8 @@ pub open spec fn drain_spec(s: Abs, e: int) -> Abs
 pub open spec fn same_object(a: Object, b: Object) -> bool {
     match (a, b) {
         (Object::Endpoint(e), Object::Endpoint(f)) => e == f,
-        (Object::Memory { frame: f, .. }, Object::Memory { frame: g, .. }) => f == g,
+        (Object::Memory { frame: f, pages: p, .. }, Object::Memory { frame: g, pages: q, .. }) =>
+            !apart(f, p, g, q),
         (Object::Thread(t), Object::Thread(u)) => t == u,
         _ => false,
     }
@@ -693,6 +711,74 @@ pub open spec fn sweep_spec(s: Abs, o: Object, n: int) -> Abs
     }
 }
 pub const ALL_SLOTS: usize = THREADS * SLOTS;
+
+/// Does its holder own this memory, without having lent or mapped it?
+pub open spec fn is_undivided(s: Abs, c: Cap) -> bool {
+    c.own && c.object is Memory && c.send && c.receive && c.mapped is None
+        && !is_lent(s.caps, c.object)
+}
+
+pub open spec fn set_spec(s: Abs, t: int, i: int, new: Option<Cap>) -> Abs {
+    Abs { caps: s.caps.update(t, s.caps[t].update(i, new)), ..s }
+}
+
+/// The two parts of `c`, if the first has `at` pages.
+pub open spec fn parts(c: Cap, at: u64) -> (Cap, Cap) {
+    match c.object {
+        Object::Memory { frame, pages, live } => (
+            Cap { object: Object::Memory { frame, pages: at, live }, ..c },
+            Cap {
+                object: Object::Memory {
+                    frame: (frame + at * 4096) as u64, pages: (pages - at) as u64, live,
+                },
+                ..c
+            },
+        ),
+        _ => (c, c),
+    }
+}
+
+pub open spec fn split_spec(s: Abs, core: int, slot: u64, at: u64, into: Option<usize>) -> Abs {
+    let a = s.current[core].unwrap() as int;
+    match (cap_at(s.caps[a], slot), into) {
+        (Some(c), Some(i)) => if is_undivided(s, c) && 0 < at < size(c.object)
+            && s.caps[a][i as int] is None {
+            let (first, rest) = parts(c, at);
+            result_spec(set_spec(set_spec(
+                s, a, slot as int, Some(first)), a, i as int, Some(rest)), core, OK)
+        } else {
+            result_spec(s, core, IN_USE)
+        },
+        _ => result_spec(s, core, NO_CAPABILITY),
+    }
+}
+
+/// Can `d` be added to the end of `c`? Returns the capability for both.
+pub open spec fn joined(c: Cap, d: Cap) -> Option<Cap> {
+    match (c.object, d.object) {
+        (Object::Memory { frame: f, pages: p, live }, Object::Memory { pages: q, .. }) =>
+            if p + q <= u64::MAX && parts(Cap {
+                object: Object::Memory { frame: f, pages: (p + q) as u64, live }, ..c
+            }, p) == (c, d) {
+                Some(Cap { object: Object::Memory { frame: f, pages: (p + q) as u64, live }, ..c })
+            } else { None },
+        _ => None,
+    }
+}
+
+pub open spec fn merge_spec(s: Abs, core: int, slot: u64, other: u64) -> Abs {
+    let a = s.current[core].unwrap() as int;
+    match (cap_at(s.caps[a], slot), cap_at(s.caps[a], other)) {
+        (Some(c), Some(d)) => if slot != other && is_undivided(s, c) && is_undivided(s, d)
+            && joined(c, d) is Some {
+            result_spec(set_spec(set_spec(
+                s, a, other as int, None), a, slot as int, joined(c, d)), core, OK)
+        } else {
+            result_spec(s, core, IN_USE)
+        },
+        _ => result_spec(s, core, NO_CAPABILITY),
+    }
+}
 
 /// The owner has the page to itself again.
 pub open spec fn restored(c: Cap) -> Cap {
@@ -791,6 +877,11 @@ pub open spec fn syscall_spec(s: Abs, core: int) -> Abs {
             None => result_spec(s, core, NO_CAPABILITY),
         },
         Request::Exit => end_spec(s, core, State::Inactive),
+        Request::Split { slot, at, into } => match into_spec(into) {
+            Some(into) => split_spec(s, core, slot, at, into),
+            None => result_spec(s, core, NO_CAPABILITY),
+        },
+        Request::Merge { slot, other } => merge_spec(s, core, slot, other),
         Request::Revoke { slot, force } => revoke_spec(s, core, slot, force),
         Request::Unknown => result_spec(s, core, BAD_CALL),
     }
@@ -989,7 +1080,9 @@ pub open spec fn cap_ok(c: Cap) -> bool {
     &&& c.object matches Object::Endpoint(e) ==> e < ENDPOINTS && c.mapped is None
     &&& c.object matches Object::Thread(t) ==> t < THREADS && c.mapped is None
     &&& c.object is Memory ==> (c.send ==> c.receive) && (!c.own ==> c.receive)
-    &&& c.mapped matches Some(k) ==> k < WINDOW_PAGES && c.receive
+    &&& c.object matches Object::Memory { frame, pages, .. } ==>
+            frame % 4096 == 0 && 0 < pages && frame + pages * 4096 <= 0x1_0000_0000_0000
+    &&& c.mapped matches Some(k) ==> k + size(c.object) <= WINDOW_PAGES && c.receive
     &&& c.badge != NEWS_BADGE
 }
 
@@ -1003,6 +1096,11 @@ pub open spec fn may_send(caps: Seq<Option<Cap>>, e: usize, badge: u64) -> bool 
 pub open spec fn may_receive(caps: Seq<Option<Cap>>, e: usize) -> bool {
     exists|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some
         && caps[i].unwrap().object == Object::Endpoint(e) && caps[i].unwrap().receive
+}
+
+/// Is the size of this object possible?
+pub open spec fn object_ok(o: Object) -> bool {
+    o matches Object::Memory { frame, pages, .. } ==> frame + pages * 4096 <= 0x1_0000_0000_0000
 }
 
 /// Do these capabilities allow controlling thread `t`?
@@ -1038,10 +1136,34 @@ pub open spec fn weaker(c: Cap, d: Cap) -> bool {
     &&& c.mapped is None
 }
 
-/// Do these capabilities allow passing on `c`?
-pub open spec fn may_give(caps: Seq<Option<Cap>>, c: Cap) -> bool {
-    exists|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some
-        && caps[i].unwrap().grant && weaker(c, full(caps[i].unwrap()))
+/// The part of `c` that is about one page. For other objects, all of it.
+pub open spec fn unit_at(c: Cap, frame: u64) -> Cap {
+    match c.object {
+        Object::Memory { live, .. } =>
+            Cap { object: Object::Memory { frame, pages: 1, live }, ..full(c) },
+        _ => full(c),
+    }
+}
+
+/// Is `u` such a part? A capability is worth exactly as much as all of these. So
+/// splitting and merging memory makes no difference.
+pub open spec fn unit_of(u: Cap, c: Cap) -> bool {
+    match c.object {
+        Object::Memory { .. } => u.object is Memory && covers(c.object, u.object->Memory_frame)
+            && u == unit_at(c, u.object->Memory_frame),
+        _ => u == full(c),
+    }
+}
+
+pub open spec fn has_unit(caps: Seq<Option<Cap>>, u: Cap) -> bool {
+    exists|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some && unit_of(u, caps[i].unwrap())
+}
+
+/// Do these capabilities allow passing on `u`, which is about one page if it is
+/// about memory?
+pub open spec fn may_give(caps: Seq<Option<Cap>>, u: Cap) -> bool {
+    exists|i: int, d: Cap| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some
+        && caps[i].unwrap().grant && #[trigger] unit_of(d, caps[i].unwrap()) && weaker(u, d)
 }
 
 pub open spec fn slot_ok(into: Option<usize>) -> bool {
@@ -1059,7 +1181,15 @@ pub open spec fn memory_ok(
 /// Can these two be in different slots, of threads in these address spaces?
 pub open spec fn coexist(c: Option<Cap>, x: usize, d: Option<Cap>, y: usize) -> bool {
     c is Some && d is Some ==> compatible(c.unwrap(), d.unwrap())
-        && (x == y && c.unwrap().mapped is Some ==> c.unwrap().mapped != d.unwrap().mapped)
+        && (x == y ==> places_apart(c.unwrap(), d.unwrap()))
+}
+
+/// Do these not claim the same place in a window?
+pub open spec fn places_apart(c: Cap, d: Cap) -> bool {
+    match (c.mapped, d.mapped) {
+        (Some(k), Some(l)) => k + size(c.object) <= l || l + size(d.object) <= k,
+        _ => true,
+    }
 }
 
 #[verifier::opaque]
@@ -1097,7 +1227,12 @@ pub closed spec fn is_backed(
 pub open spec fn backs(
     caps: Seq<Seq<Option<Cap>>>, spaces: Seq<usize>, space: usize, k: int, u: int, i: int) -> bool {
     0 <= u < THREADS && 0 <= i < SLOTS && spaces[u] == space && caps[u][i] is Some
-        && caps[u][i].unwrap().mapped == Some(k as usize)
+        && is_at(caps[u][i].unwrap(), k)
+}
+
+/// Is `c` mapped in such a way that it includes place `k`?
+pub open spec fn is_at(c: Cap, k: int) -> bool {
+    c.mapped matches Some(m) && m <= k < m + size(c.object)
 }
 
 /// The slot that explains why something is mapped at place `k`.
@@ -1146,12 +1281,39 @@ proof fn lemma_backed(s: Abs, s2: Abs)
 
 pub open spec fn window_page(k: int) -> int { WINDOW + k }
 
-/// Is the page that `c` says is mapped really there, with the same rights?
+/// Is the memory that `c` says is mapped really there, with the same rights?
 pub open spec fn shown(c: Cap, space: Map<int, Mapping>) -> bool {
-    let n = window_page(c.mapped.unwrap() as int);
-    c.object matches Object::Memory { frame, live }
-        && space.contains_key(n) && space[n] == user_page(frame, c.send, space[n].perms.exec)
-        && (space[n].perms.exec ==> !c.send && !live)
+    c.object is Memory && forall|k: int| is_at(c, k) ==>
+        #[trigger] space.contains_key(window_page(k)) && page_ok(c, k, space[window_page(k)])
+}
+
+/// Is this the right page for place `k`?
+pub open spec fn page_ok(c: Cap, k: int, page: Mapping) -> bool {
+    &&& page == user_page(frame_at(c, k), c.send, page.perms.exec)
+    &&& page.perms.exec ==> !c.send && !c.object->Memory_live
+}
+
+/// The page of `c` that is at place `k`.
+pub open spec fn frame_at(c: Cap, k: int) -> u64 {
+    (c.object->Memory_frame + (k - c.mapped.unwrap()) * 4096) as u64
+}
+
+/// It really is one of its pages.
+proof fn lemma_frame_at(c: Cap, k: int)
+    requires cap_ok(c), is_at(c, k), c.object is Memory,
+    ensures covers(c.object, frame_at(c, k)),
+{
+    let (f, m) = (c.object->Memory_frame, c.mapped.unwrap());
+    let q = c.object->Memory_pages;
+    assert(f + (k - m) * 4096 + 4096 <= f + q * 4096);
+    assert((f + (k - m) * 4096 - f) % 4096 == 0);
+}
+
+/// Two objects with a page in common are not apart.
+proof fn lemma_common_page(o: Object, p: Object, frame: u64)
+    requires covers(o, frame), covers(p, frame),
+    ensures same_object(o, p), same_object(p, o),
+{
 }
 
 /// Is a thread in this state waiting on endpoint `e`?
@@ -1425,7 +1587,7 @@ pub open spec fn is_quiet(r: Request) -> bool {
     match r {
         Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. }
         | Request::Give { .. } | Request::Take { .. } | Request::Start { .. }
-        | Request::Stop { .. } => true,
+        | Request::Stop { .. } | Request::Split { .. } | Request::Merge { .. } => true,
         _ => false,
     }
 }
@@ -1461,11 +1623,11 @@ pub open spec fn no_gain(before: Option<Cap>, now: Option<Cap>) -> bool {
     now is Some ==> before is Some && full(now.unwrap()) == full(before.unwrap())
 }
 
-/// AUTHORITY SPREADS ONLY WITH PERMISSION. After a system call, every slot of
-/// every thread is no better than it was, or holds something that its owner was
-/// allowed to pass on. Address spaces never change. Priorities change only for
+/// AUTHORITY SPREADS ONLY WITH PERMISSION. Whatever a thread has after a system
+/// call (`u`: any page, or anything else), it had before, or somebody was allowed
+/// to pass that on. Address spaces never change. Priorities change only for
 /// threads that the caller controls, and never exceed its own.
-pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: int)
+pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: int, u: Cap)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < THREADS, 0 <= i < SLOTS,
     ensures ({
@@ -1475,13 +1637,14 @@ pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: in
                 let a = s.current[core].unwrap() as int;
                 may_control(s.caps[a], t as usize) && after.priorities[t] <= s.priorities[a]
             }
-        &&& no_gain(s.caps[t][i], after.caps[t][i])
-                || may_be_given(s, t, full(after.caps[t][i].unwrap()))
+        &&& after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
+                has_unit(s.caps[t], u) || may_be_given(s, t, u)
     }),
 {
     let a = s.current[core].unwrap() as int;
     let after = syscall_spec(s, core);
     assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    lemma_same_unit(s.caps[t], i, after.caps[t][i], u);
     match request(s.regs[a]) {
         Request::Send { slot, pass, .. } => {
             lemma_isolation_send(s, core, slot);
@@ -1490,7 +1653,7 @@ pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: in
                 if after.caps != s.caps {
                     assert(may_receive(s.caps[b], e));
                     assert(can_pass(s, a, b));
-                    lemma_gift(s, a, pass, b, s.states[b]->BlockedReceiving_into, t, i);
+                    lemma_gift(s, a, pass, b, s.states[b]->BlockedReceiving_into, t, i, u);
                 }
             }
         }
@@ -1501,7 +1664,7 @@ pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: in
                 if after.caps != s.caps {
                     assert(may_receive(s.caps[b], e));
                     assert(can_pass(s, a, b));
-                    lemma_gift(s, a, pass, b, s.states[b]->BlockedReceiving_into, t, i);
+                    lemma_gift(s, a, pass, b, s.states[b]->BlockedReceiving_into, t, i, u);
                 }
             }
         }
@@ -1516,7 +1679,7 @@ pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: in
                     let badge = s.states[b]->BlockedSending_badge;
                     assert(may_send(s.caps[b], e, badge) && may_receive(s.caps[a], e));
                     assert(can_pass(s, b, a));
-                    lemma_gift(s, b, s.states[b]->BlockedSending_pass, a, into, t, i);
+                    lemma_gift(s, b, s.states[b]->BlockedSending_pass, a, into, t, i, u);
                 }
             }
         }
@@ -1525,13 +1688,13 @@ pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: in
                 let _ = lemma_revoke(s, core, slot, c);
             }
         }
-        r if is_quiet(r) => { lemma_quiet_authority(s, core, t, i); }
+        r if is_quiet(r) => { lemma_quiet_authority(s, core, t, i, u); }
         Request::Exit => { lemma_rights(s.caps[a], LAST_WORDS as u64); }
         _ => {}
     }
 }
 
-proof fn lemma_quiet_authority(s: Abs, core: int, t: int, i: int)
+proof fn lemma_quiet_authority(s: Abs, core: int, t: int, i: int, u: Cap)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < THREADS, 0 <= i < SLOTS,
         is_quiet(request(s.regs[s.current[core].unwrap() as int])),
@@ -1542,55 +1705,145 @@ proof fn lemma_quiet_authority(s: Abs, core: int, t: int, i: int)
                 let a = s.current[core].unwrap() as int;
                 may_control(s.caps[a], t as usize) && after.priorities[t] <= s.priorities[a]
             }
-        &&& no_gain(s.caps[t][i], after.caps[t][i])
-                || may_be_given(s, t, full(after.caps[t][i].unwrap()))
+        &&& after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
+                has_unit(s.caps[t], u) || may_be_given(s, t, u)
     }),
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    lemma_same_unit(s.caps[t], i, syscall_spec(s, core).caps[t][i], u);
     match request(s.regs[a]) {
-        Request::Give { thread, pass, into } => {
-            lemma_whom(s, a, Some(thread));
-            if let (Some(u), Some(into)) = (whom(s, a, Some(thread)), into_spec(into)) {
-                assert(can_pass(s, a, u as int));
-                lemma_gift(s, a, pass, u as int, into, t, i);
-            }
-        }
-        Request::Take { thread, slot, into } => {
-            lemma_whom(s, a, Some(thread));
-            if let (Some(u), Some(into)) = (whom(s, a, Some(thread)), into_spec(into)) {
-                assert(can_pass(s, u as int, a));
-                lemma_gift(s, u as int, whole(slot), a, into, t, i);
-            }
+        Request::Give { .. } | Request::Take { .. } => {
+            lemma_hand_over_authority(s, core, t, i, u);
         }
         Request::Start { thread, .. } => { lemma_whom(s, a, Some(thread)); }
         Request::Map { target, .. } => { lemma_whom(s, a, target); }
         Request::Unmap { target, .. } => { lemma_whom(s, a, target); }
         Request::Drop { target, .. } => { lemma_whom(s, a, target); }
         Request::Stop { thread } => { lemma_rights(s.caps[a], thread); }
+        Request::Split { .. } | Request::Merge { .. } => { lemma_cut_authority(s, core, t, i, u); }
         _ => {}
     }
 }
 
+/// Handing over something between a thread and whoever controls it.
+proof fn lemma_hand_over_authority(s: Abs, core: int, t: int, i: int, u: Cap)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < THREADS, 0 <= i < SLOTS,
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Give { .. } | Request::Take { .. } => true,
+            _ => false,
+        },
+    ensures ({
+        let after = syscall_spec(s, core);
+        after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
+            has_unit(s.caps[t], u) || may_be_given(s, t, u)
+    }),
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    lemma_same_unit(s.caps[t], i, syscall_spec(s, core).caps[t][i], u);
+    match request(s.regs[a]) {
+        Request::Give { thread, pass, into } => {
+            lemma_whom(s, a, Some(thread));
+            if let (Some(w), Some(into)) = (whom(s, a, Some(thread)), into_spec(into)) {
+                assert(can_pass(s, a, w as int));
+                lemma_gift(s, a, pass, w as int, into, t, i, u);
+            }
+        }
+        Request::Take { thread, slot, into } => {
+            lemma_whom(s, a, Some(thread));
+            if let (Some(w), Some(into)) = (whom(s, a, Some(thread)), into_spec(into)) {
+                assert(can_pass(s, w as int, a));
+                lemma_gift(s, w as int, whole(slot), a, into, t, i, u);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Dividing memory differently creates no authority.
+proof fn lemma_cut_authority(s: Abs, core: int, t: int, i: int, u: Cap)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < THREADS, 0 <= i < SLOTS,
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Split { .. } | Request::Merge { .. } => true,
+            _ => false,
+        },
+    ensures ({
+        let after = syscall_spec(s, core);
+        after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
+            has_unit(s.caps[t], u)
+    }),
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    lemma_same_unit(s.caps[t], i, syscall_spec(s, core).caps[t][i], u);
+    match request(s.regs[a]) {
+        Request::Split { slot, at, .. } => {
+            if let Some(c) = cap_at(s.caps[a], slot) {
+                assert(s.caps[a][slot as int] == Some(c));
+                if 0 < at < size(c.object) { lemma_parts(c, at, u); }
+            }
+        }
+        Request::Merge { slot, other } => {
+            if let (Some(c), Some(d)) = (cap_at(s.caps[a], slot), cap_at(s.caps[a], other)) {
+                assert(s.caps[a][slot as int] == Some(c) && s.caps[a][other as int] == Some(d));
+                if let Some(e) = joined(c, d) { lemma_parts(e, size(c.object) as u64, u); }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A slot that has not gained anything.
+proof fn lemma_same_unit(caps: Seq<Option<Cap>>, i: int, now: Option<Cap>, u: Cap)
+    requires 0 <= i < SLOTS,
+    ensures now is Some && no_gain(caps[i], now) && unit_of(u, now.unwrap()) ==>
+        has_unit(caps, u),
+{
+    if now is Some && no_gain(caps[i], now) && unit_of(u, now.unwrap()) {
+        let (c, d) = (caps[i].unwrap(), now.unwrap());
+        assert(full(c).object == c.object && full(d).object == d.object);
+        assert(unit_of(u, c));
+    }
+}
+
+/// Every page of `c` is in exactly one of its parts.
+proof fn lemma_parts(c: Cap, at: u64, u: Cap)
+    requires object_ok(c.object), 0 < at < size(c.object),
+    ensures
+        unit_of(u, parts(c, at).0) || unit_of(u, parts(c, at).1) <==> unit_of(u, c),
+        cap_ok(c) && c.mapped is None ==> cap_ok(parts(c, at).0) && cap_ok(parts(c, at).1),
+{
+}
+
 /// What a transfer from `x` to `y` does to any slot.
 proof fn lemma_gift(
-    s: Abs, x: int, pass: Option<Pass>, y: int, into: Option<usize>, t: int, i: int)
+    s: Abs, x: int, pass: Option<Pass>, y: int, into: Option<usize>, t: int, i: int,
+    u: Cap)
     requires
         s.inv(), 0 <= x < THREADS, 0 <= y < THREADS, x != y, slot_ok(into),
         can_pass(s, x, y),
         0 <= t < THREADS, 0 <= i < SLOTS,
     ensures ({
         let after = transfer_spec(s, x, y, moved(s.caps, x, pass, y, into));
-        no_gain(s.caps[t][i], after.caps[t][i])
-            || may_be_given(s, t, full(after.caps[t][i].unwrap()))
+        after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
+            has_unit(s.caps[t], u) || may_be_given(s, t, u)
     }),
 {
     assert(caps_ok(s.caps[x]) && caps_ok(s.caps[y]));
+    lemma_same_unit(s.caps[t], i,
+        transfer_spec(s, x, y, moved(s.caps, x, pass, y, into)).caps[t][i], u);
     if let Some(m) = moved(s.caps, x, pass, y, into) {
         let c = s.caps[x][m.from as int].unwrap();
         lemma_share(c, pass.unwrap());
-        assert(may_give(s.caps[x], full(m.new)));
-        if t == y { assert(may_be_given(s, y, full(m.new))); }
+        if t == y && i == m.to && unit_of(u, m.new) {
+            let d = if u.object is Memory { unit_at(c, u.object->Memory_frame) } else { full(c) };
+            assert(unit_of(d, c) && weaker(u, d));
+            assert(may_give(s.caps[x], u));
+            assert(may_be_given(s, y, u));
+        }
     }
 }
 
@@ -1631,6 +1884,51 @@ pub proof fn theorem_memory_needs_capabilities(s: Abs, core: int, r: int, n: int
     assert(caps_ok(s.caps[a]));
     assert(s.maps.contains_key(s.spaces[a] as int));
     match request(s.regs[a]) {
+        Request::Map { .. } => { lemma_map_needs_capability(s, core, r, n); }
+        Request::Unmap { target, slot } => {
+            lemma_whom(s, a, target);
+            if let Some(t) = whom(s, a, target) {
+                assert(s.maps.contains_key(s.spaces[t as int] as int));
+                assert(caps_ok(s.caps[t as int]));
+                if cap_at(s.caps[t as int], slot) is Some {
+                    lemma_removed(s, t as int, slot as int);
+                }
+            }
+        }
+        Request::Drop { target, slot } => {
+            lemma_whom(s, a, target);
+            if let Some(t) = whom(s, a, target) {
+                assert(s.maps.contains_key(s.spaces[t as int] as int));
+                assert(caps_ok(s.caps[t as int]));
+                if cap_at(s.caps[t as int], slot) is Some {
+                    lemma_removed(s, t as int, slot as int);
+                }
+            }
+        }
+        Request::Revoke { slot, .. } => {
+            if let Some(c) = cap_at(s.caps[a], slot) { let _ = lemma_revoke(s, core, slot, c); }
+        }
+        _ => {}
+    }
+}
+
+proof fn lemma_map_needs_capability(s: Abs, core: int, r: int, n: int)
+    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        request(s.regs[s.current[core].unwrap() as int]) is Map,
+    ensures ({
+        let a = s.current[core].unwrap() as int;
+        let (before, after) = (s.maps[r], syscall_spec(s, core).maps[r]);
+        &&& syscall_spec(s, core).maps.dom() =~= s.maps.dom()
+        &&& after.contains_key(n) ==> {
+            ||| before.contains_key(n) && after[n] == before[n]
+            ||| new_page_ok(s, a, r, after[n])
+        }
+    }),
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]));
+    assert(s.maps.contains_key(s.spaces[a] as int));
+    match request(s.regs[a]) {
         Request::Map { target, slot, .. } => {
             lemma_whom(s, a, target);
             if let Some(t) = whom(s, a, target) {
@@ -1638,6 +1936,14 @@ pub proof fn theorem_memory_needs_capabilities(s: Abs, core: int, r: int, n: int
                 assert(caps_ok(s.caps[t as int]));
                 if let Some(c) = cap_at(s.caps[t as int], slot) {
                     assert(s.caps[t as int][slot as int] == Some(c));
+                    if syscall_spec(s, core).maps != s.maps {
+                        let k = request(s.regs[a])->Map_address as int / 4096 - WINDOW;
+                        let exec = request(s.regs[a])->Map_exec;
+                        lemma_placed(s, t as int, slot as int, c, k, exec);
+                        let c2 = Cap { mapped: Some(k as usize), ..c };
+                        assert(n == window_page(n - WINDOW));
+                        if is_at(c2, n - WINDOW) { lemma_frame_at(c2, n - WINDOW); }
+                    }
                 }
                 if syscall_spec(s, core).maps != s.maps && r == s.spaces[t as int] {
                     let page = syscall_spec(s, core).maps[r][n];
@@ -1649,21 +1955,6 @@ pub proof fn theorem_memory_needs_capabilities(s: Abs, core: int, r: int, n: int
                 }
             }
         }
-        Request::Unmap { target, .. } => {
-            lemma_whom(s, a, target);
-            if let Some(t) = whom(s, a, target) {
-                assert(s.maps.contains_key(s.spaces[t as int] as int));
-            }
-        }
-        Request::Drop { target, .. } => {
-            lemma_whom(s, a, target);
-            if let Some(t) = whom(s, a, target) {
-                assert(s.maps.contains_key(s.spaces[t as int] as int));
-            }
-        }
-        Request::Revoke { slot, .. } => {
-            if let Some(c) = cap_at(s.caps[a], slot) { let _ = lemma_revoke(s, core, slot, c); }
-        }
         _ => {}
     }
 }
@@ -1673,18 +1964,14 @@ pub open spec fn new_page_ok(s: Abs, a: int, r: int, page: Mapping) -> bool {
             && r == #[trigger] s.spaces[x]
             && may_access(s.caps[x], page.frame, page.perms.write)
     &&& page == user_page(page.frame, page.perms.write, page.perms.exec)
-    &&& allowed(page, s.fixed.kernel_lo, s.fixed.kernel_hi)
+    &&& page.frame + 4096 <= s.fixed.kernel_lo || s.fixed.kernel_hi <= page.frame
 }
 
 /// Do these capabilities allow using this page, also for writing if `write`?
 pub open spec fn may_access(caps: Seq<Option<Cap>>, frame: u64, write: bool) -> bool {
     exists|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some
-        && is_page(caps[i].unwrap().object, frame) && caps[i].unwrap().receive
+        && covers(caps[i].unwrap().object, frame) && caps[i].unwrap().receive
         && (write ==> caps[i].unwrap().send)
-}
-
-pub open spec fn is_page(o: Object, frame: u64) -> bool {
-    o matches Object::Memory { frame: f, .. } && f == frame
 }
 
 /// ONE WRITER. If the same page of memory is in the windows of two address
@@ -1705,10 +1992,19 @@ pub proof fn theorem_one_writer(s: Abs, t: int, k: int, u: int, j: int)
 {
     let (x, i) = find_backing(s, t, k);
     let (y, l) = find_backing(s, u, j);
-    assert(coexist(s.caps[x][i], s.spaces[x], s.caps[y][l], s.spaces[y])) by {
-        reveal(all_compatible);
+    let (c, d) = (s.caps[x][i].unwrap(), s.caps[y][l].unwrap());
+    assert(caps_ok(s.caps[x]) && caps_ok(s.caps[y]));
+    lemma_frame_at(c, k);
+    lemma_frame_at(d, j);
+    lemma_common_page(c.object, d.object, frame_at(c, k));
+    if x != y || i != l {
+        assert(coexist(s.caps[x][i], s.spaces[x], s.caps[y][l], s.spaces[y])) by {
+            reveal(all_compatible);
+        }
+    } else {
+        // The same page cannot be twice in one piece of memory.
+        assert(k == j);
     }
-    assert(compatible(s.caps[x][i].unwrap(), s.caps[y][l].unwrap()));
 }
 
 /// CODE IS CONSTANT. While a page in a window can be executed, nobody can write
@@ -1725,6 +2021,11 @@ pub proof fn theorem_code_is_constant(s: Abs, t: int, k: int, u: int, j: int)
 {
     let (x, i) = find_backing(s, t, k);
     let (y, l) = find_backing(s, u, j);
+    let (c, d) = (s.caps[x][i].unwrap(), s.caps[y][l].unwrap());
+    assert(caps_ok(s.caps[x]) && caps_ok(s.caps[y]));
+    lemma_frame_at(c, k);
+    lemma_frame_at(d, j);
+    lemma_common_page(c.object, d.object, frame_at(c, k));
     if x != y || i != l {
         assert(caps_ok(s.caps[x]) && caps_ok(s.caps[y]));
         assert(coexist(s.caps[x][i], s.spaces[x], s.caps[y][l], s.spaces[y])) by {
@@ -1736,7 +2037,7 @@ pub proof fn theorem_code_is_constant(s: Abs, t: int, k: int, u: int, j: int)
 /// Is this a live page?
 pub open spec fn is_live(s: Abs, frame: u64) -> bool {
     exists|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS && (#[trigger] s.caps[t][i]) is Some
-        && s.caps[t][i].unwrap().object == (Object::Memory { frame, live: true })
+        && covers(s.caps[t][i].unwrap().object, frame) && s.caps[t][i].unwrap().object->Memory_live
 }
 
 /// Does thread `t` have anything to do with `o`?
@@ -1767,11 +2068,14 @@ pub proof fn theorem_revoke(s: Abs, core: int, o: Object)
         &&& forall|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS ==>
                 !#[trigger] is_copy(after.caps, t, i, o)
         &&& o matches Object::Endpoint(e) ==> after.endpoints[e as int].waiting.len() == 0
-        &&& o matches Object::Memory { frame, .. } ==> may_access(after.caps[a], frame, true)
-                && forall|t: int, k: int| 0 <= t < THREADS && 0 <= k < WINDOW_PAGES
+        &&& o is Memory ==> {
+            &&& forall|frame: u64| #[trigger] covers(o, frame) ==>
+                    may_access(after.caps[a], frame, true)
+            &&& forall|t: int, k: int| 0 <= t < THREADS && 0 <= k < WINDOW_PAGES
                     && s.spaces[t] != s.spaces[a]
                     && #[trigger] after.maps[s.spaces[t] as int].contains_key(window_page(k)) ==>
-                        after.maps[s.spaces[t] as int][window_page(k)].frame != frame
+                        !covers(o, after.maps[s.spaces[t] as int][window_page(k)].frame)
+        }
     }),
 {
     let a = s.current[core].unwrap() as int;
@@ -1781,13 +2085,20 @@ pub proof fn theorem_revoke(s: Abs, core: int, o: Object)
     let c = cap_at(s.caps[a], slot).unwrap();
     let _ = lemma_revoke(s, core, slot, c);
     assert(after.caps[a][slot as int] == Some(restored(c)));
-    if let Object::Memory { frame, .. } = o {
+    if o is Memory {
+        assert forall|frame: u64| #[trigger] covers(o, frame) implies
+            may_access(after.caps[a], frame, true) by {
+            assert(after.caps[a][slot as int] is Some);
+        }
         assert forall|t: int, k: int| 0 <= t < THREADS && 0 <= k < WINDOW_PAGES
             && s.spaces[t] != s.spaces[a]
             && #[trigger] after.maps[s.spaces[t] as int].contains_key(window_page(k)) implies
-                after.maps[s.spaces[t] as int][window_page(k)].frame != frame by {
+                !covers(o, after.maps[s.spaces[t] as int][window_page(k)].frame) by {
             let (u, i) = find_backing(after, t, k);
             let d = after.caps[u][i].unwrap();
+            assert(caps_ok(after.caps[u]));
+            lemma_frame_at(d, k);
+            if covers(o, frame_at(d, k)) { lemma_common_page(o, d.object, frame_at(d, k)); }
             assert(!is_copy(after.caps, u, i, o));
             reveal(all_compatible);
             assert(coexist(after.caps[u][i], after.spaces[u],
@@ -2743,13 +3054,13 @@ impl Kernel {
 
     /// Can thread `t` have these capabilities, given what the others have?
     fn does_fit(&self, t: usize, caps: &Caps) -> (ok: bool)
-        requires self.inv(), t < THREADS,
+        requires self.inv(), t < THREADS, caps_ok(caps@),
         ensures ok == fits(self@.caps, t as int, caps@),
     {
         let mut i: usize = 0;
         while i < SLOTS
             invariant
-                self.inv(), t < THREADS, i <= SLOTS,
+                self.inv(), t < THREADS, i <= SLOTS, caps_ok(caps@),
                 forall|l: int| 0 <= l < i ==> #[trigger] fits_one(self@.caps, t as int, caps@, l),
             decreases SLOTS - i,
         {
@@ -2761,7 +3072,7 @@ impl Kernel {
                 let mut n: usize = 0;
                 while n < ALL_SLOTS
                     invariant
-                        self.inv(), t < THREADS, i < SLOTS, n <= ALL_SLOTS,
+                        self.inv(), t < THREADS, i < SLOTS, n <= ALL_SLOTS, caps_ok(caps@),
                         caps@[i as int] == Some(c), c.mapped is None,
                         forall|u: int, j: int| 0 <= u < THREADS && 0 <= j < SLOTS
                             && u * SLOTS + j < n ==>
@@ -2772,6 +3083,7 @@ impl Kernel {
                     let other = if u == t { caps[j] } else { self.threads[u].caps[j] };
                     assert(other == (if u == t { caps@ } else { self@.caps[u as int] })[j as int]);
                     if let Some(d) = other {
+                        assert(caps_ok(self@.caps[u as int]) && cap_ok(d));
                         if !(u == t && i == j) && !are_compatible(&c, &d) {
                             assert(!fits_two(self@.caps, t as int, caps@, i as int, u as int,
                                 j as int));
@@ -2937,6 +3249,11 @@ impl Kernel {
                 None => self.finish(core, NO_CAPABILITY),
             },
             Request::Exit => self.end(core, State::Inactive),
+            Request::Split { slot, at, into } => match check_slot(into) {
+                Some(into) => self.split(core, slot, at, into),
+                None => self.finish(core, NO_CAPABILITY),
+            },
+            Request::Merge { slot, other } => self.merge(core, slot, other),
             Request::Revoke { slot, force } => self.revoke(core, slot, force),
             Request::Unknown => self.finish(core, BAD_CALL),
         }
@@ -3125,8 +3442,9 @@ impl Kernel {
                 old(self)@, core as int, t as int, slot, address, write, live, exec),
     {
         let Some(c) = self.lookup(t, slot) else { return self.finish(core, NO_CAPABILITY); };
-        let (frame, is_live) = match c.object {
-            Object::Memory { frame, live } => (frame, live),
+        assert(caps_ok(self@.caps[t as int]) && self@.caps[t as int][slot as int] == Some(c));
+        let (frame, pages, is_live) = match c.object {
+            Object::Memory { frame, pages, live } => (frame, pages, live),
             _ => return self.finish(core, NO_CAPABILITY),
         };
         if !c.receive || c.send != write || is_live != live || c.mapped.is_some()
@@ -3139,22 +3457,21 @@ impl Kernel {
             assert(self@.spaces[t as int] == space);
         }
         let n = address / 4096;
-        let sensible = address % 4096 == 0 && WINDOW <= n && n < WINDOW + WINDOW_PAGES
-            && frame % 4096 == 0 && frame < 0x1_0000_0000_0000
-            && (frame + 4096 <= self.tables.kernel_lo || self.tables.kernel_hi <= frame);
+        let sensible = address % 4096 == 0 && WINDOW <= n && pages <= WINDOW_PAGES
+            && n <= WINDOW + WINDOW_PAGES - pages
+            && (frame + pages * 4096 <= self.tables.kernel_lo || self.tables.kernel_hi <= frame);
         if !sensible { return self.finish(core, CANNOT_MAP); }
-        let page = Mapping { frame, perms: Perms { user: true, write, exec, device: false } };
         let k = (n - WINDOW) as usize;
-        if !self.tables.map_in_window(space, k, page) {
+        if !self.tables.map_range(space, k, pages as usize, frame, write, exec) {
             assert(self.threads@ == old(self).threads@);
             assert(self@ =~= old(self)@);
             return self.finish(core, CANNOT_MAP);
         }
         set_cap(&mut self.threads, t, slot as usize, Some(Cap { mapped: Some(k), ..c }));
         proof {
-            let s2 = place_spec(old(self)@, t as int, slot as int, c, k as int, page);
+            let s2 = place_spec(old(self)@, t as int, slot as int, c, k as int, exec);
             assert(self@ =~= s2);
-            lemma_place_inv(old(self)@, t as int, slot as int, c, k as int, page);
+            lemma_place_inv(old(self)@, t as int, slot as int, c, k as int, exec);
         }
         self.finish(core, OK);
     }
@@ -3175,7 +3492,9 @@ impl Kernel {
             reveal(tables_ok);
             assert(self@.spaces[t as int] == space);
         }
-        if let Some(k) = c.mapped { self.tables.unmap_in_window(space, k); }
+        if let (Some(k), Object::Memory { pages, .. }) = (c.mapped, c.object) {
+            self.tables.unmap_range(space, k, pages as usize);
+        }
         set_cap(&mut self.threads, t, i, new);
         assert(self@ =~= replace_spec(old(self)@, t as int, i as int, new));
         proof { lemma_replace_inv(old(self)@, t as int, i as int, new); }
@@ -3205,6 +3524,69 @@ impl Kernel {
         if c.own { return self.finish(core, IN_USE); }
         self.finish(core, OK);
         self.replace(t, slot as usize, None);
+    }
+
+    /// Is this memory that its holder owns, and has neither lent nor mapped?
+    fn is_undivided(&self, c: &Cap) -> (b: bool)
+        requires self.inv(), cap_ok(*c),
+        ensures b == is_undivided(self@, *c),
+    {
+        let is_memory = matches!(c.object, Object::Memory { .. });
+        c.own && is_memory && c.send && c.receive && c.mapped.is_none() && !self.is_lent(c.object)
+    }
+
+    fn split(&mut self, core: usize, slot: u64, at: u64, into: Option<usize>)
+        requires
+            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, slot_ok(into),
+        ensures
+            final(self).inv(), final(self)@ == split_spec(old(self)@, core as int, slot, at, into),
+    {
+        let a = self.current[core].unwrap();
+        assert(caps_ok(self@.caps[a as int]));
+        let (Some(c), Some(i)) = (self.lookup(a, slot), into) else {
+            return self.finish(core, NO_CAPABILITY);
+        };
+        assert(self@.caps[a as int][slot as int] == Some(c));
+        assert(self@.caps[a as int] == self.threads@[a as int].caps@);
+        let Object::Memory { frame, pages, live } = c.object else {
+            return self.finish(core, IN_USE);
+        };
+        if !(self.is_undivided(&c) && 0 < at && at < pages && self.threads[a].caps[i].is_none()) {
+            return self.finish(core, IN_USE);
+        }
+        let first = Cap { object: Object::Memory { frame, pages: at, live }, ..c };
+        let object = Object::Memory { frame: frame + at * 4096, pages: pages - at, live };
+        let rest = Cap { object, ..c };
+        proof { lemma_split_inv(self@, a as int, slot as int, c, at, i as int); }
+        set_cap(&mut self.threads, a, slot as usize, Some(first));
+        set_cap(&mut self.threads, a, i, Some(rest));
+        assert(self@ =~= set_spec(set_spec(old(self)@, a as int, slot as int, Some(first)),
+            a as int, i as int, Some(rest)));
+        self.finish(core, OK);
+    }
+
+    fn merge(&mut self, core: usize, slot: u64, other: u64)
+        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        ensures
+            final(self).inv(), final(self)@ == merge_spec(old(self)@, core as int, slot, other),
+    {
+        let a = self.current[core].unwrap();
+        assert(caps_ok(self@.caps[a as int]));
+        let (Some(c), Some(d)) = (self.lookup(a, slot), self.lookup(a, other)) else {
+            return self.finish(core, NO_CAPABILITY);
+        };
+        assert(self@.caps[a as int][slot as int] == Some(c));
+        assert(self@.caps[a as int][other as int] == Some(d));
+        let e = join(&c, &d);
+        if slot == other || !self.is_undivided(&c) || !self.is_undivided(&d) || e.is_none() {
+            return self.finish(core, IN_USE);
+        }
+        proof { lemma_merge_inv(self@, a as int, slot as int, c, other as int, d); }
+        set_cap(&mut self.threads, a, other as usize, None);
+        set_cap(&mut self.threads, a, slot as usize, e);
+        assert(self@ =~= set_spec(set_spec(old(self)@, a as int, other as int, None),
+            a as int, slot as int, e));
+        self.finish(core, OK);
     }
 
     fn revoke(&mut self, core: usize, slot: u64, force: bool)
@@ -3242,13 +3624,13 @@ impl Kernel {
     }
 
     fn is_lent(&self, o: Object) -> (b: bool)
-        requires self.inv(),
+        requires self.inv(), object_ok(o),
         ensures b == is_lent(self@.caps, o),
     {
         let mut n: usize = 0;
         while n < ALL_SLOTS
             invariant
-                self.inv(), n <= ALL_SLOTS,
+                self.inv(), n <= ALL_SLOTS, object_ok(o),
                 forall|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS && t * SLOTS + i < n ==>
                     !#[trigger] is_copy(self@.caps, t, i, o),
             decreases ALL_SLOTS - n,
@@ -3260,9 +3642,10 @@ impl Kernel {
     }
 
     fn has_copy(&self, t: usize, i: usize, o: Object) -> (b: bool)
-        requires self.inv(), t < THREADS, i < SLOTS,
+        requires self.inv(), t < THREADS, i < SLOTS, object_ok(o),
         ensures b == is_copy(self@.caps, t as int, i as int, o),
     {
+        assert(caps_ok(self@.caps[t as int]));
         assert(self@.caps[t as int] == self.threads@[t as int].caps@);
         match self.threads[t].caps[i] {
             Some(c) => !c.own && is_same_object(c.object, o),
@@ -3272,7 +3655,7 @@ impl Kernel {
 
     /// Remove all copies of capabilities for `o`.
     fn sweep(&mut self, o: Object)
-        requires old(self).inv(), nobody_waits_for(old(self)@, o),
+        requires old(self).inv(), nobody_waits_for(old(self)@, o), object_ok(o),
         ensures
             final(self).inv(),
             final(self)@ == sweep_spec(old(self)@, o, ALL_SLOTS as int),
@@ -3281,6 +3664,7 @@ impl Kernel {
         while n < ALL_SLOTS
             invariant
                 self.inv(), n <= ALL_SLOTS, nobody_waits_for(old(self)@, o), old(self)@.inv(),
+                object_ok(o),
                 self@ == sweep_spec(old(self)@, o, n as int),
             decreases ALL_SLOTS - n,
         {
@@ -3675,23 +4059,62 @@ impl Kernel {
     }
 }
 
+fn are_apart(f: u64, p: u64, g: u64, q: u64) -> (r: bool)
+    requires f + p * 4096 <= 0x1_0000_0000_0000, g + q * 4096 <= 0x1_0000_0000_0000,
+    ensures r == apart(f, p, g, q),
+{
+    f + p * 4096 <= g || g + q * 4096 <= f
+}
+
+/// The capability for both, if the second follows the first.
+fn join(c: &Cap, d: &Cap) -> (r: Option<Cap>)
+    requires cap_ok(*c), cap_ok(*d),
+    ensures r == joined(*c, *d),
+{
+    let Object::Memory { frame: f, pages: p, live } = c.object else { return None; };
+    let Object::Memory { frame: g, pages: q, live: l } = d.object else { return None; };
+    let fits = f + p * 4096 == g && live == l && c.send == d.send && c.receive == d.receive
+        && c.grant == d.grant && c.own == d.own && c.badge == d.badge
+        && c.mapped.is_none() && d.mapped.is_none();
+    if fits {
+        Some(Cap { object: Object::Memory { frame: f, pages: p + q, live }, ..*c })
+    } else {
+        // Both would have to be mapped at the same place.
+        assert(joined(*c, *d) is Some ==> c.mapped == d.mapped);
+        if f + p * 4096 == g && live == l && c.send == d.send && c.receive == d.receive
+            && c.grant == d.grant && c.own == d.own && c.badge == d.badge {
+            match (c.mapped, d.mapped) {
+                (Some(k), Some(m)) if k == m => return Some(Cap {
+                    object: Object::Memory { frame: f, pages: p + q, live }, ..*c
+                }),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 fn is_same_object(a: Object, b: Object) -> (r: bool)
+    requires object_ok(a), object_ok(b),
     ensures r == same_object(a, b),
 {
     match (a, b) {
         (Object::Endpoint(e), Object::Endpoint(f)) => e == f,
-        (Object::Memory { frame: f, .. }, Object::Memory { frame: g, .. }) => f == g,
+        (Object::Memory { frame: f, pages: p, .. }, Object::Memory { frame: g, pages: q, .. }) =>
+            !are_apart(f, p, g, q),
         (Object::Thread(t), Object::Thread(u)) => t == u,
         _ => false,
     }
 }
 
 fn are_compatible(c: &Cap, d: &Cap) -> (r: bool)
+    requires cap_ok(*c), cap_ok(*d),
     ensures r == compatible(*c, *d),
 {
     match (c.object, d.object) {
-        (Object::Memory { frame: f, live }, Object::Memory { frame: g, live: l }) => f != g || {
-            live == l && !(c.own && d.own) && !(c.send && d.send)
+        (Object::Memory { frame: f, pages: p, live },
+            Object::Memory { frame: g, pages: q, live: l }) => are_apart(f, p, g, q) || {
+            f == g && p == q && live == l && !(c.own && d.own) && !(c.send && d.send)
                 && (live || !(c.send && d.receive) && !(d.send && c.receive))
         },
         (Object::Thread(t), Object::Thread(u)) => t != u,
@@ -4044,6 +4467,8 @@ proof fn lemma_replace_memory(s: Abs, t: int, i: int, new: Option<Cap>)
 {
     let s2 = replace_spec(s, t, i, new);
     let c = s.caps[t][i].unwrap();
+    lemma_removed(s, t, i);
+    assert(s2.maps == replace_spec(s, t, i, None).maps);
     assert(caps_ok(s.caps[t]));
     assert(s.maps.contains_key(s.spaces[t] as int));
     assert forall|u: int, j: int| 0 <= u < THREADS && 0 <= j < SLOTS && !(u == t && j == i)
@@ -4053,8 +4478,38 @@ proof fn lemma_replace_memory(s: Abs, t: int, i: int, new: Option<Cap>)
     }
     assert(s2.caps[t][i] == new);
     lemma_one_changed(s, s2, t, i);
-    assert(all_shown(s2.caps, s2.spaces, s2.maps)) by { reveal(all_shown); }
+    assert(all_shown(s2.caps, s2.spaces, s2.maps)) by {
+        reveal(all_shown);
+        assert forall|u: int, j: int| 0 <= u < THREADS && 0 <= j < SLOTS
+            && (#[trigger] s2.caps[u][j]) is Some && s2.caps[u][j].unwrap().mapped is Some implies
+                shown(s2.caps[u][j].unwrap(), s2.maps[s2.spaces[u] as int]) by {
+            assert(!(u == t && j == i));
+            let d = s.caps[u][j].unwrap();
+            assert(shown(d, s.maps[s.spaces[u] as int]));
+            assert(s2.caps[u][j] == s.caps[u][j]);
+            if s.spaces[u] == s.spaces[t] {
+                assert(places_apart(c, d));
+                assert forall|l: int| is_at(d, l) implies !is_at(c, l) by {}
+            }
+            lemma_still_shown(d, s.maps[s.spaces[u] as int], s2.maps[s.spaces[u] as int]);
+        }
+    }
     lemma_backed(s, s2);
+}
+
+/// `c` still shows what it should if its pages have not changed.
+proof fn lemma_still_shown(c: Cap, before: Map<int, Mapping>, after: Map<int, Mapping>)
+    requires
+        shown(c, before),
+        forall|l: int| is_at(c, l) && #[trigger] before.contains_key(window_page(l)) ==>
+            after.contains_key(window_page(l))
+                && after[window_page(l)] == before[window_page(l)],
+    ensures shown(c, after),
+{
+    assert forall|l: int| is_at(c, l) implies
+        #[trigger] after.contains_key(window_page(l)) && page_ok(c, l, after[window_page(l)]) by {
+        assert(before.contains_key(window_page(l)));
+    }
 }
 
 /// Changing one slot is fine if it stays compatible with the others.
@@ -4083,27 +4538,80 @@ proof fn lemma_one_changed(s: Abs, s2: Abs, t: int, i: int)
     }
 }
 
-/// `s` after page `page` was mapped at place `k`, with capability `c`.
-pub open spec fn place_spec(s: Abs, t: int, i: int, c: Cap, k: int, page: Mapping) -> Abs {
+/// `s` after the memory of `c` was mapped at place `k`.
+pub open spec fn place_spec(s: Abs, t: int, i: int, c: Cap, k: int, exec: bool) -> Abs {
     let space = s.spaces[t] as int;
     Abs {
-        maps: s.maps.insert(space, s.maps[space].insert(WINDOW + k, page)),
+        maps: s.maps.insert(space, with_pages(s.maps[space], WINDOW + k, size(c.object),
+            c.object->Memory_frame, c.send, exec)),
         caps: s.caps.update(t, s.caps[t].update(i, Some(Cap { mapped: Some(k as usize), ..c }))),
         ..s
     }
 }
 
-proof fn lemma_place_inv(s: Abs, t: int, i: int, c: Cap, k: int, page: Mapping)
+/// What is in the address space then.
+proof fn lemma_placed(s: Abs, t: int, i: int, c: Cap, k: int, exec: bool)
+    requires
+        s.inv(), 0 <= t < THREADS, c.object is Memory, 0 <= k,
+        k + size(c.object) <= WINDOW_PAGES,
+        is_free(s.maps[s.spaces[t] as int], WINDOW + k, size(c.object)),
+    ensures ({
+        let space = s.maps[s.spaces[t] as int];
+        let after = place_spec(s, t, i, c, k, exec).maps[s.spaces[t] as int];
+        let c2 = Cap { mapped: Some(k as usize), ..c };
+        &&& forall|l: int| #[trigger] after.contains_key(window_page(l))
+                <==> space.contains_key(window_page(l)) || is_at(c2, l)
+        &&& forall|l: int| is_at(c2, l) ==> !space.contains_key(window_page(l))
+                && #[trigger] after[window_page(l)] == user_page(frame_at(c2, l), c.send, exec)
+        &&& forall|l: int| space.contains_key(window_page(l)) ==>
+                #[trigger] after[window_page(l)] == space[window_page(l)]
+        &&& forall|p: int| !(WINDOW <= p < WINDOW + WINDOW_PAGES) ==>
+                #[trigger] after.contains_key(p) == space.contains_key(p)
+        &&& forall|p: int| space.contains_key(p) ==> #[trigger] after[p] == space[p]
+    }),
+{
+    let space = s.maps[s.spaces[t] as int];
+    let c2 = Cap { mapped: Some(k as usize), ..c };
+    lemma_with_pages(space, WINDOW + k, size(c.object), c.object->Memory_frame, c.send, exec);
+    assert forall|l: int| #[trigger] is_at(c2, l) implies
+        !space.contains_key(window_page(l)) by {
+        assert(WINDOW + k <= window_page(l) < WINDOW + k + size(c.object));
+    }
+}
+
+/// What is in the address space after a slot has been replaced.
+proof fn lemma_removed(s: Abs, t: int, i: int)
+    requires s.inv(), 0 <= t < THREADS, 0 <= i < SLOTS, s.caps[t][i] is Some,
+    ensures ({
+        let space = s.maps[s.spaces[t] as int];
+        let c = s.caps[t][i].unwrap();
+        let after = replace_spec(s, t, i, None).maps[s.spaces[t] as int];
+        &&& forall|l: int| #[trigger] after.contains_key(window_page(l))
+                <==> space.contains_key(window_page(l)) && !is_at(c, l)
+        &&& forall|p: int| #[trigger] after.contains_key(p) ==>
+                space.contains_key(p) && after[p] == space[p]
+        &&& forall|new: Option<Cap>|
+                (#[trigger] replace_spec(s, t, i, new)).maps == replace_spec(s, t, i, None).maps
+    }),
+{
+    let space = s.maps[s.spaces[t] as int];
+    let c = s.caps[t][i].unwrap();
+    assert(caps_ok(s.caps[t]));
+    if let Some(k) = c.mapped { lemma_without_pages(space, WINDOW + k, size(c.object)); }
+}
+
+proof fn lemma_place_inv(s: Abs, t: int, i: int, c: Cap, k: int, exec: bool)
     requires
         s.inv(), 0 <= t < THREADS, 0 <= i < SLOTS, s.caps[t][i] == Some(c), c.receive,
-        c.object is Memory, c.mapped is None, 0 <= k < WINDOW_PAGES,
-        page == user_page(c.object->Memory_frame, c.send, page.perms.exec),
-        page.perms.exec ==> !c.send && !c.object->Memory_live,
-        !s.maps[s.spaces[t] as int].contains_key(WINDOW + k),
-    ensures place_spec(s, t, i, c, k, page).inv(),
+        c.object is Memory, c.mapped is None, 0 <= k, k + size(c.object) <= WINDOW_PAGES,
+        exec ==> !c.send && !c.object->Memory_live,
+        is_free(s.maps[s.spaces[t] as int], WINDOW + k, size(c.object)),
+    ensures place_spec(s, t, i, c, k, exec).inv(),
 {
-    let s2 = place_spec(s, t, i, c, k, page);
-    let new = Some(Cap { mapped: Some(k as usize), ..c });
+    let s2 = place_spec(s, t, i, c, k, exec);
+    let c2 = Cap { mapped: Some(k as usize), ..c };
+    let new = Some(c2);
+    lemma_placed(s, t, i, c, k, exec);
     assert(caps_ok(s.caps[t]));
     assert(s.maps.contains_key(s.spaces[t] as int));
     assert forall|u: int| 0 <= u < THREADS implies caps_ok(#[trigger] s2.caps[u]) by {
@@ -4122,17 +4630,170 @@ proof fn lemma_place_inv(s: Abs, t: int, i: int, c: Cap, k: int, page: Mapping)
     assert forall|u: int, j: int| 0 <= u < THREADS && 0 <= j < SLOTS && !(u == t && j == i)
         implies #[trigger] s2.caps[u][j] == s.caps[u][j]
             && coexist(new, s.spaces[t], s.caps[u][j], s.spaces[u]) by {
-        reveal(all_compatible);
-        reveal(all_shown);
-        assert(coexist(s.caps[t][i], s.spaces[t], s.caps[u][j], s.spaces[u]));
+        lemma_place_free(s, t, i, c, k, u, j);
     }
     lemma_one_changed(s, s2, t, i);
-    assert(all_shown(s2.caps, s2.spaces, s2.maps)) by { reveal(all_shown); }
-    assert(backs(s2.caps, s2.spaces, s.spaces[t], k, t, i));
+    assert(all_shown(s2.caps, s2.spaces, s2.maps)) by {
+        reveal(all_shown);
+        assert forall|u: int, j: int| 0 <= u < THREADS && 0 <= j < SLOTS
+            && (#[trigger] s2.caps[u][j]) is Some && s2.caps[u][j].unwrap().mapped is Some implies
+                shown(s2.caps[u][j].unwrap(), s2.maps[s2.spaces[u] as int]) by {
+            let after = s2.maps[s.spaces[u] as int];
+            if u == t && j == i {
+                assert forall|l: int| is_at(c2, l) implies
+                    #[trigger] after.contains_key(window_page(l))
+                        && page_ok(c2, l, after[window_page(l)]) by {
+                    assert(after[window_page(l)] == user_page(frame_at(c2, l), c.send, exec));
+                }
+            } else {
+                assert(s2.caps[u][j] == s.caps[u][j]);
+                lemma_still_shown(s.caps[u][j].unwrap(), s.maps[s.spaces[u] as int], after);
+            }
+        }
+    }
+    assert forall|u: int, l: int| 0 <= u < THREADS && 0 <= l < WINDOW_PAGES
+        && #[trigger] s2.maps[s.spaces[u] as int].contains_key(window_page(l)) implies
+            s.maps[s.spaces[u] as int].contains_key(window_page(l))
+            || is_backed(s2.caps, s2.spaces, s.spaces[u], l) by {
+        if !s.maps[s.spaces[u] as int].contains_key(window_page(l)) {
+            assert(backs(s2.caps, s2.spaces, s.spaces[u], l, t, i));
+        }
+    }
     lemma_backed(s, s2);
     assert forall|u: int| 0 <= u < THREADS && u != t implies
         #[trigger] s2.caps[u] == s.caps[u] by {}
     lemma_caps_inv(s, s2);
+}
+
+/// If the pages at a place are free, then no other capability is mapped there.
+proof fn lemma_place_free(s: Abs, t: int, i: int, c: Cap, k: int, u: int, j: int)
+    requires
+        s.inv(), 0 <= t < THREADS, 0 <= i < SLOTS, s.caps[t][i] == Some(c), c.mapped is None,
+        c.object is Memory, 0 <= k, k + size(c.object) <= WINDOW_PAGES,
+        is_free(s.maps[s.spaces[t] as int], WINDOW + k, size(c.object)),
+        0 <= u < THREADS, 0 <= j < SLOTS, !(u == t && j == i),
+    ensures coexist(Some(Cap { mapped: Some(k as usize), ..c }), s.spaces[t],
+        s.caps[u][j], s.spaces[u]),
+{
+    assert(coexist(s.caps[t][i], s.spaces[t], s.caps[u][j], s.spaces[u])) by {
+        reveal(all_compatible);
+    }
+    if s.caps[u][j] is Some && s.spaces[u] == s.spaces[t] {
+        let d = s.caps[u][j].unwrap();
+        assert(caps_ok(s.caps[u]) && caps_ok(s.caps[t]));
+        if let Some(l) = d.mapped {
+            assert(shown(d, s.maps[s.spaces[u] as int])) by { reveal(all_shown); }
+            if !(k + size(c.object) <= l || l + size(d.object) <= k) {
+                let p = if k < l { l as int } else { k };
+                assert(is_at(d, p));
+                assert(s.maps[s.spaces[u] as int].contains_key(window_page(p)));
+            }
+        }
+    }
+}
+
+/// Changing one slot that has nothing to do with endpoints or mappings.
+proof fn lemma_set_inv(s: Abs, t: int, i: int, new: Option<Cap>)
+    requires
+        s.inv(), 0 <= t < THREADS, 0 <= i < SLOTS,
+        s.caps[t][i] is Some ==> s.caps[t][i].unwrap().mapped is None
+            && !(s.caps[t][i].unwrap().object is Endpoint),
+        new is Some ==> new.unwrap().mapped is None && !(new.unwrap().object is Endpoint)
+            && cap_ok(new.unwrap()),
+        forall|u: int, j: int| 0 <= u < THREADS && 0 <= j < SLOTS && !(u == t && j == i) ==>
+            coexist(new, s.spaces[t], #[trigger] s.caps[u][j], s.spaces[u]),
+    ensures set_spec(s, t, i, new).inv(),
+{
+    let s2 = set_spec(s, t, i, new);
+    assert(caps_ok(s.caps[t]));
+    assert forall|u: int| 0 <= u < THREADS implies caps_ok(#[trigger] s2.caps[u]) by {
+        assert(caps_ok(s.caps[u]));
+    }
+    match s.states[t] {
+        State::BlockedSending { endpoint, .. } => {
+            lemma_same_rights(s.caps[t], i, new, endpoint);
+        }
+        State::BlockedReceiving { endpoint, .. } => {
+            lemma_same_rights(s.caps[t], i, new, endpoint);
+        }
+        _ => {}
+    }
+    assert forall|u: int, j: int| 0 <= u < THREADS && 0 <= j < SLOTS && !(u == t && j == i)
+        implies #[trigger] s2.caps[u][j] == s.caps[u][j] by {}
+    assert(s2.caps[t][i] == new);
+    lemma_one_changed(s, s2, t, i);
+    assert(all_shown(s2.caps, s2.spaces, s2.maps)) by { reveal(all_shown); }
+    lemma_backed(s, s2);
+    assert forall|u: int| 0 <= u < THREADS && u != t implies
+        #[trigger] s2.caps[u] == s.caps[u] by {}
+    lemma_caps_inv(s, s2);
+}
+
+/// Whoever has undivided memory has it alone.
+proof fn lemma_alone(s: Abs, t: int, i: int, c: Cap, u: int, j: int)
+    requires
+        s.inv(), 0 <= t < THREADS, 0 <= i < SLOTS, s.caps[t][i] == Some(c), is_undivided(s, c),
+        0 <= u < THREADS, 0 <= j < SLOTS, !(u == t && j == i), s.caps[u][j] is Some,
+    ensures
+        !same_object(s.caps[u][j].unwrap().object, c.object),
+        cap_ok(s.caps[u][j].unwrap()), cap_ok(c),
+{
+    assert(caps_ok(s.caps[u]) && caps_ok(s.caps[t]));
+    assert(coexist(s.caps[t][i], s.spaces[t], s.caps[u][j], s.spaces[u])) by {
+        reveal(all_compatible);
+    }
+    assert(!is_copy(s.caps, u, j, c.object));
+}
+
+proof fn lemma_split_inv(s: Abs, t: int, i: int, c: Cap, at: u64, j: int)
+    requires
+        s.inv(), 0 <= t < THREADS, 0 <= i < SLOTS, 0 <= j < SLOTS, i != j,
+        s.caps[t][i] == Some(c), s.caps[t][j] is None,
+        is_undivided(s, c), 0 < at < size(c.object),
+    ensures
+        set_spec(set_spec(s, t, i, Some(parts(c, at).0)), t, j, Some(parts(c, at).1)).inv(),
+{
+    let (first, rest) = parts(c, at);
+    assert(caps_ok(s.caps[t]));
+    lemma_parts(c, at, first);
+    assert forall|u: int, l: int| 0 <= u < THREADS && 0 <= l < SLOTS && !(u == t && l == i)
+        implies coexist(Some(first), s.spaces[t], #[trigger] s.caps[u][l], s.spaces[u]) by {
+        if s.caps[u][l] is Some { lemma_alone(s, t, i, c, u, l); }
+    }
+    lemma_set_inv(s, t, i, Some(first));
+    let s1 = set_spec(s, t, i, Some(first));
+    assert forall|u: int, l: int| 0 <= u < THREADS && 0 <= l < SLOTS && !(u == t && l == j)
+        implies coexist(Some(rest), s1.spaces[t], #[trigger] s1.caps[u][l], s1.spaces[u]) by {
+        if !(u == t && l == i) {
+            assert(s1.caps[u][l] == s.caps[u][l]);
+            if s.caps[u][l] is Some { lemma_alone(s, t, i, c, u, l); }
+        }
+    }
+    lemma_set_inv(s1, t, j, Some(rest));
+}
+
+proof fn lemma_merge_inv(s: Abs, t: int, i: int, c: Cap, j: int, d: Cap)
+    requires
+        s.inv(), 0 <= t < THREADS, 0 <= i < SLOTS, 0 <= j < SLOTS, i != j,
+        s.caps[t][i] == Some(c), s.caps[t][j] == Some(d),
+        is_undivided(s, c), is_undivided(s, d), joined(c, d) is Some,
+    ensures set_spec(set_spec(s, t, j, None), t, i, joined(c, d)).inv(),
+{
+    let e = joined(c, d).unwrap();
+    assert(caps_ok(s.caps[t]) && cap_ok(c) && cap_ok(d));
+    lemma_set_inv(s, t, j, None);
+    let s1 = set_spec(s, t, j, None);
+    assert forall|u: int, l: int| 0 <= u < THREADS && 0 <= l < SLOTS && !(u == t && l == i)
+        implies coexist(Some(e), s1.spaces[t], #[trigger] s1.caps[u][l], s1.spaces[u]) by {
+        if !(u == t && l == j) {
+            assert(s1.caps[u][l] == s.caps[u][l]);
+            if s.caps[u][l] is Some {
+                lemma_alone(s, t, i, c, u, l);
+                lemma_alone(s, t, j, d, u, l);
+            }
+        }
+    }
+    lemma_set_inv(s1, t, i, Some(e));
 }
 
 pub open spec fn restore_spec(s: Abs, t: int, i: int, c: Cap) -> Abs {
@@ -4216,6 +4877,7 @@ proof fn lemma_sweep(s: Abs, o: Object, n: int)
         assert(before.maps.contains_key(before.spaces[t] as int));
         assert(caps_ok(before.caps[t]) && caps_ok(s.caps[t]));
         if is_copy(before.caps, t, i, o) {
+            lemma_removed(before, t, i);
             assert(may_replace(before, t, i, None)) by {
                 assert(!is_wait_with(before, t, i));
             }
@@ -4779,11 +5441,12 @@ proof fn lemma_map_inv(s: Abs, core: int, t: int, slot: u64, address: u64, write
     lemma_result_inv(s, core, CANNOT_MAP);
     if let Some(c) = cap_at(s.caps[t], slot) {
         let s2 = map_spec(s, core, t, slot, address, write, live, exec);
-        if s2.maps != s.maps {
+        assert(caps_ok(s.caps[t]) && s.caps[t][slot as int] == Some(c));
+        if s2 != result_spec(s, core, NO_CAPABILITY) && s2 != result_spec(s, core, IN_USE)
+            && s2 != result_spec(s, core, CANNOT_MAP) {
             let k = address as int / 4096 - WINDOW;
-            let page = user_page(c.object->Memory_frame, write, exec);
-            lemma_place_inv(s, t, slot as int, c, k, page);
-            lemma_result_inv(place_spec(s, t, slot as int, c, k, page), core, OK);
+            lemma_place_inv(s, t, slot as int, c, k, exec);
+            lemma_result_inv(place_spec(s, t, slot as int, c, k, exec), core, OK);
         }
     }
 }
@@ -4848,7 +5511,7 @@ proof fn lemma_thread_call_inv(s: Abs, core: int)
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Give { .. } | Request::Take { .. } | Request::Start { .. }
-            | Request::Stop { .. } => true,
+            | Request::Stop { .. } | Request::Split { .. } | Request::Merge { .. } => true,
             _ => false,
         },
     ensures syscall_spec(s, core).inv(),
@@ -4893,6 +5556,27 @@ proof fn lemma_thread_call_inv(s: Abs, core: int)
                 } else {
                     lemma_unqueue_inv(s, t);
                     lemma_result_inv(unqueue_spec(s, t), core, OK);
+                }
+            }
+        }
+        Request::Split { slot, at, into } => {
+            if let (Some(c), Some(Some(i))) = (cap_at(s.caps[a], slot), into_spec(into)) {
+                assert(s.caps[a][slot as int] == Some(c));
+                if is_undivided(s, c) && 0 < at < size(c.object) && s.caps[a][i as int] is None {
+                    lemma_split_inv(s, a, slot as int, c, at, i as int);
+                    lemma_result_inv(set_spec(set_spec(s, a, slot as int, Some(parts(c, at).0)),
+                        a, i as int, Some(parts(c, at).1)), core, OK);
+                }
+            }
+        }
+        Request::Merge { slot, other } => {
+            if let (Some(c), Some(d)) = (cap_at(s.caps[a], slot), cap_at(s.caps[a], other)) {
+                assert(s.caps[a][slot as int] == Some(c) && s.caps[a][other as int] == Some(d));
+                if slot != other && is_undivided(s, c) && is_undivided(s, d)
+                    && joined(c, d) is Some {
+                    lemma_merge_inv(s, a, slot as int, c, other as int, d);
+                    lemma_result_inv(set_spec(set_spec(s, a, other as int, None),
+                        a, slot as int, joined(c, d)), core, OK);
                 }
             }
         }
@@ -4942,7 +5626,9 @@ proof fn lemma_syscall_inv(s: Abs, core: int)
         Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. }
         | Request::Revoke { .. } => { lemma_memory_call_inv(s, core); }
         Request::Give { .. } | Request::Take { .. } | Request::Start { .. }
-        | Request::Stop { .. } => { lemma_thread_call_inv(s, core); }
+        | Request::Stop { .. } | Request::Split { .. } | Request::Merge { .. } => {
+            lemma_thread_call_inv(s, core);
+        }
         Request::Exit => { lemma_end_inv(s, core, State::Inactive); }
         Request::Yield => { lemma_preempt_inv(result_spec(s, core, OK), core); }
         Request::Acknowledge { .. } => {}

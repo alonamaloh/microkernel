@@ -9,6 +9,8 @@
 //!   6. Proofs     supporting lemmas
 
 use vstd::prelude::*;
+#[allow(unused_imports)] // only proofs use it
+use vstd::set_lib::*;
 
 verus! {
 
@@ -45,15 +47,67 @@ pub open spec fn allowed(m: Mapping, lo: int, hi: int) -> bool {
     &&& m.perms.user ==> m.frame + 4096 <= lo || hi <= m.frame
 }
 
-/// The part of each address space where its programs can map pages at run time,
-/// as page numbers. Its tables exist from the start, so mapping never needs
-/// memory for new ones.
-pub const WINDOW: u64 = 512;
-pub const WINDOW_PAGES: u64 = 512;
+/// The part of each address space where its programs can map memory at run time,
+/// as page numbers: the second gigabyte. All its tables exist from the start, so
+/// mapping never needs memory for new ones. (They take 2 MB for each space.)
+pub const WINDOW: u64 = 0x4_0000;
+pub const WINDOW_PAGES: u64 = 0x4_0000;
 
 /// A page of ordinary memory, for user programs.
 pub open spec fn user_page(frame: u64, write: bool, exec: bool) -> Mapping {
     Mapping { frame, perms: Perms { user: true, write, exec, device: false } }
+}
+
+/// An address space after `count` pages were mapped from page number `n`, to
+/// memory that starts at `frame`.
+pub open spec fn with_pages(space: Map<int, Mapping>, n: int, count: int, frame: u64,
+    write: bool, exec: bool) -> Map<int, Mapping> {
+    Map::new(
+        space.dom().union(set_int_range(n, n + count)),
+        |p: int| if n <= p < n + count {
+            user_page((frame + (p - n) * 4096) as u64, write, exec)
+        } else { space[p] },
+    )
+}
+
+/// An address space without `count` pages from page number `n`.
+pub open spec fn without_pages(space: Map<int, Mapping>, n: int, count: int)
+    -> Map<int, Mapping> {
+    Map::new(space.dom().difference(set_int_range(n, n + count)), |p: int| space[p])
+}
+
+/// What these two mean.
+pub proof fn lemma_with_pages(space: Map<int, Mapping>, n: int, count: int, frame: u64,
+    write: bool, exec: bool)
+    requires count >= 0,
+    ensures ({
+        let after = with_pages(space, n, count, frame, write, exec);
+        &&& forall|p: int| #[trigger] after.contains_key(p)
+                <==> space.contains_key(p) || n <= p < n + count
+        &&& forall|p: int| n <= p < n + count ==> #[trigger] after[p]
+                == user_page((frame + (p - n) * 4096) as u64, write, exec)
+        &&& forall|p: int| space.contains_key(p) && !(n <= p < n + count) ==>
+                #[trigger] after[p] == space[p]
+    }),
+{
+    lemma_int_range(n, n + count);
+}
+
+pub proof fn lemma_without_pages(space: Map<int, Mapping>, n: int, count: int)
+    requires count >= 0,
+    ensures ({
+        let after = without_pages(space, n, count);
+        &&& forall|p: int| #[trigger] after.contains_key(p)
+                <==> space.contains_key(p) && !(n <= p < n + count)
+        &&& forall|p: int| after.contains_key(p) ==> #[trigger] after[p] == space[p]
+    }),
+{
+    lemma_int_range(n, n + count);
+}
+
+/// Is none of these pages in use?
+pub open spec fn is_free(space: Map<int, Mapping>, n: int, count: int) -> bool {
+    forall|p: int| n <= p < n + count ==> !#[trigger] space.contains_key(p)
 }
 
 /// Everything that was mapped still is, in the same way.
@@ -152,7 +206,8 @@ pub open spec fn rights_of(p: Perms) -> Rights {
 
 // ------------------------------------------------------------- 3. Builder
 
-pub const TABLES: usize = 128;
+/// Enough for 16 address spaces with a full window, and for the kernel's own.
+pub const TABLES: usize = 8448;
 
 /// Proof-only: which part of which address space a table describes.
 pub ghost struct Place {
@@ -228,9 +283,14 @@ impl PageTables {
         }
     }
 
+    /// Do the first `n` last-level tables for the window exist?
+    pub open spec fn window_until(self, r: int, n: int) -> bool {
+        forall|j: int| 0 <= j < n ==> #[trigger] self.entry(self.kid(r, 1), j) != 0
+    }
+
     /// Do the tables for the window exist?
     pub open spec fn has_window(self, r: int) -> bool {
-        self.is_root(r) && self.entry(r, 0) != 0 && self.entry(self.kid(r, 0), 1) != 0
+        self.is_root(r) && self.entry(r, 1) != 0 && self.window_until(r, 512)
     }
 
     pub open spec fn wf_basic(self) -> bool {
@@ -457,6 +517,10 @@ impl PageTables {
             assert forall|s: int| old(self).has_window(s) implies
                 #[trigger] self.has_window(s) by {
                 assert(self.places@[s] == old(self).places@[s]);
+                assert forall|j: int| 0 <= j < 512 implies
+                    #[trigger] self.entry(self.kid(s, 1), j) != 0 by {
+                    assert(old(self).entry(old(self).kid(s, 1), j) != 0);
+                }
             }
         }
         Some(r)
@@ -538,17 +602,36 @@ impl PageTables {
             forall|s: int| old(self).is_root(s) ==> #[trigger] final(self).is_root(s),
     {
         proof { self.lemma_root_place(root as int); }
-        let t2 = self.child(root, 0);
-        let ghost middle = *self;
-        proof { middle.lemma_extends_windows(*old(self)); }
+        let t2 = self.child(root, 1);
+        proof { self.lemma_extends_windows(*old(self)); }
         let Some(t2) = t2 else { return Err(MapError::OutOfTables); };
-        let t3 = self.child(t2, 1);
-        proof {
-            self.lemma_extends_windows(middle);
-            assert(middle.entry(root as int, 0) != 0);
-            assert(self.entry(root as int, 0) == middle.entry(root as int, 0));
+        let mut j: usize = 0;
+        while j < 512
+            invariant
+                j <= 512, self.inv(), self.same_config(*old(self)),
+                self.maps@ == old(self).maps@, self.is_root(root as int),
+                t2 < self.used, self.places@[t2 as int].level == 2,
+                self.entry(root as int, 1) != 0, self.kid(root as int, 1) == t2,
+                self.window_until(root as int, j as int),
+                forall|s: int| old(self).has_window(s) ==> #[trigger] self.has_window(s),
+                forall|s: int| old(self).is_root(s) ==> #[trigger] self.is_root(s),
+            decreases 512 - j,
+        {
+            let ghost before = *self;
+            let t3 = self.child(t2, j);
+            proof {
+                self.lemma_extends_windows(before);
+                assert(before.entry(root as int, 1) == self.entry(root as int, 1));
+                assert forall|l: int| 0 <= l < j implies
+                    #[trigger] self.entry(self.kid(root as int, 1), l) != 0 by {
+                    assert(before.entry(before.kid(root as int, 1), l) != 0);
+                    assert(self.entry(t2 as int, l) == before.entry(t2 as int, l));
+                }
+            }
+            if t3.is_none() { return Err(MapError::OutOfTables); }
+            j += 1;
         }
-        if t3.is_some() { Ok(()) } else { Err(MapError::OutOfTables) }
+        Ok(())
     }
 
     /// Map page `i` of the window. Fails only if that is already in use.
@@ -572,23 +655,17 @@ impl PageTables {
             }),
     {
         let ghost n = WINDOW + i;
+        let t3 = self.find_in_window(root, i);
+        let j = i % 512;
         proof {
-            self.lemma_root_place(root as int);
-            assert(n / 0x4_0000 == 0 && (n / 512) % 512 == 1 && n % 512 == i && n / 512 == 1);
-            self.lemma_path(root as int, n);
             self.lemma_leaf(root as int, n);
-        }
-        let t2 = self.follow(root, 0).unwrap();
-        let t3 = self.follow(t2, 1).unwrap();
-        proof {
-            assert(self.leaf(root as int, n) == self.entry(t3 as int, i as int));
             lemma_page_entry(m, 0);
             if self.maps@[root as int].contains_key(n) {
                 lemma_page_entry(self.maps@[root as int][n], 0);
             }
         }
-        if self.pages[t3][i] != 0 { return false; }
-        self.pages[t3][i] = make_page_entry(m);
+        if self.pages[t3][j] != 0 { return false; }
+        self.pages[t3][j] = make_page_entry(m);
         proof {
             let space = self.maps@[root as int].insert(n, m);
             self.maps@ = self.maps@.insert(root as int, space);
@@ -599,23 +676,28 @@ impl PageTables {
     }
 
     /// Find the entry for page `i` of the window. Returns its table.
-    #[allow(unused_variables)] // only proofs use `i`
+    #[allow(unused_variables)]
     fn find_in_window(&self, root: usize, i: usize) -> (t3: usize)
         requires self.inv(), self.has_window(root as int), i < WINDOW_PAGES,
-        ensures
-            t3 < self.used,
-            self.leaf(root as int, WINDOW + i) == self.entry(t3 as int, i as int),
-            self.places@[t3 as int] == (Place { root: root as int, level: 3, prefix: 1 }),
-            self.kid(self.kid(root as int, 0), 1) == t3,
+        ensures ({
+            let n = WINDOW + i;
+            &&& t3 < self.used && n % 512 == i % 512
+            &&& self.leaf(root as int, n) == self.entry(t3 as int, i as int % 512)
+            &&& self.places@[t3 as int] == (Place { root: root as int, level: 3, prefix: n / 512 })
+            &&& self.entry(root as int, n / 0x4_0000) != 0
+            &&& self.entry(self.kid(root as int, n / 0x4_0000), (n / 512) % 512) != 0
+            &&& self.kid(self.kid(root as int, n / 0x4_0000), (n / 512) % 512) == t3
+        }),
     {
         let ghost n = WINDOW + i;
         proof {
             self.lemma_root_place(root as int);
-            assert(n / 0x4_0000 == 0 && (n / 512) % 512 == 1 && n % 512 == i && n / 512 == 1);
+            assert(n / 0x4_0000 == 1 && (n / 512) % 512 == i / 512 && n % 512 == i % 512);
             self.lemma_path(root as int, n);
+            assert(self.entry(self.kid(root as int, 1), i as int / 512) != 0);
         }
-        let t2 = self.follow(root, 0).unwrap();
-        self.follow(t2, 1).unwrap()
+        let t2 = self.follow(root, 1).unwrap();
+        self.follow(t2, i / 512).unwrap()
     }
 
     /// Empty page `i` of the window.
@@ -630,13 +712,148 @@ impl PageTables {
     {
         let ghost n = WINDOW + i;
         let t3 = self.find_in_window(root, i);
-        self.pages[t3][i] = 0;
+        self.pages[t3][i % 512] = 0;
         proof {
-            assert(n / 0x4_0000 == 0 && (n / 512) % 512 == 1 && n % 512 == i && n / 512 == 1);
             let space = self.maps@[root as int].remove(n);
             self.maps@ = self.maps@.insert(root as int, space);
             self.lemma_after_map(*old(self), root as int, n, t3 as int, None);
             self.lemma_after_map_windows(*old(self), root as int, n, t3 as int, None);
+        }
+    }
+
+    /// Is something mapped at page `i` of the window?
+    fn is_mapped(&self, root: usize, i: usize) -> (b: bool)
+        requires self.inv(), self.has_window(root as int), i < WINDOW_PAGES,
+        ensures b == self.maps@[root as int].contains_key(WINDOW + i),
+    {
+        let t3 = self.find_in_window(root, i);
+        proof {
+            let n = WINDOW + i;
+            self.lemma_leaf(root as int, n);
+            if self.maps@[root as int].contains_key(n) {
+                lemma_page_entry(self.maps@[root as int][n], 0);
+            }
+        }
+        self.pages[t3][i % 512] != 0
+    }
+
+    /// Map `count` pages of memory from `frame`, at page `i` of the window. Does
+    /// nothing unless they are all free.
+    pub fn map_range(&mut self, root: usize, i: usize, count: usize, frame: u64, write: bool,
+        exec: bool) -> (ok: bool)
+        requires
+            old(self).inv(), old(self).has_window(root as int), i + count <= WINDOW_PAGES,
+            frame % 4096 == 0, frame + count * 4096 <= 0x1_0000_0000_0000, !(write && exec),
+            frame + count * 4096 <= old(self).kernel_lo || old(self).kernel_hi <= frame,
+        ensures
+            final(self).inv(),
+            final(self).same_config(*old(self)),
+            forall|s: int| old(self).has_window(s) ==> #[trigger] final(self).has_window(s),
+            ({
+                let space = old(self).maps@[root as int];
+                &&& ok == is_free(space, WINDOW + i, count as int)
+                &&& final(self).maps@ == (if ok {
+                        old(self).maps@.insert(root as int, with_pages(
+                            space, WINDOW + i, count as int, frame, write, exec))
+                    } else {
+                        old(self).maps@
+                    })
+            }),
+    {
+        let mut l: usize = 0;
+        while l < count
+            invariant
+                l <= count, i + count <= WINDOW_PAGES, *self == *old(self),
+                self.inv(), self.has_window(root as int),
+                is_free(self.maps@[root as int], WINDOW + i, l as int),
+            decreases count - l,
+        {
+            if self.is_mapped(root, i + l) {
+                assert(self.maps@[root as int].contains_key(WINDOW + i + l));
+                return false;
+            }
+            l += 1;
+        }
+        let ghost space = self.maps@[root as int];
+        proof {
+            self.lemma_roots(root as int);
+            lemma_with_pages(space, WINDOW + i, 0, frame, write, exec);
+            assert(with_pages(space, WINDOW + i, 0, frame, write, exec) =~= space);
+            assert(self.maps@ =~= self.maps@.insert(root as int, space));
+        }
+        let mut l: usize = 0;
+        while l < count
+            invariant
+                l <= count, i + count <= WINDOW_PAGES, self.inv(), self.same_config(*old(self)),
+                self.has_window(root as int),
+                forall|s: int| old(self).has_window(s) ==> #[trigger] self.has_window(s),
+                frame % 4096 == 0, frame + count * 4096 <= 0x1_0000_0000_0000,
+                !(write && exec),
+                frame + count * 4096 <= self.kernel_lo || self.kernel_hi <= frame,
+                space == old(self).maps@[root as int],
+                is_free(space, WINDOW + i, count as int),
+                self.maps@ == old(self).maps@.insert(root as int, with_pages(
+                    space, WINDOW + i, l as int, frame, write, exec)),
+            decreases count - l,
+        {
+            let ghost before = with_pages(space, WINDOW + i, l as int, frame, write, exec);
+            let ghost after = with_pages(space, WINDOW + i, l + 1, frame, write, exec);
+            let page = Mapping {
+                frame: frame + l as u64 * 4096,
+                perms: Perms { user: true, write, exec, device: false },
+            };
+            proof {
+                lemma_with_pages(space, WINDOW + i, l as int, frame, write, exec);
+                lemma_with_pages(space, WINDOW + i, l + 1, frame, write, exec);
+                assert(!space.contains_key(WINDOW + i + l));
+            }
+            let _ = self.map_in_window(root, i + l, page);
+            assert(after =~= before.insert(WINDOW + i + l, page));
+            assert(self.maps@ =~= old(self).maps@.insert(root as int, after));
+            l += 1;
+        }
+        true
+    }
+
+    /// Empty `count` pages of the window, from page `i`.
+    pub fn unmap_range(&mut self, root: usize, i: usize, count: usize)
+        requires
+            old(self).inv(), old(self).has_window(root as int), i + count <= WINDOW_PAGES,
+        ensures
+            final(self).inv(),
+            final(self).same_config(*old(self)),
+            forall|s: int| old(self).has_window(s) ==> #[trigger] final(self).has_window(s),
+            final(self).maps@ == old(self).maps@.insert(root as int, without_pages(
+                old(self).maps@[root as int], WINDOW + i, count as int)),
+    {
+        let ghost space = self.maps@[root as int];
+        proof {
+            self.lemma_roots(root as int);
+            lemma_without_pages(space, WINDOW + i, 0);
+            assert(without_pages(space, WINDOW + i, 0) =~= space);
+            assert(self.maps@ =~= self.maps@.insert(root as int, space));
+        }
+        let mut l: usize = 0;
+        while l < count
+            invariant
+                l <= count, i + count <= WINDOW_PAGES, self.inv(), self.same_config(*old(self)),
+                self.has_window(root as int),
+                forall|s: int| old(self).has_window(s) ==> #[trigger] self.has_window(s),
+                space == old(self).maps@[root as int],
+                self.maps@ == old(self).maps@.insert(root as int,
+                    without_pages(space, WINDOW + i, l as int)),
+            decreases count - l,
+        {
+            let ghost before = without_pages(space, WINDOW + i, l as int);
+            let ghost after = without_pages(space, WINDOW + i, l + 1);
+            proof {
+                lemma_without_pages(space, WINDOW + i, l as int);
+                lemma_without_pages(space, WINDOW + i, l + 1);
+            }
+            self.unmap_in_window(root, i + l);
+            assert(after =~= before.remove(WINDOW + i + l));
+            assert(self.maps@ =~= old(self).maps@.insert(root as int, after));
+            l += 1;
         }
     }
 
@@ -800,10 +1017,14 @@ impl PageTables {
         }
         assert forall|r: int| o.has_window(r) implies #[trigger] self.has_window(r) by {
             o.lemma_root_place(r);
-            o.lemma_link(r, 0);
-            assert(self.entry(r, 0) == o.entry(r, 0));
-            let t2 = o.kid(r, 0);
-            assert(self.entry(t2, 1) == o.entry(t2, 1));
+            o.lemma_link(r, 1);
+            assert(self.entry(r, 1) == o.entry(r, 1));
+            let t2 = o.kid(r, 1);
+            assert forall|j: int| 0 <= j < 512 implies
+                #[trigger] self.entry(self.kid(r, 1), j) != 0 by {
+                assert(o.entry(o.kid(r, 1), j) != 0);
+                assert(self.entry(t2, j) == o.entry(t2, j));
+            }
         }
     }
 
@@ -815,10 +1036,14 @@ impl PageTables {
     {
         assert forall|s: int| o.has_window(s) implies #[trigger] self.has_window(s) by {
             o.lemma_root_place(s);
-            o.lemma_link(s, 0);
-            assert(self.entry(s, 0) == o.entry(s, 0));
-            let t2 = o.kid(s, 0);
-            assert(self.entry(t2, 1) == o.entry(t2, 1));
+            o.lemma_link(s, 1);
+            assert(self.entry(s, 1) == o.entry(s, 1));
+            let t2 = o.kid(s, 1);
+            assert forall|j: int| 0 <= j < 512 implies
+                #[trigger] self.entry(self.kid(s, 1), j) != 0 by {
+                assert(o.entry(o.kid(s, 1), j) != 0);
+                assert(self.entry(t2, j) == o.entry(t2, j));
+            }
         }
     }
 

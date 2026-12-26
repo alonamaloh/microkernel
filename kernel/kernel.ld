@@ -39,5 +39,6 @@ SECTIONS
     /* Not kernel memory: the user programs' images. The kernel only needs to
        know where they are, and its own tables do not map them. */
     .user   : AT(ADDR(.user) - HIGH) ALIGN(4096) { KEEP(*(.user)) . = ALIGN(4096); }
+    __user_end = .;
     /DISCARD/ : { *(.comment) *(.eh_frame*) }
 }

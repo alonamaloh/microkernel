@@ -191,20 +191,26 @@ pub open spec fn can_change_memory(s: System, a: int, v: int) -> bool {
 }
 
 /// A policy is a list of all the capabilities that each thread may EVER hold.
-/// (An owner always counts as having full access: see `full`.)
+/// (An owner always counts as having full access: see `full`. Memory is listed
+/// page by page: see `unit_of`. So it does not matter how it is divided.)
 pub type Policy = spec_fn(int, Cap) -> bool;
 
 /// By this policy, may `t` ever read this page, and also write it if `write`?
 pub open spec fn may_ever_access(policy: Policy, t: int, frame: u64, write: bool) -> bool {
-    exists|c: Cap| #[trigger] policy(t, c) && is_page(c.object, frame)
+    exists|c: Cap| #[trigger] policy(t, c) && covers(c.object, frame)
         && c.receive && (write ==> c.send)
+}
+
+/// Does this slot make `u` available to thread `t`?
+pub open spec fn holds(s: Abs, t: int, i: int, u: Cap) -> bool {
+    0 <= t < THREADS && 0 <= i < SLOTS && s.caps[t][i] is Some
+        && unit_of(u, s.caps[t][i].unwrap())
 }
 
 /// Does the policy allow everything that threads have in this state?
 pub open spec fn allows(policy: Policy, s: Abs) -> bool {
     // Their capabilities...
-    &&& forall|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS
-            && (#[trigger] s.caps[t][i]) is Some ==> policy(t, full(s.caps[t][i].unwrap()))
+    &&& forall|t: int, i: int, u: Cap| #[trigger] holds(s, t, i, u) ==> policy(t, u)
     // ...the memory in their address spaces...
     &&& forall|t: int, n: int| 0 <= t < THREADS
             && #[trigger] s.maps[s.spaces[t] as int].contains_key(n)
@@ -332,10 +338,6 @@ pub proof fn theorem_nothing_to_grant(s: Abs)
             assert(holds(s, t, i, c));
         }
     }
-    assert forall|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS
-        && (#[trigger] s.caps[t][i]) is Some implies policy(t, full(s.caps[t][i].unwrap())) by {
-        assert(holds(s, t, i, full(s.caps[t][i].unwrap())));
-    }
     assert forall|t: int, n: int| 0 <= t < THREADS
         && #[trigger] s.maps[s.spaces[t] as int].contains_key(n)
         && s.maps[s.spaces[t] as int][n].perms.user implies ({
@@ -359,14 +361,11 @@ pub open spec fn held_in(s: Abs) -> Policy {
     }
 }
 
-pub open spec fn holds(s: Abs, t: int, i: int, c: Cap) -> bool {
-    s.caps[t][i] is Some && full(s.caps[t][i].unwrap()) == c
-}
 
 /// Having a page in your address space is as good as having this.
 pub open spec fn cap_of(page: Mapping) -> Cap {
     Cap {
-        object: Object::Memory { frame: page.frame, live: false }, send: page.perms.write,
+        object: Object::Memory { frame: page.frame, pages: 1, live: false }, send: page.perms.write,
         receive: true, grant: false, own: false, badge: 0, mapped: None,
     }
 }
@@ -453,7 +452,7 @@ pub proof fn theorem_one_writer_on_machine(
 
 pub open spec fn some_cap_for(s: Abs, frame: u64) -> bool {
     exists|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS && (#[trigger] s.caps[t][i]) is Some
-        && is_page(s.caps[t][i].unwrap().object, frame)
+        && covers(s.caps[t][i].unwrap().object, frame)
 }
 
 /// Pages that capabilities are for appear only in windows.
@@ -511,18 +510,20 @@ proof fn lemma_no_new_pages(s: Abs, core: int, frame: u64)
 {
     let after = syscall_spec(s, core);
     let (t, i) = choose|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS
-        && (#[trigger] after.caps[t][i]) is Some && is_page(after.caps[t][i].unwrap().object, frame);
-    theorem_authority_needs_permission(s, core, t, i);
-    let now = after.caps[t][i].unwrap();
-    if no_gain(s.caps[t][i], after.caps[t][i]) {
-        assert(full(now).object == now.object);
-        assert(is_page(s.caps[t][i].unwrap().object, frame));
+        && (#[trigger] after.caps[t][i]) is Some && covers(after.caps[t][i].unwrap().object, frame);
+    let u = unit_at(after.caps[t][i].unwrap(), frame);
+    theorem_authority_needs_permission(s, core, t, i, u);
+    if has_unit(s.caps[t], u) {
+        let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] s.caps[t][j]) is Some
+            && unit_of(u, s.caps[t][j].unwrap());
+        assert(covers(s.caps[t][j].unwrap().object, frame));
     } else {
         let x = choose|x: int| 0 <= x < THREADS && #[trigger] can_pass(s, x, t)
-            && may_give(s.caps[x], full(now));
-        let g = choose|g: int| 0 <= g < SLOTS && (#[trigger] s.caps[x][g]) is Some
-            && s.caps[x][g].unwrap().grant && weaker(full(now), full(s.caps[x][g].unwrap()));
-        assert(is_page(s.caps[x][g].unwrap().object, frame));
+            && may_give(s.caps[x], u);
+        let (g, d) = choose|g: int, d: Cap| 0 <= g < SLOTS && (#[trigger] s.caps[x][g]) is Some
+            && s.caps[x][g].unwrap().grant && #[trigger] unit_of(d, s.caps[x][g].unwrap())
+            && weaker(u, d);
+        assert(covers(s.caps[x][g].unwrap().object, frame));
     }
 }
 
@@ -632,9 +633,9 @@ proof fn lemma_policy_memory(s: System, policy: Policy, a: int, v: int)
         assert(may_ever_access(policy, a, page_of(pa), true));
         assert(may_ever_access(policy, v, page_of(pa), writable));
         let c = choose|c: Cap| #[trigger] policy(a, c)
-            && is_page(c.object, page_of(pa)) && c.receive && c.send;
+            && covers(c.object, page_of(pa)) && c.receive && c.send;
         let d = choose|d: Cap| #[trigger] policy(v, d)
-            && is_page(d.object, page_of(pa)) && d.receive && (writable ==> d.send);
+            && covers(d.object, page_of(pa)) && d.receive && (writable ==> d.send);
         assert(policy(a, c) && policy(v, d));
     }
 }
@@ -662,12 +663,15 @@ proof fn lemma_controls(k: Abs, policy: Policy, a: int, t: usize) -> (c: Cap)
 {
     let i = choose|i: int| 0 <= i < SLOTS && (#[trigger] k.caps[a][i]) is Some
         && k.caps[a][i].unwrap().object == Object::Thread(t) && k.caps[a][i].unwrap().own;
-    full(k.caps[a][i].unwrap())
+    let c = full(k.caps[a][i].unwrap());
+    assert(holds(k, a, i, c));
+    c
 }
 
 /// Nor does `a` own anything that `v` uses.
 proof fn lemma_policy_take_back(s: System, policy: Policy, a: int, v: int)
     requires
+        inv(s),
         0 <= a < THREADS, 0 <= v < THREADS, allows(policy, s.kernel),
         !may_ever_influence(policy, s.kernel.spaces, a, v),
     ensures !can_take_back(s, a, v),
@@ -681,10 +685,19 @@ proof fn lemma_policy_take_back(s: System, policy: Policy, a: int, v: int)
             && (#[trigger] k.caps[u][j]) is Some && same_object(k.caps[u][j].unwrap().object, c.object)
             && (u == v || k.spaces[u] == k.spaces[v] && c.object is Memory);
         let d = k.caps[u][j].unwrap();
-        assert(policy(a, full(c)));
-        assert(policy(u, full(d)));
-        assert(policy(v, full(d)));
-        assert(same_object(full(c).object, full(d).object) && full(c).own);
+        // If this is about memory, then there is a page that both have.
+        let frame = if c.object is Memory && c.object->Memory_frame < d.object->Memory_frame {
+            d.object->Memory_frame
+        } else {
+            c.object->Memory_frame
+        };
+        assert(caps_ok(k.caps[a]) && caps_ok(k.caps[u]));
+        let (x, y) = (unit_at(c, frame), unit_at(d, frame));
+        assert(holds(k, a, i, x));
+        assert(holds(k, u, j, y));
+        assert(policy(a, x) && policy(u, y));
+        assert(policy(v, y));
+        assert(same_object(x.object, y.object) && x.own);
     }
 }
 
@@ -734,27 +747,30 @@ proof fn lemma_step_policy(s: System, s2: System, step: Step, policy: Policy)
     let (k, k2) = (s.kernel, s2.kernel);
     lemma_step_spaces(s, s2, step);
     lemma_step_policy_memory(s, s2, step, policy);
-    assert forall|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS
-        && (#[trigger] k2.caps[t][i]) is Some implies policy(t, full(k2.caps[t][i].unwrap())) by {
-        if no_gain(k.caps[t][i], k2.caps[t][i]) {
-            assert(k.caps[t][i] is Some);
+    assert forall|t: int, i: int, u: Cap| #[trigger] holds(k2, t, i, u) implies policy(t, u) by {
+        if has_unit(k.caps[t], u) {
+            let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] k.caps[t][j]) is Some
+                && unit_of(u, k.caps[t][j].unwrap());
+            assert(holds(k, t, j, u));
         } else if let Step::Kernel { core, event } = step {
             assert(is_call(k, core, event)) by {
                 if !is_call(k, core, event) {
                     lemma_only_calls_give(k, core, s.cpu[core], event);
+                    assert(k.caps[t][i] is Some);
                 }
             }
             let ran = user_ran(k, core, s.cpu[core]);
             theorem_user_code_is_harmless(k, core, s.cpu[core]);
-            theorem_authority_needs_permission(ran, core, t, i);
+            theorem_authority_needs_permission(ran, core, t, i, u);
             assert(k2.caps == syscall_spec(ran, core).caps);
-            let c = full(k2.caps[t][i].unwrap());
+            let c = u;
             assert(may_be_given(ran, t, c));
             let x = choose|x: int| 0 <= x < THREADS && #[trigger] can_pass(ran, x, t)
                 && may_give(k.caps[x], c);
-            let g = choose|g: int| 0 <= g < SLOTS && (#[trigger] k.caps[x][g]) is Some
-                && k.caps[x][g].unwrap().grant && weaker(c, full(k.caps[x][g].unwrap()));
-            let d = full(k.caps[x][g].unwrap());
+            let (g, d) = choose|g: int, d: Cap| 0 <= g < SLOTS && (#[trigger] k.caps[x][g]) is Some
+                && k.caps[x][g].unwrap().grant && #[trigger] unit_of(d, k.caps[x][g].unwrap())
+                && weaker(c, d);
+            assert(holds(k, x, g, d));
             assert(policy(x, d) && weaker(c, d) && d.grant);
             if may_control(k.caps[x], t as usize) {
                 let h = lemma_controls(k, policy, x, t as usize);
@@ -772,6 +788,7 @@ proof fn lemma_step_policy(s: System, s2: System, step: Step, policy: Policy)
                     && k.caps[t][l].unwrap().object == Object::Endpoint(e)
                     && k.caps[t][l].unwrap().receive;
                 let (to, from) = (full(k.caps[x][j].unwrap()), full(k.caps[t][l].unwrap()));
+                assert(holds(k, x, j, to) && holds(k, t, l, from));
                 assert(policy(x, to) && policy(t, from));
             }
         }
@@ -820,10 +837,12 @@ proof fn lemma_step_policy_memory(s: System, s2: System, step: Step, policy: Pol
                     && r == #[trigger] ran.spaces[x]
                     && may_access(ran.caps[x], page.frame, page.perms.write);
                 let i = choose|i: int| 0 <= i < SLOTS && (#[trigger] k.caps[x][i]) is Some
-                    && is_page(k.caps[x][i].unwrap().object, page.frame)
+                    && covers(k.caps[x][i].unwrap().object, page.frame)
                     && k.caps[x][i].unwrap().receive
                     && (page.perms.write ==> k.caps[x][i].unwrap().send);
-                let c = full(k.caps[x][i].unwrap());
+                let c = unit_at(k.caps[x][i].unwrap(), page.frame);
+                assert(caps_ok(k.caps[x]));
+                assert(holds(k, x, i, c));
                 assert(policy(x, c));
                 assert(k.spaces[x] == k.spaces[t]);
                 assert(policy(t, c));
@@ -872,7 +891,9 @@ proof fn lemma_policy_communicate(s: System, policy: Policy, a: int, v: int)
                 && ca[i].unwrap().object == Object::Endpoint(e) && ca[i].unwrap().send;
             let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] cv[j]) is Some
                 && cv[j].unwrap().object == Object::Endpoint(e) && cv[j].unwrap().receive;
+            assert(holds(s.kernel, a, i, full(s.kernel.caps[a][i].unwrap())));
             assert(policy(a, full(s.kernel.caps[a][i].unwrap())));
+            assert(holds(s.kernel, v, j, full(s.kernel.caps[v][j].unwrap())));
             assert(policy(v, full(s.kernel.caps[v][j].unwrap())));
         }
     }
@@ -882,7 +903,9 @@ proof fn lemma_policy_communicate(s: System, policy: Policy, a: int, v: int)
                 && cv[i].unwrap().object == Object::Endpoint(e) && cv[i].unwrap().send;
             let j = choose|j: int| 0 <= j < SLOTS && (#[trigger] ca[j]) is Some
                 && ca[j].unwrap().object == Object::Endpoint(e) && ca[j].unwrap().receive;
+            assert(holds(s.kernel, v, i, full(s.kernel.caps[v][i].unwrap())));
             assert(policy(v, full(s.kernel.caps[v][i].unwrap())));
+            assert(holds(s.kernel, a, j, full(s.kernel.caps[a][j].unwrap())));
             assert(policy(a, full(s.kernel.caps[a][j].unwrap())));
         }
     }

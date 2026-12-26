@@ -4,9 +4,7 @@
 ENTRY(_start)
 SECTIONS
 {
-    /* USER_START in kernel/src/mmu.rs, or for programs that others start, the
-       window where they can map pages. See build.sh. */
-    . = DEFINED(CHILD) ? 0x200000 : 0x10000;
+    . = 0x10000;                /* USER_START in kernel/src/mmu.rs */
     .text   : { KEEP(*(.header)) *(.text .text.*) }
     . = ALIGN(4096);
     __text_end = .;
@@ -19,9 +17,10 @@ SECTIONS
         __data_end = .;
         . += 0x1000;            /* never mapped: overflowing the stack faults */
         __stack_bottom = .;
-        . += (DEFINED(CHILD) ? 0x1000 : 0x4000) - 8;
+        . += 0x4000 - 8;
         KEEP(*(.stack_end))     /* 8 bytes */
         __stack_top = .;
+        __file_end = .;
     }
     /DISCARD/ : { *(.comment) *(.eh_frame*) }
 }

@@ -8,6 +8,10 @@ use kernel::ipc::MmuChange;
 
 global_asm!(include_str!("boot.s"));
 
+/// Where RAM ends: must match `-m` in boot.sh.
+#[cfg(not(feature = "hostile"))]
+pub const RAM_END: u64 = 0x4000_0000 + (512 << 20);
+
 /// The kernel sees physical address `p` at `HIGH + p`.
 pub const HIGH: u64 = 0xffff_ff80_0000_0000;
 

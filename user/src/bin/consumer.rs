@@ -2,12 +2,12 @@
 #![no_std]
 #![no_main]
 
-use user::{exit, println, Page, QueueReceiver, Receiver, Sender};
+use user::{exit, println, Memory, QueueReceiver, Receiver, Sender};
 
 const PRODUCER: Receiver = Receiver(1);
 const REPLY: Sender = Sender(2);
-const ITEMS: Page = Page(3);
-const COUNTS: Page = Page(4);
+const ITEMS: Memory = Memory::page(3);
+const COUNTS: Memory = Memory::page(4);
 
 #[no_mangle]
 extern "C" fn main() -> ! {

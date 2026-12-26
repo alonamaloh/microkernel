@@ -8,7 +8,7 @@
 // 2 receives its replies, 3 sends to an endpoint where nobody listens,
 // 4 is a page of memory that we own, 5 another one, which is live, 6 is a page
 // that we can only read, 7 sends to victim.rs, 8 controls a thread that has no
-// program. The others are empty.
+// program, 9 is three pages that we own. The others are empty.
 
 .macro syscall number
     mov  x7, #\number
@@ -71,7 +71,7 @@
 .text
 .global main
 main:
-    cmp  x20, #33
+    cmp  x20, #34
     b.hi failed
     adr  x0, menu
     add  x0, x0, x20, lsl #2    // each entry is one 4-byte branch
@@ -111,6 +111,7 @@ menu:
     b    move_pages             // 31
     b    signals                // 32
     b    threads                // 33
+    b    divide_memory          // 34
 
 // --- Attacks
 
@@ -180,24 +181,24 @@ overflow_stack:                 // the page below it must not be ours
 .endm
 
 write_read_only_page:
-    map_page 6, 0x200000, 0
+    map_page 6, 0x40000000, 0
     cbnz x0, failed
-    ldr  x0, =0x200000
+    ldr  x0, =0x40000000
     ldr  x1, [x0]               // reading is fine
     str  x1, [x0]
     b    failed
 execute_page:
-    map_page 4, 0x200000, 1
+    map_page 4, 0x40000000, 1
     cbnz x0, failed
-    ldr  x0, =0x200000
+    ldr  x0, =0x40000000
     ldr  w1, =0xd65f03c0        // ret
     str  w1, [x0]
     blr  x0
     b    failed
 use_unmapped_window:
-    map_page 4, 0x200000, 1
+    map_page 4, 0x40000000, 1
     cbnz x0, failed
-    ldr  x0, =0x201000          // the page after it
+    ldr  x0, =0x40001000          // the page after it
     ldr  x1, [x0]
     b    failed
 
@@ -374,35 +375,35 @@ pass_without_rights:
 .endm
 
 map_pages:
-    map_page 0, 0x200000, 0     // an endpoint is not a page
+    map_page 0, 0x40000000, 0     // an endpoint is not a page
     expect x0, 3
-    map_page 100, 0x200000, 0   // no such slot
+    map_page 100, 0x40000000, 0   // no such slot
     expect x0, 3
-    map_page 6, 0x200000, 1     // we can only read this one
+    map_page 6, 0x40000000, 1     // we can only read this one
     expect x0, 6
-    map_page 4, 0x200000, 0     // we have to know that we can write...
+    map_page 4, 0x40000000, 0     // we have to know that we can write...
     expect x0, 6
-    map_page 5, 0x200000, 1     // ...and whether it is live
+    map_page 5, 0x40000000, 1     // ...and whether it is live
     expect x0, 6
-    map_page 4, 0x200008, 1     // not the start of a page
+    map_page 4, 0x40000008, 1     // not the start of a page
     expect x0, 5
-    map_page 4, 0x1ff000, 1     // before the window
+    map_page 4, 0x3ffff000, 1     // before the window
     expect x0, 5
-    map_page 4, 0x400000, 1     // after it
+    map_page 4, 0x80000000, 1     // after it
     expect x0, 5
     map_page 4, 0xffffff8040200000, 1
     expect x0, 5
-    ldr  x9, =0x200000          // probe it before it is mapped, so that the MMU
+    ldr  x9, =0x40000000          // probe it before it is mapped, so that the MMU
     prfm pldl1keep, [x9]        // might remember that nothing was there
-    map_page 4, 0x200000, 1     // this is allowed
+    map_page 4, 0x40000000, 1     // this is allowed
     expect x0, 0
-    map_page 4, 0x201000, 1     // but only once
+    map_page 4, 0x40001000, 1     // but only once
     expect x0, 6
-    map_page 5, 0x200000, 3     // something is there already
+    map_page 5, 0x40000000, 3     // something is there already
     expect x0, 5
-    map_page 5, 0x201000, 3
+    map_page 5, 0x40001000, 3
     expect x0, 0
-    ldr  x10, =0x200000
+    ldr  x10, =0x40000000
     ldr  x12, =0x1234567890
     ldr  x13, [x10, #8]
     cbnz x13, failed            // it started out empty
@@ -413,9 +414,9 @@ map_pages:
     drop_cap 4, 6               // nor lose it
     unmap_page 4, 0
     unmap_page 4, 5             // it no longer is
-    map_page 4, 0x3ff000, 1     // now somewhere else: the end of the window
+    map_page 4, 0x7ffff000, 1     // now somewhere else: the end of the window
     expect x0, 0
-    ldr  x10, =0x3ff000
+    ldr  x10, =0x7ffff000
     ldr  x13, [x10, #8]         // the same page
     cmp  x12, x13
     b.ne failed
@@ -428,18 +429,18 @@ map_pages:
 
 take_back:                      // from victim.rs, while it is using the page
     pass_page 7, 4, 3, 0        // lend it, to write
-    map_page 4, 0x200000, 1     // so now we can neither write...
+    map_page 4, 0x40000000, 1     // so now we can neither write...
     expect x0, 6
-    map_page 4, 0x200000, 0     // ...nor read
+    map_page 4, 0x40000000, 0     // ...nor read
     expect x0, 6
     revoke 4, 0, 6              // it is still in use
     ldr  x1, =0x2000000         // let the victim write for a while
 1:  subs x1, x1, #1
     b.ne 1b
     revoke 4, 1, 0              // by force
-    map_page 4, 0x200000, 1
+    map_page 4, 0x40000000, 1
     expect x0, 0
-    ldr  x10, =0x200000
+    ldr  x10, =0x40000000
     ldr  x12, [x10]
     cbz  x12, failed            // did it ever write?
     ldr  x1, =0x2000000         // it must have stopped by now
@@ -452,14 +453,14 @@ take_back:                      // from victim.rs, while it is using the page
 
 move_pages:
     pass_page 7, 4, 8, 0        // move it
-    map_page 4, 0x200000, 1     // gone
+    map_page 4, 0x40000000, 1     // gone
     expect x0, 3
     revoke 4, 1, 3              // for good
     b    passed
 
 .macro start_thread slot, priority, result
     mov  x0, #\slot
-    ldr  x1, =0x200000
+    ldr  x1, =0x40000000
     mov  x3, #\priority
     syscall 14
     expect x0, \result
@@ -472,11 +473,67 @@ move_pages:
     expect x0, \result
 .endm
 
+.macro split slot, at, into, result
+    mov  x0, #\slot
+    mov  x1, #\at
+    mov  x6, #(\into + 1)
+    syscall 17
+    expect x0, \result
+.endm
+.macro merge slot, other, result
+    mov  x0, #\slot
+    mov  x1, #\other
+    syscall 18
+    expect x0, \result
+.endm
+
+divide_memory:
+    split 6, 1, 10, 6           // we do not own this
+    split 0, 1, 10, 6           // this is not memory
+    split 9, 0, 10, 6           // no part can be empty
+    split 9, 3, 10, 6
+    split 9, 1, 4, 6            // there is something in that slot
+    split 9, 1, 12, 0           // into one page, and two
+    split 9, 1, 10, 6
+    map_page 12, 0x7ffff000, 1  // the window has room for only one
+    expect x0, 5
+    map_page 9, 0x40000000, 1
+    expect x0, 0
+    map_page 12, 0x40000000, 1  // the first is there
+    expect x0, 5
+    map_page 12, 0x40001000, 1
+    expect x0, 0
+    ldr  x10, =0x40000ffc       // write where the parts meet
+    ldr  x12, =0x1122334455667788
+    str  x12, [x10]
+    ldr  x10, =0x40002ff8       // and at the very end
+    str  x12, [x10]
+    merge 9, 12, 6              // not while they are mapped
+    unmap_page 9, 0
+    unmap_page 12, 0
+    merge 12, 9, 6              // the wrong way round
+    merge 9, 4, 6               // some other page
+    merge 9, 9, 6
+    merge 9, 12, 0
+    merge 9, 12, 3              // it is gone
+    map_page 9, 0x50000000, 1   // all three pages
+    expect x0, 0
+    ldr  x10, =0x50000ffc
+    ldr  x13, [x10]
+    cmp  x12, x13
+    b.ne failed
+    ldr  x10, =0x50002ff8
+    ldr  x13, [x10]
+    cmp  x12, x13
+    b.ne failed
+    unmap_page 9, 0
+    b    passed
+
 threads:
     start_thread 0, 0, 3        // an endpoint is not a thread
-    start_thread 9, 0, 3        // an empty slot
+    start_thread 12, 0, 3       // an empty slot
     start_thread 8, 2, 3        // it cannot be more important than us
-    mov  x0, #9                 // stop nobody
+    mov  x0, #12                // stop nobody
     syscall 15
     expect x0, 3
     mov  x0, #8                 // move our page to its slot 0
@@ -485,19 +542,19 @@ threads:
     mov  x6, #1
     syscall 12
     expect x0, 0
-    map_page 4, 0x200000, 1     // so we no longer have it
+    map_page 4, 0x40000000, 1     // so we no longer have it
     expect x0, 3
     mov  x8, #9                 // from here on, for the other thread
-    map_page 0, 0x200000, 5     // to write and execute: never
+    map_page 0, 0x40000000, 5     // to write and execute: never
     expect x0, 6
-    map_page 0, 0x200000, 1
+    map_page 0, 0x40000000, 1
     expect x0, 0
     take_from_thread 4, 6       // it is mapped
     unmap_page 0, 0
     take_from_thread 5, 6       // we have a page there, which would be lost
     take_from_thread 4, 0
     mov  x8, #0                 // for ourselves again
-    map_page 4, 0x200000, 1
+    map_page 4, 0x40000000, 1
     expect x0, 0
     start_thread 8, 0, 0        // it has nothing to execute, so it is stopped
 1:  mov  x0, #8

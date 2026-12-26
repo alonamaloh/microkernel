@@ -39,8 +39,8 @@ that carry the `grant` right, so the policy has to take that into account. If
 it does, then no thread ever holds anything outside it, and threads that it keeps
 apart can never disturb each other.
 
-Memory works the same way. A capability for a page lets a thread map it into its
-address space. The owner of a page can lend it, take it back, or move it to
+Memory works the same way. A capability for some pages, however many, lets a
+thread map them into its address space. The owner can split them, lend them, take them back, or move them to
 somebody else, by rules like those of Rust's borrow checker:
 
 - A page never has more than one writer.

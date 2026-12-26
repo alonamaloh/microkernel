@@ -18,5 +18,6 @@ if [ "$kernel" = "$default" ] &&
     [ -n "$(find src kernel.ld Cargo.toml .cargo ../user/src ../user/user.ld ../queue/src -newer "$kernel" -type f)" ]; then
     echo "note: sources have changed since this kernel was built" >&2
 fi
+# The amount of memory must match RAM_END in src/machine.rs.
 exec qemu-system-aarch64 -machine virt,gic-version=3 -accel "$accel" -cpu "$cpu" \
     -smp 2 -m 512M -nographic -kernel "$kernel" "$@"

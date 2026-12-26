@@ -90,8 +90,17 @@ const fn reply(endpoint: usize) -> Option<Cap> {
 /// A page of memory. Its owner can lend it, take it back, or move it to somebody
 /// else. If it is `live`, others can read it while one writes.
 const fn page(address: u64, live: bool) -> Option<Cap> {
-    let object = Object::Memory { frame: address, live };
+    memory(address, 1, live)
+}
+const fn memory(address: u64, pages: u64, live: bool) -> Option<Cap> {
+    let object = Object::Memory { frame: address, pages, live };
     Some(Cap { object, send: true, receive: true, grant: true, own: true, ..NOTHING })
+}
+/// All the memory that nobody else uses.
+#[cfg(not(feature = "hostile"))]
+fn free_memory() -> Option<Cap> {
+    let start = symbol!(__user_end);
+    memory(start, (machine::RAM_END - start) / 4096, false)
 }
 /// Control over thread number `t`, which has no program at boot.
 const fn thread(t: usize) -> Option<Cap> {
@@ -100,13 +109,13 @@ const fn thread(t: usize) -> Option<Cap> {
 /// The kernel's messages, for the console server to print. The kernel writes
 /// them, so nobody else may.
 fn kernel_log() -> Option<Cap> {
-    let object = Object::Memory { frame: log::physical_address(), live: true };
+    let object = Object::Memory { frame: log::physical_address(), pages: 1, live: true };
     Some(Cap { object, receive: true, ..NOTHING })
 }
 /// A page that nobody ever writes to.
 #[cfg(feature = "hostile")]
 const fn constant_page(address: u64) -> Option<Cap> {
-    let object = Object::Memory { frame: address, live: false };
+    let object = Object::Memory { frame: address, pages: 1, live: false };
     Some(Cap { object, receive: true, ..NOTHING })
 }
 /// These capabilities in the first slots, and nothing in the others.
@@ -200,6 +209,8 @@ fn programs() -> [Program; PROGRAMS] {
                 send(TO_VICTIM, 1),
                 #[cfg(feature = "hostile")]
                 thread(PROGRAMS),
+                #[cfg(feature = "hostile")]
+                memory(symbol!(__user_end), 3, false),
             ]),
             priority: 1,
         },
@@ -240,15 +251,7 @@ fn programs() -> [Program; PROGRAMS] {
                 send(TO_CONSOLE, 4),
                 reply(TO_PARENT),
                 thread(PROGRAMS),
-                None,
-                page(free_page!(), false),
-                page(free_page!(), false),
-                page(free_page!(), false),
-                page(free_page!(), false),
-                page(free_page!(), false),
-                page(free_page!(), false),
-                page(free_page!(), false),
-                page(free_page!(), false),
+                free_memory(),
             ]),
             priority: 1,
         },
@@ -286,6 +289,10 @@ extern "C" fn kmain() -> ! {
         #[cfg(feature = "hostile")]
         {
             ctx.x[20] = test;
+        }
+        // The first argument: how many pages of memory a program has in slot 3.
+        if let Some(Cap { object: Object::Memory { pages, .. }, .. }) = p.caps[3] {
+            ctx.set_result(pages);
         }
         let ok = k.start(t, ctx, spaces.users[t], p.caps, p.priority);
         assert!(ok, "program {t} has a page that somebody else has too");

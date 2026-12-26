@@ -6,14 +6,15 @@ use core::arch::{asm, global_asm};
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-const _: &[u8] = include_bytes!("../user.ld"); // rebuild when it changes
+const _: (&[u8], &[u8]) = // rebuild when they change
+    (include_bytes!("../user.ld"), include_bytes!("../child.ld"));
 
 // The image starts with a header that tells the kernel where each part ends
 // (see user.ld, and kernel/src/image.rs, which reads it). We start without a
 // stack, so setting one up comes first.
 global_asm!(
     ".section .header, \"ax\"",
-    ".quad _start, __text_end, __rodata_end, __data_end, __stack_bottom, __stack_top",
+    ".quad _start, __text_end, __rodata_end, __data_end, __stack_bottom, __stack_top, __file_end",
     // Without something here, the linker would leave the stack out of the image.
     ".section .stack_end, \"aw\"",
     ".quad 0",
@@ -193,27 +194,55 @@ impl Receiver {
     }
 }
 
-/// A capability for a page of memory. The kernel applies the rules that Rust has
-/// for references: one can write, or any number can read. So the views below
-/// are as safe as other references, even though the page is shared.
-#[derive(Clone, Copy)]
-pub struct Page(pub u64);
+/// A capability for some pages of memory. The kernel applies the rules that Rust
+/// has for references: one can write, or any number can read. So the views below
+/// are as safe as other references, even though the memory is shared.
+#[derive(Clone, Copy, Debug)]
+pub struct Memory {
+    pub slot: u64,
+    pub pages: usize,
+}
 
 pub const PAGE_SIZE: usize = 4096;
 /// The kernel lets us map pages from here on, at `PLACES` consecutive places.
-const WINDOW: usize = 0x20_0000;
-pub const PLACES: usize = 512;
+const WINDOW: usize = 0x4000_0000;
+pub const PLACES: usize = 0x4_0000;
 
-/// A page we can read, and nobody can change. Goes away with this value.
-pub struct ReadView(Page, usize);
-/// A page we can write, and nobody else can see. Goes away with this value.
-pub struct WriteView(Page, usize);
+/// Memory we can read, and nobody can change. Goes away with this value.
+pub struct ReadView(Memory, usize);
+/// Memory we can write, and nobody else can see. Goes away with this value.
+pub struct WriteView(Memory, usize);
 
-impl Page {
+impl Memory {
+    pub const fn page(slot: u64) -> Memory {
+        Memory { slot, pages: 1 }
+    }
+
+    /// Cut memory that we own in two. The first part has `at` pages, and keeps
+    /// its slot. The rest goes to an empty slot.
+    pub fn split(self, at: usize, into: u64) -> Result<(Memory, Memory), Error> {
+        let result: u64;
+        unsafe {
+            asm!("svc #0", in("x7") 17u64, in("x1") at, in("x6") into + 1,
+                 inout("x0") self.slot => result, options(nostack));
+        }
+        check(result)?;
+        Ok((
+            Memory { slot: self.slot, pages: at },
+            Memory { slot: into, pages: self.pages - at },
+        ))
+    }
+
+    /// Undo that. `next` has to come right after this. Its slot is empty then.
+    pub fn merge(self, next: Memory) -> Result<Memory, Error> {
+        page_call(18, self.slot, next.slot, 0)?;
+        Ok(Memory { slot: self.slot, pages: self.pages + next.pages })
+    }
+
     fn map(self, place: usize, expect: u64) -> Result<usize, Error> {
         assert!(place < PLACES);
         let address = WINDOW + place * PAGE_SIZE;
-        page_call(7, self.0, address as u64, expect)?;
+        page_call(7, self.slot, address as u64, expect)?;
         Ok(address)
     }
 
@@ -232,36 +261,36 @@ impl Page {
     /// Lend the page. Until the borrower gives it up, or we take it back, we
     /// can only read it too.
     pub fn lend_to_read(self) -> Gift {
-        Gift { slot: self.0, rights: RECEIVE }
+        Gift { slot: self.slot, rights: RECEIVE }
     }
 
     /// Lend the page. In the meantime, we cannot use it at all.
     pub fn lend_to_write(self) -> Gift {
-        Gift { slot: self.0, rights: SEND | RECEIVE }
+        Gift { slot: self.slot, rights: SEND | RECEIVE }
     }
 
     /// Give the page away. If we own it, then the receiver will.
     pub fn move_away(self) -> Gift {
-        Gift { slot: self.0, rights: MOVE }
+        Gift { slot: self.slot, rights: MOVE }
     }
 
     /// Return a page that we borrowed.
     pub fn give_up(self) -> Result<(), Error> {
-        page_call(9, self.0, 0, 0)
+        page_call(9, self.slot, 0, 0)
     }
 
     /// Take back a page that we own. If somebody still has it, then this fails,
     /// or with `force`, they lose it.
     pub fn take_back(self, force: bool) -> Result<(), Error> {
-        page_call(10, self.0, 0, force as u64)
+        page_call(10, self.slot, 0, force as u64)
     }
 }
 
 /// A live page: it can change while we look at it, so all we get is atomics. If
 /// we can only read it, then storing something is a fault.
-pub struct LiveView(Page, usize);
+pub struct LiveView(Memory, usize);
 
-impl Page {
+impl Memory {
     pub fn live(self, place: usize, write: bool) -> Result<LiveView, Error> {
         self.map(place, 2 | write as u64).map(|address| LiveView(self, address))
     }
@@ -275,7 +304,7 @@ impl core::ops::Deref for LiveView {
 }
 impl Drop for LiveView {
     fn drop(&mut self) {
-        let _ = page_call(8, self.0 .0, 0, 0);
+        let _ = page_call(8, self.0.slot, 0, 0);
     }
 }
 
@@ -296,30 +325,30 @@ fn page_call_for(
 }
 
 impl core::ops::Deref for ReadView {
-    type Target = [u8; PAGE_SIZE];
-    fn deref(&self) -> &[u8; PAGE_SIZE] {
-        unsafe { &*(self.1 as *const _) }
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.1 as *const u8, self.0.pages * PAGE_SIZE) }
     }
 }
 impl core::ops::Deref for WriteView {
-    type Target = [u8; PAGE_SIZE];
-    fn deref(&self) -> &[u8; PAGE_SIZE] {
-        unsafe { &*(self.1 as *const _) }
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.1 as *const u8, self.0.pages * PAGE_SIZE) }
     }
 }
 impl core::ops::DerefMut for WriteView {
-    fn deref_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
-        unsafe { &mut *(self.1 as *mut _) }
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.1 as *mut u8, self.0.pages * PAGE_SIZE) }
     }
 }
 impl Drop for ReadView {
     fn drop(&mut self) {
-        let _ = page_call(8, self.0 .0, 0, 0);
+        let _ = page_call(8, self.0.slot, 0, 0);
     }
 }
 impl Drop for WriteView {
     fn drop(&mut self) {
-        let _ = page_call(8, self.0 .0, 0, 0);
+        let _ = page_call(8, self.0.slot, 0, 0);
     }
 }
 
@@ -382,51 +411,58 @@ impl Thread {
         Ok(asked)
     }
 
-    /// Put a program in our own `pages`, lend them to the thread, and start it.
-    /// It has no other capabilities than the ones it was given before. `place` is
-    /// free in our address space.
+    /// Start a program in memory that we own, and lend it what it needs of that.
+    /// It has no other capabilities than the ones it was given before.
     ///
-    /// The image has to be made for this: see CHILD in build.sh. The pages are in
-    /// use until `clean_up`. Returns how many it needed.
-    pub fn load(self, image: &[u8], pages: &[Page], place: usize, argument: u64, priority: u64)
-        -> Result<usize, Error> {
+    /// The image has to be made for this: see build.sh. We need four empty
+    /// `slots`, and `place` has to be free in our address space.
+    pub fn load(self, image: &[u8], memory: Memory, slots: [u64; 4], place: usize, argument: u64,
+        priority: u64) -> Result<Loaded, Error> {
         let word = |i: usize| u64::from_le_bytes(image[8 * i..][..8].try_into().unwrap());
-        let [entry, text_end, rodata_end, data_end, stack_bottom, stack_top] =
-            [0, 1, 2, 3, 4, 5].map(word);
+        let [entry, text_end, rodata_end, data_end, stack_bottom, stack_top, file_end] =
+            [0, 1, 2, 3, 4, 5, 6].map(|i| word(i) as usize);
+        let (mut loaded, mut slots) = (Loaded { parts: [None; 4], rest: memory }, slots.iter());
         let parts = [
-            (WINDOW as u64, text_end, 4),
+            (WINDOW, text_end, 4), // code
             (text_end, rodata_end, 0),
             (rodata_end, data_end, 1),
             (stack_bottom, stack_top, 1),
         ];
-        let mut used = 0;
-        for (start, end, how) in parts {
-            for address in (start..end).step_by(PAGE_SIZE) {
-                let page = *pages.get(used).ok_or(Error::CannotMap)?;
-                let from = address as usize - WINDOW;
-                {
-                    let mut view = page.write(place)?;
-                    view.copy_from_slice(&image[from..from + PAGE_SIZE]);
-                    if how == 4 {
-                        publish_code(&view[..]);
-                    }
-                }
-                // Its slots are filled from the end, but not the very last one.
-                let slot = LAST_WORDS - 1 - used as u64;
-                self.give(if how == 1 { page.lend_to_write() } else { page.lend_to_read() }, slot)?;
-                self.map(slot, address, how)?;
-                used += 1;
+        for (i, (start, end, how)) in parts.into_iter().enumerate() {
+            let pages = (end - start) / PAGE_SIZE;
+            if pages == 0 {
+                continue;
             }
+            let (part, rest) = loaded.rest.split(pages, *slots.next().unwrap())?;
+            loaded.parts[i] = Some(part);
+            loaded.rest = rest;
+            {
+                let mut view = part.write(place)?;
+                // The file may end before this part does, or before it begins.
+                let from = (start - WINDOW).min(image.len());
+                let to = (end.min(file_end) - WINDOW).clamp(from, image.len());
+                view[..to - from].copy_from_slice(&image[from..to]);
+                view[to - from..].fill(0);
+                if how == 4 {
+                    publish_code(&view);
+                }
+            }
+            // Its slots are filled from the end, but not the very last one.
+            let slot = LAST_WORDS - 1 - i as u64;
+            self.give(if how == 1 { part.lend_to_write() } else { part.lend_to_read() }, slot)?;
+            self.map(slot, start as u64, how)?;
         }
-        self.start(entry, argument, priority)?;
-        Ok(used)
+        self.start(entry as u64, argument, priority)?;
+        Ok(loaded)
     }
 
-    /// Stop it, take back our pages, and empty its slots.
-    pub fn clean_up(self, pages: &[Page]) -> Result<(), Error> {
+    /// Stop it, take back our memory, and empty its slots.
+    pub fn clean_up(self, loaded: Loaded) -> Result<Memory, Error> {
         self.stop()?;
-        for page in pages {
-            page.take_back(true)?;
+        let mut memory = loaded.rest;
+        for part in loaded.parts.into_iter().flatten().rev() {
+            part.take_back(true)?;
+            memory = part.merge(memory)?;
         }
         for slot in 0..SLOTS {
             match page_call_for(self.0 + 1, 9, slot, 0, 0) {
@@ -435,7 +471,19 @@ impl Thread {
                 _ => {} // gone, or there was nothing
             }
         }
-        Ok(())
+        Ok(memory)
+    }
+}
+
+/// The memory that a program is using, and what is left.
+pub struct Loaded {
+    parts: [Option<Memory>; 4], // in this order
+    rest: Memory,
+}
+
+impl Loaded {
+    pub fn pages(&self) -> usize {
+        self.parts.iter().flatten().map(|part| part.pages).sum()
     }
 }
 
@@ -500,8 +548,8 @@ impl QueueSender {
             }
         }
         let end = End {
-            ours: Page(slots[0]).live(place, true)?,
-            theirs: Page(slots[1]).live(place + 1, false)?,
+            ours: Memory::page(slots[0]).live(place, true)?,
+            theirs: Memory::page(slots[1]).live(place + 1, false)?,
             signals_out: server,
             signals_in: reply,
         };
@@ -520,7 +568,7 @@ impl QueueReceiver {
     /// empty, so that nobody can take them away from us. `reply` is a slot for
     /// the capability to signal the producer.
     pub fn accept(
-        clients: Receiver, reply: Sender, items: Page, counts: Page, place: usize)
+        clients: Receiver, reply: Sender, items: Memory, counts: Memory, place: usize)
         -> Result<Self, Error> {
         for question in [ITEMS_PAGE, COUNTS_PAGE] {
             let request = clients.receive_into(reply)?;
@@ -617,8 +665,9 @@ impl PrintPage {
 
     /// Print up to a page, using this place in our address space.
     pub fn print(&mut self, place: usize, text: &[u8]) -> Result<(), Error> {
-        Page(self.slot).write(place)?[..text.len()].copy_from_slice(text);
-        Page(self.slot).give_up()?;
+        let page = Memory::page(self.slot);
+        page.write(place)?[..text.len()].copy_from_slice(text);
+        page.give_up()?;
         self.ask(text.len())
     }
 }

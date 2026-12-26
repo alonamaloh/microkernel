@@ -25,8 +25,8 @@ fn hardware(t: &PageTables, root: usize, va: u64) -> Option<(u64, u64)> {
 fn main() {
     let p = |user, write, exec, device| Perms { user, write, exec, device };
     // All-zero bytes are a valid value of this type, as in the kernel's .bss.
-    let mut t: Box<PageTables> = Box::new(unsafe { core::mem::zeroed() });
-    t.init(BASE, 0x4020_0000, 0x4200_0000);
+    let mut t: Box<PageTables> = unsafe { Box::new_zeroed().assume_init() };
+    t.init(BASE, 0x4020_0000, 0x4400_0000);
     let a = t.new_space().unwrap();
     let b = t.new_space().unwrap();
 
@@ -59,8 +59,8 @@ fn main() {
     assert!(matches!(try_map(0x1000, 0x5000_9000, p(true, true, true, false)), Err(Forbidden)));
     assert!(matches!(try_map(0x1000, BASE, rw), Err(Forbidden)));
     // Distant pages each need new tables, so the pool runs out eventually.
-    let mut i = 2;
-    while try_map(i << 30, 0x5000_9000, rw).is_ok() { i += 1; }
-    assert!(matches!(try_map(i << 30, 0x5000_9000, rw), Err(OutOfTables)));
+    let mut i = 1 << 10;
+    while try_map(i << 21, 0x5000_9000, rw).is_ok() { i += 1; }
+    assert!(matches!(try_map(i << 21, 0x5000_9000, rw), Err(OutOfTables)));
     println!("paging host test: passed");
 }
