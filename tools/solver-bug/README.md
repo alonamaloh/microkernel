@@ -15,4 +15,5 @@ This is why all our scripts use `-V spinoff-all`: every function gets a new proc
 
 This is a known bug in Z3 (issue 11649), fixed in 5.4.2. It is not a contradiction in
 our assumptions. `REPORT.md` has a much smaller example, and `VERUS-REPORT.md` is a
-draft for Verus, which still ships 4.16.0. It has not been sent to anyone.
+draft for Verus, which still ships 4.16.0. We decided not to send it. Our scripts use
+Z3 5.5.0 instead: see `../solver.sh`.

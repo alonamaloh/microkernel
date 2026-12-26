@@ -21,6 +21,13 @@ fn start(program: &[u8], memory: Memory, argument: u64) -> Loaded {
     THREAD.load(program, memory, &EMPTY_SLOTS, 0, argument, 1).unwrap()
 }
 
+/// What the child sends us. It must not be a signal that an earlier child has ended.
+fn answer() -> u64 {
+    let message = FROM_CHILD.receive().unwrap();
+    assert!(message.badge != NEWS, "somebody ended whom I did not wait for");
+    message.value
+}
+
 fn wait_until_it_ends() {
     while FROM_CHILD.receive().unwrap().badge != NEWS {}
 }
@@ -31,7 +38,7 @@ extern "C" fn main(free_pages: usize, first_page: usize) -> ! {
     const TIMES: u64 = 1000;
     for n in 2..2 + TIMES {
         let loaded = start(CHILD, memory, n);
-        assert_eq!(FROM_CHILD.receive().unwrap().value, n * n);
+        assert_eq!(answer(), n * n);
         wait_until_it_ends();
         memory = THREAD.clean_up(loaded).unwrap();
     }
@@ -47,13 +54,18 @@ extern "C" fn main(free_pages: usize, first_page: usize) -> ! {
     let (mut running, mut slow) = (0, 0);
     for _ in 0..100 {
         let loaded = start(CHILD, memory, 0);
-        FROM_CHILD.receive().unwrap();
+        answer();
         for _ in 0..10_000 {
             core::hint::spin_loop();
         }
         // It may be running, so nobody can take away its page tables now.
         assert_eq!(THREAD.strip(memory), Err(Error::NoCapability));
         let asked = THREAD.stop().unwrap();
+        if asked > 1 {
+            // It was running, so its core ended it, and that tells us. (If it was only
+            // ready to run, `stop` just takes it out of the queue, without a signal.)
+            wait_until_it_ends();
+        }
         running += (asked > 1) as u32;
         slow += (asked > 5_000) as u32;
         memory = THREAD.clean_up(loaded).unwrap();
@@ -62,14 +74,14 @@ extern "C" fn main(free_pages: usize, first_page: usize) -> ! {
     println!("stopped 100 programs that would have run forever");
 
     let loaded = start(SIEVE, memory, 0);
-    let (primes, used) = (FROM_CHILD.receive().unwrap().value, loaded.pages() / 256);
+    let (primes, used) = (answer(), loaded.pages() / 256);
     wait_until_it_ends();
     memory = THREAD.clean_up(loaded).unwrap();
     println!("a program with {used} MB of memory found {primes} primes below 50 million");
 
     if memory.pages > 0xd_0000 {
         let loaded = start(GIANT, memory, 0);
-        let good = FROM_CHILD.receive().unwrap().value;
+        let good = answer();
         let (used, tables) = (loaded.pages() / 256, loaded.table_pages() * 4);
         wait_until_it_ends();
         memory = THREAD.clean_up(loaded).unwrap();

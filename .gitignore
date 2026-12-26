@@ -1,4 +1,5 @@
 /tools/verus/
+/tools/z3/
 target/
 .DS_Store
 *~

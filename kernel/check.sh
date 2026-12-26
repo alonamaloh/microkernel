@@ -1,22 +1,18 @@
 #!/bin/bash
 # Quick check while editing: verify our own proofs, and test the page tables and
 # the queue on this Mac. Takes about a minute.
-#
-# Always use "-V spinoff-all": it gives every function a solver process of its
-# own. Without it, Verus sends many to the same one, and we have seen that call a
-# wrong version of `Queue::remove` proved, because of what it had seen before
-# (Verus 0.2026.12.20.7c69201 with Z3 4.16.0).
-# ./run.sh does the full build, which also re-verifies Verus's library.
+# ./run.sh also builds the kernel, and boots it.
 cd "$(dirname "$0")"
+source ../tools/solver.sh
 verus=../tools/verus/verus
 mkdir -p target
 pids=()
-{ $verus --crate-type=lib src/lib.rs --no-cheating --num-threads 4 -V spinoff-all "$@"; } &
+{ $verus --crate-type=lib src/lib.rs --no-cheating --num-threads 4 $solver "$@"; } &
 pids+=($!)
 { $verus tests/space_host.rs --no-verify --compile -O -o target/space_host >target/space_host.log 2>&1 \
     && target/space_host || { cat target/space_host.log; exit 1; }; } &
 pids+=($!)
-{ $verus --crate-type=lib ../queue/src/lib.rs --no-cheating -V spinoff-all; } &
+{ $verus --crate-type=lib ../queue/src/lib.rs --no-cheating $solver; } &
 pids+=($!)
 { (cd ../queue && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
     cargo test -q --release) >target/queue_test.log 2>&1 \

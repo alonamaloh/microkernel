@@ -9,6 +9,7 @@ runs in QEMU.
 You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`).
 
     tools/get-verus.sh      # once: fetch the exact Verus version we use
+    tools/get-z3.sh         # once: and a newer solver than the one it comes with
     cd kernel
     ./check.sh              # check our proofs (about a minute)
     ./run.sh                # verify everything, build and boot (about 2 minutes)
