@@ -14,7 +14,7 @@ use user::{serial_port, stop, Page, Receiver, Sender, PAGE_SIZE};
 
 const CLIENTS: Receiver = Receiver(0);
 const REPLY: Sender = Sender(1); // to whoever wants to use its page
-const MAX_BADGE: usize = 3;
+const MAX_BADGE: usize = 4;
 
 /// The page that we lend to a client.
 fn page_for(client: usize) -> Page {

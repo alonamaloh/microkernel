@@ -32,6 +32,7 @@ trap 'rm -f "$log"' EXIT
 output=$(<"$log")
 answers=$(sed -n 's/.*its square is \([0-9]*\).*/\1/p' <<<"$output")
 # The sender prints twice using a page that the console server lends to it.
+grep -q 'numbers came through the queue, all in order' <<<"$output" || answers="no queue"
 pages=$(grep -c '^\[1\] .* page' <<<"$output")
 if [ "$answers" = "${expected%$'\n'}" ] && [ "$pages" = 2 ] && grep -q 'powering off' <<<"$output"
 then echo "typing test: passed"

@@ -41,6 +41,10 @@ const NEVER: usize = 6; // nobody can send here: a place to wait forever
 const NOBODY_LISTENS: usize = 7;
 #[cfg(feature = "hostile")]
 const TO_VICTIM: usize = 8;
+#[cfg(not(feature = "hostile"))]
+const TO_CONSUMER: usize = 9;
+#[cfg(not(feature = "hostile"))]
+const TO_PRODUCER: usize = 10;
 
 const DEVICES: [bool; ENDPOINTS] = {
     let mut devices = [false; ENDPOINTS];
@@ -104,7 +108,7 @@ struct Program {
 
 /// Every user program. Servers run ahead of their clients, so that they answer
 /// at once. The busy program gets whatever time is left.
-const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 6 };
+const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 8 };
 fn programs() -> [Program; PROGRAMS] {
     let hostile = cfg!(feature = "hostile");
     [
@@ -112,10 +116,11 @@ fn programs() -> [Program; PROGRAMS] {
             image: image!("console"),
             serial_port: true,
             // Slot 1 is for replying to a client. Then there is a page to lend
-            // to each of the clients 1 to 3.
+            // to each of the clients 1 to 4.
             caps: slots([
                 receive(TO_CONSOLE),
                 None,
+                page(free_page!(), false),
                 page(free_page!(), false),
                 page(free_page!(), false),
                 page(free_page!(), false),
@@ -182,6 +187,26 @@ fn programs() -> [Program; PROGRAMS] {
                 slots([send(TO_CONSOLE, 2), send(INPUT, 2), receive(NEVER)])
             },
             priority: 0,
+        },
+        #[cfg(not(feature = "hostile"))]
+        Program { // sends numbers to the next one, through shared memory
+            image: image!("producer"),
+            serial_port: false,
+            caps: slots([None, send(TO_CONSUMER, 1), reply(TO_PRODUCER)]),
+            priority: 1,
+        },
+        #[cfg(not(feature = "hostile"))]
+        Program { // consumer. It owns both pages of the queue
+            image: image!("consumer"),
+            serial_port: false,
+            caps: slots([
+                send(TO_CONSOLE, 4),
+                receive(TO_CONSUMER),
+                None,
+                page(free_page!(), true),
+                page(free_page!(), true),
+            ]),
+            priority: 1,
         },
         #[cfg(feature = "hostile")]
         Program { // borrows a page, and does not want to give it back

@@ -50,6 +50,11 @@ somebody else, by rules like those of Rust's borrow checker:
 and of the translations that the cores remember. `theorem_revoke` says that when
 an owner takes something back, no copy is left anywhere.
 
+`queue/` is verified too: a fast queue between two programs, through live pages.
+Its theorems say that every item arrives, in order, and that neither side sleeps
+through a wake-up, if both use this library. If one side does not, the other may
+receive nonsense, but it never goes out of bounds.
+
 Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `mmu.rs`,
 `image.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
 

@@ -4,6 +4,9 @@ name = "user"
 version = "0.1.0"
 edition = "2021"
 
+[dependencies]
+queue = { path = "../queue" }
+
 [profile.release]
 panic = "abort"
 debug = true  # for debuggers: none of it ends up in the images

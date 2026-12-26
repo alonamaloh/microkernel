@@ -22,8 +22,12 @@ pub const ENDPOINTS: usize = 12;
 pub const SLOTS: usize = 8;  // capabilities per thread
 pub const LEVELS: usize = 4; // priorities, 0 to 3; higher ones run first
 
-/// The badge on messages that come from a device. No capability can have it.
-pub const INTERRUPT_BADGE: u64 = 0xffff_ffff_ffff_ffff;
+/// The badge on messages that say only that something happened, not from a `send`.
+/// The message is a set of bits that says who signalled. No capability can have
+/// this badge.
+pub const NEWS_BADGE: u64 = 0xffff_ffff_ffff_ffff;
+/// The endpoint's device has interrupted. The other bits are for threads.
+pub const DEVICE_BIT: u64 = 0x8000_0000_0000_0000;
 
 #[derive(Clone, Copy)]
 pub enum Object {
@@ -95,7 +99,7 @@ pub struct Endpoint {
     pub waiting: Queue,
     pub receivers: bool,  // are the waiters receivers, or senders?
     pub device: bool,     // does a device send its interrupts here?
-    pub pending: bool,    // an interrupt that nobody has received yet
+    pub pending: u64,     // who has signalled, that nobody has heard about yet
 }
 
 pub struct Kernel {
@@ -165,7 +169,7 @@ pub struct AbsEndpoint {
     pub waiting: Seq<usize>,
     pub receivers: bool,
     pub device: bool,
-    pub pending: bool,
+    pub pending: u64,
 }
 
 /// The capability in a slot, if the number makes sense and the slot is full.
@@ -328,18 +332,21 @@ pub open spec fn wake_spec(s: Abs, e: int) -> Abs {
 /// Is there already something to receive on `r`? Then nobody can wait there
 /// for a reply.
 pub open spec fn reply_busy(s: Abs, r: int) -> bool {
-    s.endpoints[r].pending
+    s.endpoints[r].pending != 0
         || s.endpoints[r].waiting.len() > 0 && !s.endpoints[r].receivers
 }
 
-/// A device interrupts. Its message goes to the first thread waiting to receive
-/// on `e`, or else the endpoint remembers it.
-pub open spec fn signal_spec(s: Abs, e: int) -> Abs {
+/// The bit for a thread that signals with this badge.
+pub open spec fn bit_of(badge: u64) -> u64 { 1u64 << (badge % 63) }
+
+/// A device interrupts, or a thread signals. The news goes to the first thread
+/// waiting to receive on `e`, or else the endpoint remembers it.
+pub open spec fn signal_spec(s: Abs, e: int, bits: u64) -> Abs {
     let ep = s.endpoints[e];
     if ep.waiting.len() > 0 && ep.receivers {
-        arrive_spec(s, e, 0, INTERRUPT_BADGE, 0, None)
+        arrive_spec(s, e, bits, NEWS_BADGE, 0, None)
     } else {
-        Abs { endpoints: s.endpoints.update(e, AbsEndpoint { pending: true, ..ep }), ..s }
+        pending_spec(s, e, ep.pending | bits)
     }
 }
 
@@ -444,9 +451,9 @@ pub open spec fn call_spec(
 pub open spec fn receive_spec(s: Abs, core: int, e: usize, into: Option<usize>) -> Abs {
     let a = s.current[core].unwrap();
     let ep = s.endpoints[e as int];
-    if ep.pending {
-        let s = message_spec(result_spec(s, core, OK), a, 0, INTERRUPT_BADGE, false);
-        Abs { endpoints: s.endpoints.update(e as int, AbsEndpoint { pending: false, ..ep }), ..s }
+    if ep.pending != 0 {
+        let s = message_spec(result_spec(s, core, OK), a, ep.pending, NEWS_BADGE, false);
+        pending_spec(s, e as int, 0)
     } else if ep.waiting.len() > 0 && !ep.receivers {
         let b = ep.waiting[0] as int;
         let m = moved(s.caps, b, s.states[b]->BlockedSending_pass, a as int, into);
@@ -630,6 +637,10 @@ pub open spec fn syscall_spec(s: Abs, core: int) -> Abs {
             Some(_) => result_spec(s, core, OK),
             None => result_spec(s, core, NO_CAPABILITY),
         },
+        Request::Signal { slot } => match send_right(s.caps[a], slot) {
+            Some((e, badge)) => signal_spec(result_spec(s, core, OK), e as int, bit_of(badge)),
+            None => result_spec(s, core, NO_CAPABILITY),
+        },
         Request::Map { slot, address, write, live } =>
             map_spec(s, core, slot, address, write, live),
         Request::Unmap { slot } => unmap_spec(s, core, slot),
@@ -714,7 +725,7 @@ pub open spec fn handle_spec(s: Abs, core: int, regs: Regs, event: Event) -> Abs
 pub open spec fn event_spec(s: Abs, core: int, regs: Regs, event: Event) -> Abs {
     if s.current[core] is None {
         match event {
-            Event::Interrupt { endpoint } => signal_spec(s, endpoint as int),
+            Event::Interrupt { endpoint } => signal_spec(s, endpoint as int, DEVICE_BIT),
             _ => s,
         }
     } else {
@@ -723,7 +734,7 @@ pub open spec fn event_spec(s: Abs, core: int, regs: Regs, event: Event) -> Abs 
             Event::SystemCall => syscall_spec(s, core),
             Event::Fault => fault_spec(s, core),
             Event::TimeUp => preempt_spec(s, core),
-            Event::Interrupt { endpoint } => signal_spec(s, endpoint as int),
+            Event::Interrupt { endpoint } => signal_spec(s, endpoint as int, DEVICE_BIT),
             Event::Nothing => s,
         }
     }
@@ -832,7 +843,7 @@ pub open spec fn cap_ok(c: Cap) -> bool {
     &&& c.object matches Object::Endpoint(e) ==> e < ENDPOINTS && c.mapped is None
     &&& c.object is Memory ==> (c.send ==> c.receive) && (!c.own ==> c.receive)
     &&& c.mapped matches Some(k) ==> k < WINDOW_PAGES && c.receive
-    &&& c.badge != INTERRUPT_BADGE
+    &&& c.badge != NEWS_BADGE
 }
 
 /// Do these capabilities allow sending to `e` with this badge?
@@ -1021,7 +1032,7 @@ impl Abs {
         &&& forall|e: int| 0 <= e < ENDPOINTS ==>
                 (#[trigger] self.endpoints[e]).waiting.no_duplicates()
         // Nobody waits for something that has already arrived.
-        &&& forall|e: int| 0 <= e < ENDPOINTS && (#[trigger] self.endpoints[e]).pending ==>
+        &&& forall|e: int| 0 <= e < ENDPOINTS && (#[trigger] self.endpoints[e]).pending != 0 ==>
                 self.endpoints[e].waiting.len() == 0 || !self.endpoints[e].receivers
         // Whoever waits is allowed to, and waits in the endpoint's direction.
         &&& forall|t: int| 0 <= t < THREADS ==> match #[trigger] self.states[t] {
@@ -1141,7 +1152,11 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int)
             // has agreed to accept one, are the sender's to give.
             State::BlockedReceiving { endpoint, into } => untouched
                 || after.states[t] == State::Ready && exists|badge: u64|
-                    #[trigger] may_send(s.caps[a], endpoint, badge) && {
+                    #[trigger] may_send(s.caps[a], endpoint, badge)
+                    && if request(s.regs[a]) is Signal {
+                        after.caps[t] == s.caps[t] && after.regs[t]
+                            == with_message(s.regs[t], bit_of(badge), NEWS_BADGE, false)
+                    } else {
                         let m = moved(s.caps, a, pass(s.regs[a]), t, into);
                         &&& after.regs[t] == with_message(
                                 s.regs[t], message(s.regs[a]), badge, m is Some)
@@ -1173,6 +1188,7 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int)
     match request(s.regs[a]) {
         Request::Send { slot, .. } => { lemma_isolation_send(s, core, slot); }
         Request::Call { slot, .. } => { lemma_isolation_send(s, core, slot); }
+        Request::Signal { slot } => { lemma_isolation_send(s, core, slot); }
         Request::Receive { slot, into } => {
             lemma_rights(s.caps[a], slot);
             if let (Some(e), Some(into)) = (receive_right(s.caps[a], slot), into_spec(into)) {
@@ -1180,7 +1196,7 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int)
                 if ep.waiting.len() > 0 {
                     let b = ep.waiting[0] as int;
                     assert(ep.waiting.contains(ep.waiting[0]));
-                    if !ep.pending && !ep.receivers && b == t {
+                    if ep.pending == 0 && !ep.receivers && b == t {
                         let m = moved(s.caps, b, s.states[b]->BlockedSending_pass, a, into);
                         assert(syscall_spec(s, core).caps[t] == transfer_spec(s, t, a, m).caps[t]);
                     }
@@ -1537,6 +1553,7 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize)
     assert(caps_ok(s.caps[a]));
     match request(s.regs[a]) {
         Request::Send { slot, .. } => { lemma_rights(s.caps[a], slot); }
+        Request::Signal { slot } => { lemma_rights(s.caps[a], slot); }
         Request::Call { slot, reply_slot, .. } => {
             lemma_rights(s.caps[a], slot);
             lemma_rights(s.caps[a], reply_slot);
@@ -1559,19 +1576,22 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize)
     }
 }
 
-/// NO LOST INTERRUPTS. An interrupt's message reaches a waiting thread at once,
-/// or else the next thread that receives on that endpoint.
-pub proof fn theorem_interrupt_is_not_lost(s: Abs, e: usize, core: int, into: Option<usize>)
-    requires s.inv(), e < ENDPOINTS, 0 <= core < CORES, s.current[core] is Some,
+/// NO LOST SIGNALS. News, whether from a device or a thread, reaches a waiting
+/// thread at once, or else the next thread that receives on that endpoint. It
+/// may come together with earlier news, and that is not lost either.
+pub proof fn theorem_signal_is_not_lost(
+    s: Abs, e: usize, bits: u64, core: int, into: Option<usize>)
+    requires s.inv(), e < ENDPOINTS, bits != 0, 0 <= core < CORES, s.current[core] is Some,
     ensures ({
-        let after = signal_spec(s, e as int);
+        let after = signal_spec(s, e as int, bits);
         let ep = s.endpoints[e as int];
+        let hears = |r: Regs| badge(r) == NEWS_BADGE
+            && message(r) & bits == bits && message(r) & ep.pending == ep.pending;
         if ep.waiting.len() > 0 && ep.receivers {
             let t = ep.waiting[0] as int;
-            after.states[t] == State::Ready && badge(after.regs[t]) == INTERRUPT_BADGE
+            after.states[t] == State::Ready && hears(after.regs[t])
         } else {
-            badge(receive_spec(after, core, e, into).regs[s.current[core].unwrap() as int])
-                == INTERRUPT_BADGE
+            hears(receive_spec(after, core, e, into).regs[s.current[core].unwrap() as int])
         }
     }),
 {
@@ -1579,14 +1599,24 @@ pub proof fn theorem_interrupt_is_not_lost(s: Abs, e: usize, core: int, into: Op
     if ep.waiting.len() > 0 { assert(ep.waiting.contains(ep.waiting[0])); }
     let a = s.current[core].unwrap() as int;
     assert(user_mode(s.regs[a]));
+    let old = ep.pending;
+    assert(bits & bits == bits && (old | bits) & bits == bits
+        && (old | bits) & old == old && bits & 0 == 0) by (bit_vector);
+    assert(bits != 0 ==> (old | bits) != 0) by (bit_vector);
 }
 
-/// NO FORGED INTERRUPTS. No thread can send a message with that badge.
-pub proof fn theorem_interrupts_are_genuine(s: Abs, t: int, e: usize)
+/// NO FORGED INTERRUPTS. No thread can send a message with that badge, and when
+/// it signals, that is never taken for a device.
+pub proof fn theorem_interrupts_are_genuine(s: Abs, t: int, e: usize, badge: u64)
     requires s.inv(), 0 <= t < THREADS,
-    ensures !may_send(s.caps[t], e, INTERRUPT_BADGE),
+    ensures
+        !may_send(s.caps[t], e, NEWS_BADGE),
+        bit_of(badge) & DEVICE_BIT == 0,
+        bit_of(badge) != 0,
 {
     assert(caps_ok(s.caps[t]));
+    assert((1u64 << (badge % 63)) & 0x8000_0000_0000_0000 == 0
+        && (1u64 << (badge % 63)) != 0) by (bit_vector);
 }
 
 /// NO LOST REPLIES. Once a server has taken a caller's message, a reply that
@@ -1597,8 +1627,8 @@ pub proof fn theorem_reply_is_not_lost(
     pass: Option<Pass>)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, e < ENDPOINTS, r < ENDPOINTS,
-        slot_ok(into), e != r, s.endpoints[r as int].waiting.len() == 0, !s.endpoints[r as int].pending,
-        !s.endpoints[e as int].pending,
+        slot_ok(into), e != r, s.endpoints[r as int].waiting.len() == 0, s.endpoints[r as int].pending == 0,
+        s.endpoints[e as int].pending == 0,
         // The first thread in the server's queue is making a call.
         s.endpoints[e as int].waiting.len() > 0, !s.endpoints[e as int].receivers,
         s.states[s.endpoints[e as int].waiting[0] as int] is BlockedSending,
@@ -1909,7 +1939,7 @@ impl Kernel {
             forall|p: int| 0 <= p < LEVELS ==> (#[trigger] k@.ready[p]).len() == 0,
             top(k@.ready, LEVELS as int) is None,
             forall|e: int| 0 <= e < ENDPOINTS ==> (#[trigger] k@.endpoints[e]).waiting.len() == 0
-                && !k@.endpoints[e].pending && k@.endpoints[e].device == devices[e],
+                && k@.endpoints[e].pending == 0 && k@.endpoints[e].device == devices[e],
     {
         let k = Kernel {
             threads: [
@@ -1950,10 +1980,10 @@ impl Kernel {
 
     fn quiet(device: bool) -> (e: Endpoint)
         ensures
-            e.waiting.items@.len() == 0, !e.pending, e.device == device,
+            e.waiting.items@.len() == 0, e.pending == 0, e.device == device,
             forall|ts: Seq<Thread>| #[trigger] e.waiting.wf(ts),
     {
-        Endpoint { waiting: Queue::empty(), receivers: false, device, pending: false }
+        Endpoint { waiting: Queue::empty(), receivers: false, device, pending: 0 }
     }
 
     /// Do everything that one kernel entry does. Returns `None`, having changed
@@ -2017,12 +2047,14 @@ impl Kernel {
                         stopped = Some(t);
                     }
                     Event::TimeUp => self.preempt(core),
-                    Event::Interrupt { endpoint } => self.signal(endpoint),
+                    Event::Interrupt { endpoint } => self.signal(endpoint, DEVICE_BIT),
                     Event::Nothing => {}
                 }
             }
             None => {
-                if let Event::Interrupt { endpoint } = event { self.signal(endpoint); }
+                if let Event::Interrupt { endpoint } = event {
+                    self.signal(endpoint, DEVICE_BIT);
+                }
             }
         }
         self.schedule(core);
@@ -2077,24 +2109,24 @@ impl Kernel {
         None
     }
 
-    /// A device that uses endpoint `e` interrupts.
-    fn signal(&mut self, e: usize)
+    /// Something happened that whoever receives on `e` should know about.
+    fn signal(&mut self, e: usize, bits: u64)
         requires old(self).inv(), e < ENDPOINTS,
-        ensures final(self).inv(), final(self)@ == signal_spec(old(self)@, e as int),
+        ensures final(self).inv(), final(self)@ == signal_spec(old(self)@, e as int, bits),
     {
         match self.first_waiter(e) {
             Some(_) if self.endpoints[e].receivers => {
-                self.arrive(e, 0, INTERRUPT_BADGE, 0, None);
+                self.arrive(e, bits, NEWS_BADGE, 0, None);
             }
-            _ => self.set_pending(e, true),
+            _ => self.set_pending(e, self.endpoints[e].pending | bits),
         }
-        assert(self@ =~= signal_spec(old(self)@, e as int));
+        assert(self@ =~= signal_spec(old(self)@, e as int, bits));
     }
 
-    fn set_pending(&mut self, e: usize, pending: bool)
+    fn set_pending(&mut self, e: usize, pending: u64)
         requires
             old(self).inv(), e < ENDPOINTS,
-            pending ==> old(self)@.endpoints[e as int].waiting.len() == 0
+            pending != 0 ==> old(self)@.endpoints[e as int].waiting.len() == 0
                 || !old(self)@.endpoints[e as int].receivers,
         ensures
             final(self).inv(),
@@ -2377,6 +2409,13 @@ impl Kernel {
             }
             Request::Acknowledge { slot } => match self.receive_right(a, slot) {
                 Some(_) => self.finish(core, OK),
+                None => self.finish(core, NO_CAPABILITY),
+            },
+            Request::Signal { slot } => match self.send_right(a, slot) {
+                Some((e, badge)) => {
+                    self.finish(core, OK);
+                    self.signal(e, 1u64 << (badge % 63));
+                }
                 None => self.finish(core, NO_CAPABILITY),
             },
             Request::Map { slot, address, write, live } =>
@@ -2781,7 +2820,7 @@ impl Kernel {
         ensures b == reply_busy(self@, r as int),
     {
         let first = self.first_waiter(r);
-        self.endpoints[r].pending || first.is_some() && !self.endpoints[r].receivers
+        self.endpoints[r].pending != 0 || first.is_some() && !self.endpoints[r].receivers
     }
 
     /// The first sender waiting on `e` has had its message taken.
@@ -2811,7 +2850,7 @@ impl Kernel {
         let _ = self.endpoints[e].waiting.pop(&mut self.threads);
         assert forall|f: int| 0 <= f < ENDPOINTS implies
             (#[trigger] self.endpoints@[f]).waiting.wf(self.threads@) by {}
-        let busy = self.endpoints[r].pending || !self.endpoints[r].receivers
+        let busy = self.endpoints[r].pending != 0 || !self.endpoints[r].receivers
             && !self.endpoints[r].waiting.is_empty(Ghost(self.threads@));
         let allowed = has_receive(&self.threads[b].caps, r);
         assert(self@.caps[b as int] == self.threads@[b as int].caps@);
@@ -2910,10 +2949,11 @@ impl Kernel {
             final(self)@ == receive_spec(old(self)@, core as int, e, into),
     {
         let a = self.current[core].unwrap();
-        if self.endpoints[e].pending {
+        let news = self.endpoints[e].pending;
+        if news != 0 {
             self.finish(core, OK);
-            self.deliver(a, 0, INTERRUPT_BADGE, false);
-            self.set_pending(e, false);
+            self.deliver(a, news, NEWS_BADGE, false);
+            self.set_pending(e, 0);
             assert(self@ =~= receive_spec(old(self)@, core as int, e, into));
             return;
         }
@@ -3693,7 +3733,7 @@ pub open spec fn may_block(s: Abs, core: int, e: int, state: State) -> bool {
     let caps = s.caps[s.current[core].unwrap() as int];
     &&& s.endpoints[e].waiting.len() == 0
             || s.endpoints[e].receivers == (state is BlockedReceiving)
-    &&& state is BlockedReceiving ==> !s.endpoints[e].pending
+    &&& state is BlockedReceiving ==> s.endpoints[e].pending == 0
     &&& match state {
         State::BlockedSending { endpoint, badge, reply, into, .. } =>
             endpoint == e && may_send(caps, endpoint, badge) && slot_ok(into)
@@ -3740,11 +3780,11 @@ pub proof fn theorem_entries_keep_invariant(s: Abs, core: int, regs: Regs, event
             Event::SystemCall => { lemma_syscall_inv(ran, core); }
             Event::Fault => { lemma_fault_inv(ran, core); }
             Event::TimeUp => { lemma_preempt_inv(ran, core); }
-            Event::Interrupt { endpoint } => { lemma_signal_inv(ran, endpoint as int); }
+            Event::Interrupt { endpoint } => { lemma_signal_inv(ran, endpoint as int, DEVICE_BIT); }
             Event::Nothing => {}
         }
     } else if let Event::Interrupt { endpoint } = event {
-        lemma_signal_inv(s, endpoint as int);
+        lemma_signal_inv(s, endpoint as int, DEVICE_BIT);
     }
     lemma_schedule_inv(event_spec(s, core, regs, event), core);
 }
@@ -3795,14 +3835,14 @@ proof fn lemma_fault_inv(s: Abs, core: int)
         #[trigger] s2.states[i] == s.states[i] by {}
 }
 
-pub open spec fn pending_spec(s: Abs, e: int, pending: bool) -> Abs {
+pub open spec fn pending_spec(s: Abs, e: int, pending: u64) -> Abs {
     Abs { endpoints: s.endpoints.update(e, AbsEndpoint { pending, ..s.endpoints[e] }), ..s }
 }
 
-proof fn lemma_pending_inv(s: Abs, e: int, pending: bool)
+proof fn lemma_pending_inv(s: Abs, e: int, pending: u64)
     requires
         s.inv(), 0 <= e < ENDPOINTS,
-        pending ==> s.endpoints[e].waiting.len() == 0 || !s.endpoints[e].receivers,
+        pending != 0 ==> s.endpoints[e].waiting.len() == 0 || !s.endpoints[e].receivers,
     ensures pending_spec(s, e, pending).inv(),
 {
     let s2 = pending_spec(s, e, pending);
@@ -3811,15 +3851,15 @@ proof fn lemma_pending_inv(s: Abs, e: int, pending: bool)
             && s2.endpoints[f].receivers == s.endpoints[f].receivers by {}
 }
 
-proof fn lemma_signal_inv(s: Abs, e: int)
+proof fn lemma_signal_inv(s: Abs, e: int, bits: u64)
     requires s.inv(), 0 <= e < ENDPOINTS,
-    ensures signal_spec(s, e).inv(),
+    ensures signal_spec(s, e, bits).inv(),
 {
     let ep = s.endpoints[e];
     if ep.waiting.len() > 0 && ep.receivers {
-        lemma_arrive_inv(s, e, 0, INTERRUPT_BADGE, 0, None);
+        lemma_arrive_inv(s, e, bits, NEWS_BADGE, 0, None);
     } else {
-        lemma_pending_inv(s, e, true);
+        lemma_pending_inv(s, e, ep.pending | bits);
     }
 }
 
@@ -3886,9 +3926,9 @@ proof fn lemma_receive_inv(s: Abs, core: int, e: usize, into: Option<usize>)
     let a = s.current[core].unwrap();
     lemma_result_inv(s, core, OK);
     let s1 = result_spec(s, core, OK);
-    if ep.pending {
-        lemma_message_inv(s1, a, 0, INTERRUPT_BADGE, false);
-        lemma_pending_inv(message_spec(s1, a, 0, INTERRUPT_BADGE, false), e as int, false);
+    if ep.pending != 0 {
+        lemma_message_inv(s1, a, ep.pending, NEWS_BADGE, false);
+        lemma_pending_inv(message_spec(s1, a, ep.pending, NEWS_BADGE, false), e as int, 0);
     } else if ep.waiting.len() > 0 && !ep.receivers {
         let b = ep.waiting[0] as int;
         assert(ep.waiting.contains(ep.waiting[0]));
@@ -4017,6 +4057,12 @@ proof fn lemma_syscall_inv(s: Abs, core: int)
                 (send_right(s.caps[a], slot), receive_right(s.caps[a], reply_slot),
                     into_spec(into)) {
                 lemma_call_inv(s, core, e, badge, msg, pass, r, into);
+            }
+        }
+        Request::Signal { slot } => {
+            lemma_rights(s.caps[a], slot);
+            if let Some((e, badge)) = send_right(s.caps[a], slot) {
+                lemma_signal_inv(result_spec(s, core, OK), e as int, bit_of(badge));
             }
         }
         Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. }

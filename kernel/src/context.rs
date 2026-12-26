@@ -43,6 +43,8 @@ pub struct Regs {
 //                x6 0 for no, or 1 + the slot to put it in. That replaces a
 //                   capability for an endpoint, but never one for a page
 //     These have a capability in x0:
+//     SIGNAL     tells whoever receives there that something happened. Never
+//                waits: the endpoint remembers who signalled, but not how often
 //     MAP        makes a page visible in our address space, at the address in x1.
 //                x5 is what we expect: 1 if we can write + 2 if it is live
 //     UNMAP      undoes that
@@ -62,6 +64,7 @@ pub const MAP: u64 = 7;
 pub const UNMAP: u64 = 8;
 pub const DROP: u64 = 9;
 pub const REVOKE: u64 = 10;
+pub const SIGNAL: u64 = 11;
 
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
@@ -93,6 +96,7 @@ pub enum Request {
     Unmap { slot: u64 },
     Drop { slot: u64 },
     Revoke { slot: u64, force: bool },
+    Signal { slot: u64 },
     Unknown,
 }
 
@@ -128,6 +132,7 @@ pub open spec fn request(r: Regs) -> Request {
     else if r.x[7] == UNMAP { Request::Unmap { slot } }
     else if r.x[7] == DROP { Request::Drop { slot } }
     else if r.x[7] == REVOKE { Request::Revoke { slot, force: r.x[5] & 1 != 0 } }
+    else if r.x[7] == SIGNAL { Request::Signal { slot } }
     else { Request::Unknown }
 }
 
@@ -200,6 +205,7 @@ impl Context {
         else if self.x[7] == UNMAP { Request::Unmap { slot } }
         else if self.x[7] == DROP { Request::Drop { slot } }
         else if self.x[7] == REVOKE { Request::Revoke { slot, force: rights & 1 != 0 } }
+        else if self.x[7] == SIGNAL { Request::Signal { slot } }
         else { Request::Unknown }
     }
 

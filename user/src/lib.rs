@@ -4,6 +4,7 @@
 
 use core::arch::{asm, global_asm};
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 const _: &[u8] = include_bytes!("../user.ld"); // rebuild when it changes
 
@@ -62,10 +63,13 @@ fn check(result: u64) -> Result<(), Error> {
     }
 }
 
+pub const NEWS: u64 = u64::MAX;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Message {
     pub value: u64,
-    /// Identifies the sender. The kernel fills it in, so nobody can lie.
+    /// Identifies the sender. The kernel fills it in, so nobody can lie. Or it
+    /// is `NEWS`: then `value` has one bit for each badge that has signalled.
     pub badge: u64,
     /// Did a capability come with it?
     pub gift: bool,
@@ -124,6 +128,12 @@ impl Sender {
             number: 1, slot: self.0, message: value, gift: Some(gift), ..Default::default()
         })
         .map(|_| ())
+    }
+
+    /// Tell whoever receives there that something happened. This never waits, and
+    /// is never lost: they find out the next time they receive.
+    pub fn signal(self) -> Result<(), Error> {
+        system_call(Call { number: 11, slot: self.0, ..Default::default() }).map(|_| ())
     }
 
     /// Send only if somebody is already waiting to receive.
@@ -247,6 +257,28 @@ impl Page {
     }
 }
 
+/// A live page: it can change while we look at it, so all we get is atomics. If
+/// we can only read it, then storing something is a fault.
+pub struct LiveView(Page, usize);
+
+impl Page {
+    pub fn live(self, place: usize, write: bool) -> Result<LiveView, Error> {
+        self.map(place, 2 | write as u64).map(|address| LiveView(self, address))
+    }
+}
+
+impl core::ops::Deref for LiveView {
+    type Target = [AtomicU64; PAGE_SIZE / 8];
+    fn deref(&self) -> &Self::Target {
+        unsafe { &*(self.1 as *const _) }
+    }
+}
+impl Drop for LiveView {
+    fn drop(&mut self) {
+        let _ = page_call(8, self.0 .0, 0, 0);
+    }
+}
+
 /// These calls all use their registers in the same way.
 fn page_call(number: u64, slot: u64, address: u64, options: u64) -> Result<(), Error> {
     let result: u64;
@@ -282,6 +314,104 @@ impl Drop for ReadView {
 impl Drop for WriteView {
     fn drop(&mut self) {
         let _ = page_call(8, self.0 .0, 0, 0);
+    }
+}
+
+/// One end of a queue: see ../../queue, which is verified. This connects it to
+/// real memory and real signals.
+struct End {
+    ours: LiveView,
+    theirs: LiveView,
+    signals_out: Sender,
+    signals_in: Receiver,
+}
+
+impl queue::Link for End {
+    fn load(&mut self, i: usize) -> u64 {
+        self.theirs[i].load(SeqCst)
+    }
+    fn store(&mut self, i: usize, v: u64) {
+        self.ours[i].store(v, SeqCst)
+    }
+    fn signal(&mut self) {
+        let _ = self.signals_out.signal();
+    }
+    fn wait(&mut self) {
+        // Other messages do no harm: the queue looks again, and waits again.
+        if self.signals_in.receive().is_err() {
+            stop();
+        }
+    }
+}
+
+/// The end of a queue where items go in.
+pub struct QueueSender(queue::Producer, End);
+/// The end where they come out.
+pub struct QueueReceiver(queue::Consumer, End);
+
+// How a producer asks for its two pages.
+const ITEMS_PAGE: u64 = 0;
+const COUNTS_PAGE: u64 = 1;
+
+impl QueueSender {
+    /// Connect to a program that calls `QueueReceiver::accept`. This needs two
+    /// empty slots, and two places. `reply` must not be used for anything else
+    /// from now on: that is where signals arrive.
+    pub fn connect(
+        server: Sender, reply: Receiver, slots: [u64; 2], place: usize) -> Result<Self, Error> {
+        for (question, slot) in [ITEMS_PAGE, COUNTS_PAGE].into_iter().zip(slots) {
+            if !server.call_into(question, reply, slot)?.gift {
+                return Err(Error::NoCapability);
+            }
+        }
+        let end = End {
+            ours: Page(slots[0]).live(place, true)?,
+            theirs: Page(slots[1]).live(place + 1, false)?,
+            signals_out: server,
+            signals_in: reply,
+        };
+        Ok(QueueSender(queue::Producer::new(), end))
+    }
+
+    /// Add an item. Waits if there is no room. Returns `false` if the other side
+    /// has broken the queue.
+    pub fn send(&mut self, item: u64) -> bool {
+        self.0.send(&mut self.1, item)
+    }
+}
+
+impl QueueReceiver {
+    /// Wait for a producer to connect. We own both pages, which must be live and
+    /// empty, so that nobody can take them away from us. `reply` is a slot for
+    /// the capability to signal the producer.
+    pub fn accept(
+        clients: Receiver, reply: Sender, items: Page, counts: Page, place: usize)
+        -> Result<Self, Error> {
+        for question in [ITEMS_PAGE, COUNTS_PAGE] {
+            let request = clients.receive_into(reply)?;
+            if !request.gift || request.value != question {
+                return Err(Error::BadCall);
+            }
+            let page = if question == ITEMS_PAGE {
+                items.lend_to_write()
+            } else {
+                counts.lend_to_read()
+            };
+            reply.try_send_with(0, page)?;
+        }
+        let end = End {
+            ours: counts.live(place, true)?,
+            theirs: items.live(place + 1, false)?,
+            signals_out: reply,
+            signals_in: clients,
+        };
+        Ok(QueueReceiver(queue::Consumer::new(), end))
+    }
+
+    /// Take the oldest item. Waits if there is none. Returns `None` if the other
+    /// side has broken the queue.
+    pub fn receive(&mut self) -> Option<u64> {
+        self.0.receive(&mut self.1)
     }
 }
 

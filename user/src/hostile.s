@@ -70,7 +70,7 @@
 .text
 .global main
 main:
-    cmp  x20, #31
+    cmp  x20, #32
     b.hi failed
     adr  x0, menu
     add  x0, x0, x20, lsl #2    // each entry is one 4-byte branch
@@ -108,6 +108,7 @@ menu:
     b    map_pages              // 29
     b    take_back              // 30
     b    move_pages             // 31
+    b    signals                // 32
 
 // --- Attacks
 
@@ -452,6 +453,28 @@ move_pages:
     map_page 4, 0x200000, 1     // gone
     expect x0, 3
     revoke 4, 1, 3              // for good
+    b    passed
+
+signals:                        // to ourselves: we can use both ends of slot 2
+    mov  x0, #0                 // we can signal where we can send...
+    syscall 11
+    expect x0, 0
+    mov  x0, #6                 // ...but not with a page
+    syscall 11
+    expect x0, 3
+.rept 3                         // nobody is waiting: this must not block
+    mov  x0, #2
+    syscall 11
+    expect x0, 0
+.endr
+    mov  x0, #2                 // they are remembered, as one
+    mov  x1, #0
+    mov  x6, #0
+    syscall 3
+    expect x0, 0
+    expect x1, 1                // from badge 0, not from a device
+    cmn  x2, #1                 // the badge says that this is news
+    b.ne failed
     b    passed
 
 acknowledge:
