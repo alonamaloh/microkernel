@@ -1,6 +1,5 @@
 [build]
-# "softfloat": the kernel does not let programs use floating-point registers.
-target = "aarch64-unknown-none-softfloat"
+target = "aarch64-unknown-none"
 
-[target.aarch64-unknown-none-softfloat]
+[target.aarch64-unknown-none]
 rustflags = ["-C", "link-arg=-Tuser.ld"]

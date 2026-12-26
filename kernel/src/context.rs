@@ -14,6 +14,9 @@ pub struct Context {
     pub pc: u64,
     pub pstate: u64,  // flags and privilege level, restored by `eret`
     pub tls: u64,     // TPIDR_EL0: a spare register user code can write
+    pub fpcr: u64,    // floating-point settings, such as how to round
+    pub fpsr: u64,    // floating-point results, such as "divided by zero"
+    pub v: [u128; 32],  // floating-point and vector registers
 }
 
 /// The same, as a specification sees it.
@@ -24,6 +27,9 @@ pub struct Regs {
     pub pc: u64,
     pub pstate: u64,
     pub tls: u64,
+    pub fpcr: u64,
+    pub fpsr: u64,
+    pub v: Seq<u128>,
 }
 
 // The system-call convention:
@@ -79,16 +85,23 @@ pub open spec fn user_mode(r: Regs) -> bool { r.x.len() == 31 && r.pstate & 0x9f
 
 impl Context {
     pub open spec fn view(self) -> Regs {
-        Regs { x: self.x@, sp: self.sp, pc: self.pc, pstate: self.pstate, tls: self.tls }
+        Regs {
+            x: self.x@, sp: self.sp, pc: self.pc, pstate: self.pstate, tls: self.tls,
+            fpcr: self.fpcr, fpsr: self.fpsr, v: self.v@,
+        }
     }
 
     /// A program about to execute its first instruction, at `pc`.
     pub fn starting_at(pc: u64) -> (c: Context)
-        ensures user_mode(c@), c@.pc == pc, c@.x =~= Seq::new(31, |i: int| 0u64),
+        ensures
+            user_mode(c@), c@.pc == pc, c@.x =~= Seq::new(31, |i: int| 0u64),
+            c@.fpcr == 0, c@.fpsr == 0, c@.v =~= Seq::new(32, |i: int| 0u128),
     {
         assert(0x340u64 & 0x9f == 0) by (bit_vector);
         // 0x340: EL0, ordinary interrupts on, the other three kinds off.
-        Context { x: [0; 31], sp: 0, pc, pstate: 0x340, tls: 0 }
+        Context {
+            x: [0; 31], sp: 0, pc, pstate: 0x340, tls: 0, fpcr: 0, fpsr: 0, v: [0; 32],
+        }
     }
 
     pub fn is_user_mode(&self) -> (b: bool)

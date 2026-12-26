@@ -1,5 +1,6 @@
 [build]
-# "softfloat": the kernel itself never touches floating-point registers.
+# "softfloat": compiled kernel code never touches floating-point registers.
+# Only boot.s does, to save and restore those of user programs.
 target = "aarch64-unknown-none-softfloat"
 
 [target.aarch64-unknown-none-softfloat]

@@ -18,6 +18,37 @@
     b.ne failed
 .endm
 
+// The same for the 32 floating-point registers, whose halves get different
+// values, and for the two that control them.
+.macro for_floats operation
+.irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    \operation \n, (0x4321000000000000 + \n * 0x10101)
+.endr
+.endm
+.macro set_float n, value
+    ldr  x0, =\value
+    mvn  x1, x0
+    mov  v\n\().d[0], x0
+    mov  v\n\().d[1], x1
+.endm
+.macro check_float n, value
+    ldr  x0, =\value
+    mov  x1, v\n\().d[0]
+    cmp  x0, x1
+    b.ne failed
+    mvn  x0, x0
+    mov  x1, v\n\().d[1]
+    cmp  x0, x1
+    b.ne failed
+.endm
+.macro set_floats
+    for_floats set_float
+    ldr  x0, =0x03c00000        // round towards zero, and two more settings
+    msr  fpcr, x0
+    mov  x0, #0x9f              // all errors have happened
+    msr  fpsr, x0
+.endm
+
 // The registers a system call must preserve, or an interrupt as well.
 .macro for_registers operation, base
 .irp n, 2,3,4,5,6,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29
@@ -36,7 +67,7 @@
 .text
 .global main
 main:
-    cmp  x20, #23
+    cmp  x20, #24
     b.hi failed
     adr  x0, menu
     add  x0, x0, x20, lsl #2    // each entry is one 4-byte branch
@@ -50,7 +81,7 @@ menu:
     b    change_vectors         // 5
     b    turn_off_mmu           // 6
     b    call_firmware          // 7
-    b    use_floating_point     // 8
+    b    floats_and_calls       // 8
     b    use_physical_address   // 9
     b    return_as_kernel       // 10
     b    disable_timer          // 11
@@ -66,6 +97,7 @@ menu:
     b    execute_data           // 21
     b    write_constants        // 22
     b    overflow_stack         // 23
+    b    floats_and_interrupts  // 24
 
 // --- Attacks
 
@@ -93,9 +125,6 @@ turn_off_mmu:
 call_firmware:
     ldr  x0, =0x84000008        // power off
     hvc  #0
-    b    failed
-use_floating_point:
-    .inst 0x9e670000            // fmov d0, x0
     b    failed
 use_physical_address:
     ldr  x0, =0x40200000
@@ -168,6 +197,29 @@ check_others:
     expect x0, 0x5555000000000040
     mrs  x0, tpidr_el0
     expect x0, 0x5555000000000040
+    b    passed
+
+floats_and_calls:
+    set_floats
+.rept 12
+    mov  x0, #0
+    mov  x1, #0                 // the console ignores a 0
+    syscall 1
+    cbnz x0, failed
+.endr
+    b    check_floats
+
+floats_and_interrupts:          // no system calls for a few time slices
+    set_floats
+    ldr  x1, =0x10000000
+1:  subs x1, x1, #1
+    b.ne 1b
+check_floats:
+    mrs  x0, fpcr
+    expect x0, 0x03c00000
+    mrs  x0, fpsr
+    expect x0, 0x9f
+    for_floats check_float
     b    passed
 
 result_codes:

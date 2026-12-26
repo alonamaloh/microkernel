@@ -49,14 +49,36 @@ impl Screen {
     }
 }
 
+/// Change registers that we do not need. If the kernel mixed up ours and a
+/// client's, the tests in hostile.s would notice.
+///
+/// Changing how floating-point numbers are rounded is against Rust's rules. We
+/// get away with it because this program does not use any.
+fn dirty_registers() {
+    unsafe {
+        core::arch::asm!(
+            "msr tpidr_el0, {x}",
+            "msr fpcr, {rounding}",
+            "msr fpsr, xzr",
+            ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,\
+                     16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+            "movi v\\n\\().16b, #0xc0",
+            ".endr",
+            x = in(reg) 0xc0501eu64,
+            rounding = in(reg) 0x40_0000u64,
+            out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+            out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+            clobber_abi("C"),
+        );
+    }
+}
+
 #[no_mangle]
 extern "C" fn main() -> ! {
     let mut screen = Screen { at_line_start: true, last_client: 0 };
     let mut texts = [Text { bytes: [0; 128], length: 0 }; MAX_BADGE + 1];
     loop {
-        // We do not need this register. But if the kernel mixed up ours and a
-        // client's, the tests in hostile.s would notice.
-        unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) 0xc0501eu64) };
+        dirty_registers();
 
         let Ok(message) = CLIENTS.receive() else { stop() };
         let client = message.badge as usize;

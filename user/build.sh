@@ -10,7 +10,7 @@ for source in src/bin/*.rs; do
     name=$(basename "$source" .rs)
     DYLD_LIBRARY_PATH="$root/lib" \
         "$root/lib/rustlib/aarch64-apple-darwin/bin/rust-objcopy" -O binary \
-        "target/aarch64-unknown-none-softfloat/release/$name" "target/images/$name.new"
+        "target/aarch64-unknown-none/release/$name" "target/images/$name.new"
     # Leave an unchanged image alone, so that the kernel is not rebuilt.
     if cmp -s "target/images/$name.new" "target/images/$name"
     then rm "target/images/$name.new"

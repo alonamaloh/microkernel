@@ -12,7 +12,8 @@ _start:                         // core 0 starts here, with the MMU off
     br   x1                     // leave low addresses for good
 1:  ldr  x0, =vectors
     msr  vbar_el1, x0           // report exceptions instead of vanishing
-    msr  cpacr_el1, xzr         // floating point is off, for user code too
+    mov  x1, #(3 << 20)         // allow floating point, for user code. The
+    msr  cpacr_el1, x1          // kernel only saves and restores its registers
     ldr  x0, =__stack0_top
     mov  sp, x0
     msr  tpidr_el1, x0          // remember where its kernel stack starts
@@ -35,7 +36,8 @@ _start_secondary:               // core 1 starts here, when core 0 asks
     br   x1
 1:  ldr  x0, =vectors
     msr  vbar_el1, x0
-    msr  cpacr_el1, xzr
+    mov  x1, #(3 << 20)
+    msr  cpacr_el1, x1
     mov  x0, x19
     bl   use_kernel_tables
     ldr  x0, =__stack1_top
@@ -129,7 +131,29 @@ empty_table:
 // exception does is to save the user's registers there, as a Context (see
 // context.rs for the layout). Only this core uses its stack, so no lock is
 // needed until the kernel looks at anything else.
-.equ CONTEXT_SIZE, 288
+.equ CONTEXT_SIZE, 816
+.arch_extension fp              // the compiler may not use these registers in
+.arch_extension simd            // the kernel, but we do
+
+// Apply `operation` (stp or ldp) to all floating-point and vector registers.
+.macro all_vectors operation
+    \operation q0,  q1,  [sp, #304]
+    \operation q2,  q3,  [sp, #336]
+    \operation q4,  q5,  [sp, #368]
+    \operation q6,  q7,  [sp, #400]
+    \operation q8,  q9,  [sp, #432]
+    \operation q10, q11, [sp, #464]
+    \operation q12, q13, [sp, #496]
+    \operation q14, q15, [sp, #528]
+    \operation q16, q17, [sp, #560]
+    \operation q18, q19, [sp, #592]
+    \operation q20, q21, [sp, #624]
+    \operation q22, q23, [sp, #656]
+    \operation q24, q25, [sp, #688]
+    \operation q26, q27, [sp, #720]
+    \operation q28, q29, [sp, #752]
+    \operation q30, q31, [sp, #784]
+.endm
 
 .macro save_context
     sub  sp, sp, #CONTEXT_SIZE
@@ -155,6 +179,7 @@ empty_table:
     stp  x0,  x1,  [sp, #256]
     mrs  x0, tpidr_el0
     str  x0,       [sp, #272]
+    bl   save_vectors           // there is no room for that here
     mov  x0, sp                 // first argument: the saved Context
 .endm
 
@@ -185,6 +210,15 @@ vectors:
     .balign 128
 .endr
 
+.org vectors + 2048             // an error if an entry above was too long
+
+save_vectors:
+    mrs  x0, fpcr
+    mrs  x1, fpsr
+    stp  x0,  x1,  [sp, #280]
+    all_vectors stp
+    ret
+
 unexpected:                     // the old stack may be the problem: switch
     ldr  x0, =__fault_stack_top
     mov  sp, x0
@@ -208,6 +242,10 @@ run_threads:
 // Continue the user thread whose Context is on the stack. Its address space is
 // already in place.
 leave:
+    ldp  x0,  x1,  [sp, #280]
+    msr  fpcr, x0
+    msr  fpsr, x1
+    all_vectors ldp
     ldr  x0,       [sp, #272]
     msr  tpidr_el0, x0
     ldp  x0,  x1,  [sp, #256]
