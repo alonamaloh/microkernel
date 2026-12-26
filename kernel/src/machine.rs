@@ -1,0 +1,265 @@
+//! Unverified. Everything specific to Arm64 and QEMU's `virt` machine.
+//! Portable code must not depend on anything but the functions here.
+
+use core::arch::{asm, global_asm};
+use core::fmt;
+use kernel::context::Context;
+
+global_asm!(include_str!("boot.s"));
+global_asm!(include_str!("user.s"));
+
+/// The kernel sees physical address `p` at `HIGH + p`.
+pub const HIGH: u64 = 0xffff_ff80_0000_0000;
+
+/// `virt` has a PL011 serial port whose data register is at this physical
+/// address.
+pub const UART: u64 = 0x0900_0000;
+
+pub struct Console;
+
+impl fmt::Write for Console {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for b in s.bytes() {
+            // One plain store: the only kind a virtual device can decode.
+            unsafe { asm!("str {b:w}, [{a}]", b = in(reg) b as u32, a = in(reg) HIGH + UART) };
+        }
+        Ok(())
+    }
+}
+
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        use core::fmt::Write;
+        let _ = write!($crate::machine::Console, $($arg)*);
+    }};
+}
+
+#[macro_export]
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use core::fmt::Write;
+        let _ = writeln!($crate::machine::Console, $($arg)*);
+    }};
+}
+
+/// Call the firmware (PSCI), which QEMU implements itself.
+fn psci(function: u64, a: u64, b: u64, c: u64) -> i64 {
+    let r: i64;
+    unsafe {
+        asm!("hvc #0", inout("x0") function => r, inout("x1") a => _,
+             inout("x2") b => _, inout("x3") c => _,
+             out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _,
+             out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _,
+             out("x14") _, out("x15") _, out("x16") _, out("x17") _);
+    }
+    r
+}
+
+pub fn power_off() -> ! {
+    psci(0x8400_0008, 0, 0, 0);
+    sleep()
+}
+
+pub fn sleep() -> ! {
+    loop {
+        unsafe { asm!("wfe") };
+    }
+}
+
+/// Start core 1 with the given page tables. Zero means success.
+pub fn start_second_core(tables: u64) -> i64 {
+    extern "C" {
+        fn _start_secondary();
+    }
+    psci(0xC400_0003, 1, _start_secondary as *const () as u64 - HIGH, tables)
+}
+
+/// Physical addresses the linker script chose for each region.
+pub struct Layout {
+    pub kernel_start: u64,
+    pub text_end: u64,
+    pub rodata_end: u64,
+    pub data_end: u64,
+    pub stacks: [(u64, u64); 3],
+    pub kernel_end: u64,
+    pub user_sender: u64,
+    pub user_console: u64,
+    pub user_busy: u64,
+}
+
+pub fn layout() -> Layout {
+    macro_rules! symbol {
+        ($name:ident) => {{
+            extern "C" { static $name: u8; }
+            &raw const $name as u64 - HIGH
+        }};
+    }
+    Layout {
+        kernel_start: symbol!(__kernel_start),
+        text_end: symbol!(__text_end),
+        rodata_end: symbol!(__rodata_end),
+        data_end: symbol!(__data_end),
+        stacks: [
+            (symbol!(__stack0_bottom), symbol!(__stack0_top)),
+            (symbol!(__stack1_bottom), symbol!(__stack1_top)),
+            (symbol!(__fault_stack_bottom), symbol!(__fault_stack_top)),
+        ],
+        kernel_end: symbol!(__kernel_end),
+        user_sender: symbol!(__user_sender),
+        user_console: symbol!(__user_console),
+        user_busy: symbol!(__user_busy),
+    }
+}
+
+/// Replace this core's boot table with the real kernel tables.
+///
+/// # Safety
+/// The tables at physical address `root` must map all the memory the kernel
+/// is using, at `HIGH` plus its physical address.
+pub unsafe fn use_kernel_tables(root: u64) {
+    extern "C" {
+        fn use_kernel_tables(root: u64);
+    }
+    use_kernel_tables(root);
+}
+
+/// Use other tables for low addresses, and forget old translations.
+/// `None` means that no low address is valid.
+pub fn set_low_tables(ttbr0: Option<u64>) {
+    extern "C" {
+        static empty_table: u8;
+    }
+    let ttbr0 = ttbr0.unwrap_or(&raw const empty_table as u64 - HIGH);
+    // The kernel itself never uses low addresses, so this cannot hurt it.
+    unsafe {
+        asm!("dsb ish", "msr ttbr0_el1, {}", "isb",
+             "tlbi vmalle1", "dsb nsh", "isb", in(reg) ttbr0);
+    }
+}
+
+/// The interrupt controller (a GICv3), as physical address ranges: one part
+/// shared by all cores, then one part per core.
+pub const GIC_SHARED: (u64, u64) = (0x0800_0000, 0x0801_0000);
+pub const GIC_PER_CORE: (u64, u64) = (0x080a_0000, 0x080e_0000);
+
+/// The interrupt number of each core's own ("virtual") timer.
+const TIMER: u64 = 27;
+const TIME_SLICE_MS: u64 = 10;
+
+fn device_write(physical: u64, value: u32) {
+    unsafe { asm!("str {v:w}, [{a}]", v = in(reg) value, a = in(reg) HIGH + physical) };
+}
+
+fn device_read(physical: u64) -> u32 {
+    let v: u32;
+    unsafe { asm!("ldr {v:w}, [{a}]", v = out(reg) v, a = in(reg) HIGH + physical) };
+    v
+}
+
+/// Let this core receive timer interrupts. Interrupts stay off inside the
+/// kernel; they arrive only while user code runs.
+pub fn set_up_timer() {
+    // Shared part: route by core (bit 4), and enable normal interrupts (bit 1).
+    device_write(GIC_SHARED.0, 0x12);
+    // This core's part: wake it, then enable the timer's interrupt.
+    let mine = GIC_PER_CORE.0 + core_id() * 0x2_0000;
+    device_write(mine + 0x14, device_read(mine + 0x14) & !2);
+    while device_read(mine + 0x14) & 4 != 0 {}
+    let private = mine + 0x1_0000;
+    device_write(private + 0x80, 1 << TIMER); // a normal interrupt
+    device_write(private + 0x400 + (TIMER & !3), 0x8080_8080); // middle priority
+    device_write(private + 0x100, 1 << TIMER); // enable
+    unsafe {
+        asm!("msr icc_sre_el1, {on}", "isb", // use the registers below
+             "msr icc_pmr_el1, {all}",       // accept every priority
+             "msr icc_igrpen1_el1, {on}",
+             "msr cntkctl_el1, xzr",         // user code may not touch the timer
+             "isb", on = in(reg) 1u64, all = in(reg) 0xffu64);
+    }
+    start_time_slice();
+}
+
+/// Interrupt this core one time slice from now.
+pub fn start_time_slice() {
+    unsafe {
+        asm!("mrs {t}, cntfrq_el0", "udiv {t}, {t}, {per_second}",
+             "msr cntv_tval_el0, {t}", "msr cntv_ctl_el0, {on}", "isb",
+             t = out(reg) _, per_second = in(reg) 1000 / TIME_SLICE_MS, on = in(reg) 1u64);
+    }
+}
+
+/// Which interrupt is this? Returns whether it was the timer, and starts the
+/// next time slice if so.
+pub fn acknowledge_interrupt() -> bool {
+    let id: u64;
+    unsafe { asm!("mrs {}, icc_iar1_el1", "dsb sy", out(reg) id) };
+    if id >= 1020 {
+        return false; // it went away before we looked
+    }
+    if id != TIMER {
+        panic!("unexpected interrupt {id}");
+    }
+    start_time_slice(); // also withdraws the current request
+    unsafe { asm!("msr icc_eoir1_el1, {}", "isb", in(reg) id) };
+    true
+}
+
+/// Leave the kernel and continue a user thread.
+///
+/// # Safety
+/// `ctx` must be the context of this core's current thread, and stay in place
+/// while it runs: the next exception saves the thread's registers there.
+pub unsafe fn resume(ctx: *mut Context, ttbr0: u64) -> ! {
+    extern "C" {
+        fn resume(ctx: *mut Context, ttbr0: u64) -> !;
+    }
+    resume(ctx, ttbr0)
+}
+
+#[derive(Clone, Copy)]
+pub enum Access {
+    KernelRead,
+    KernelWrite,
+    UserRead,
+    UserWrite,
+}
+
+/// Ask the MMU itself to translate an address, without accessing it. Returns
+/// the physical address and whether it is device memory, or `None` if that
+/// access would fault.
+pub fn ask_mmu(va: u64, access: Access) -> Option<(u64, bool)> {
+    let par: u64;
+    unsafe {
+        match access {
+            Access::KernelRead => asm!("at s1e1r, {}", in(reg) va),
+            Access::KernelWrite => asm!("at s1e1w, {}", in(reg) va),
+            Access::UserRead => asm!("at s1e0r, {}", in(reg) va),
+            Access::UserWrite => asm!("at s1e0w, {}", in(reg) va),
+        }
+        asm!("isb", "mrs {}, par_el1", out(reg) par);
+    }
+    if par & 1 != 0 {
+        return None;
+    }
+    let device = (par >> 56) & 0xf0 == 0;
+    Some((par & 0x0000_ffff_ffff_f000 | va & 0xfff, device))
+}
+
+pub fn core_id() -> u64 {
+    let id: u64;
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) id) };
+    id & 0xff
+}
+
+pub fn exception_level() -> u64 {
+    let el: u64;
+    unsafe { asm!("mrs {}, CurrentEL", out(reg) el) };
+    (el >> 2) & 3
+}
+
+#[no_mangle]
+extern "C" fn unexpected_exception(esr: u64, elr: u64, far: u64) -> ! {
+    println!("unexpected exception: cause {esr:#x}, at {elr:#x}, address {far:#x}");
+    power_off()
+}

@@ -1,0 +1,125 @@
+//! Arm64: a thread's saved registers, and what they mean in a system call.
+//! The portable kernel uses only the functions here, never a register number.
+
+use vstd::prelude::*;
+
+verus! {
+
+/// Everything a user program can see of the CPU. boot.s relies on this layout.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct Context {
+    pub x: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub pstate: u64,  // flags and privilege level, restored by `eret`
+    pub tls: u64,     // TPIDR_EL0: a spare register user code can write
+}
+
+/// The same, as a specification sees it.
+#[verifier::ext_equal]
+pub struct Regs {
+    pub x: Seq<u64>,
+    pub sp: u64,
+    pub pc: u64,
+    pub pstate: u64,
+    pub tls: u64,
+}
+
+// The system-call convention:
+//   going in:    x7 which call, x0 which capability, x1 the message
+//   coming out:  x0 the result, x1 the message, x2 the sender's badge
+pub const SEND: u64 = 1;
+pub const TRY_SEND: u64 = 2;
+pub const RECEIVE: u64 = 3;
+pub const YIELD: u64 = 4;
+
+pub const OK: u64 = 0;
+pub const WOULD_BLOCK: u64 = 1;
+pub const BAD_CALL: u64 = 2;
+pub const NO_CAPABILITY: u64 = 3;
+
+#[derive(Clone, Copy)]
+pub enum Request {
+    Send { slot: u64, msg: u64, wait: bool },
+    Receive { slot: u64 },
+    Yield,
+    Unknown,
+}
+
+pub open spec fn request(r: Regs) -> Request {
+    if r.x[7] == SEND { Request::Send { slot: r.x[0], msg: r.x[1], wait: true } }
+    else if r.x[7] == TRY_SEND { Request::Send { slot: r.x[0], msg: r.x[1], wait: false } }
+    else if r.x[7] == RECEIVE { Request::Receive { slot: r.x[0] } }
+    else if r.x[7] == YIELD { Request::Yield }
+    else { Request::Unknown }
+}
+
+pub open spec fn message(r: Regs) -> u64 { r.x[1] }
+
+pub open spec fn badge(r: Regs) -> u64 { r.x[2] }
+
+pub open spec fn with_message(r: Regs, m: u64, badge: u64) -> Regs {
+    Regs { x: r.x.update(1, m).update(2, badge), ..r }
+}
+
+pub open spec fn with_result(r: Regs, v: u64) -> Regs { Regs { x: r.x.update(0, v), ..r } }
+
+/// Restoring this state enters user mode (EL0), never the kernel's EL1, and
+/// with interrupts on (bit 7 clear), so the timer can always take over.
+pub open spec fn user_mode(r: Regs) -> bool { r.pstate & 0x9f == 0 }
+
+impl Context {
+    pub open spec fn view(self) -> Regs {
+        Regs { x: self.x@, sp: self.sp, pc: self.pc, pstate: self.pstate, tls: self.tls }
+    }
+
+    /// A program about to execute its first instruction, at `pc`.
+    pub fn starting_at(pc: u64) -> (c: Context)
+        ensures user_mode(c@), c@.pc == pc, c@.x =~= Seq::new(31, |i: int| 0u64),
+    {
+        assert(0x340u64 & 0x9f == 0) by (bit_vector);
+        // 0x340: EL0, ordinary interrupts on, the other three kinds off.
+        Context { x: [0; 31], sp: 0, pc, pstate: 0x340, tls: 0 }
+    }
+
+    pub fn request(&self) -> (r: Request)
+        ensures r == request(self@),
+    {
+        let (slot, msg) = (self.x[0], self.x[1]);
+        if self.x[7] == SEND { Request::Send { slot, msg, wait: true } }
+        else if self.x[7] == TRY_SEND { Request::Send { slot, msg, wait: false } }
+        else if self.x[7] == RECEIVE { Request::Receive { slot } }
+        else if self.x[7] == YIELD { Request::Yield }
+        else { Request::Unknown }
+    }
+
+    pub fn message(&self) -> (m: u64)
+        ensures m == message(self@),
+    {
+        self.x[1]
+    }
+
+    pub fn badge(&self) -> (b: u64)
+        ensures b == badge(self@),
+    {
+        self.x[2]
+    }
+
+    pub fn set_message(&mut self, m: u64, badge: u64)
+        ensures final(self)@ == with_message(old(self)@, m, badge),
+    {
+        self.x[1] = m;
+        self.x[2] = badge;
+        assert(self@ =~= with_message(old(self)@, m, badge));
+    }
+
+    pub fn set_result(&mut self, v: u64)
+        ensures final(self)@ == with_result(old(self)@, v),
+    {
+        self.x[0] = v;
+        assert(self@ =~= with_result(old(self)@, v));
+    }
+}
+
+} // verus!

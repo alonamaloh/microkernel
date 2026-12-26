@@ -1,0 +1,4 @@
+/tools/verus/
+target/
+.DS_Store
+*~

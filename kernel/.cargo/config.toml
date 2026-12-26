@@ -1,0 +1,6 @@
+[build]
+# "softfloat": the kernel itself never touches floating-point registers.
+target = "aarch64-unknown-none-softfloat"
+
+[target.aarch64-unknown-none-softfloat]
+rustflags = ["-C", "link-arg=-Tkernel.ld"]

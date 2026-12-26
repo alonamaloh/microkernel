@@ -1,0 +1,18 @@
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Must match the Verus release in ../tools/verus.
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false }
+
+[package.metadata.verus]
+verify = true
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"

@@ -1,0 +1,1059 @@
+//! Threads, endpoints, capabilities, messages and scheduling. Portable.
+//!
+//! Read it in this order:
+//!   1. Data       what the kernel stores
+//!   2. Spec       what each operation is supposed to do
+//!   3. Invariant  what is always true between operations
+//!   4. Theorems   what the specification guarantees to user programs
+//!   5. Queue      a linked list threaded through the thread table
+//!   6. Kernel     the operations, proved to match the spec
+
+use crate::context::*;
+use vstd::prelude::*;
+
+verus! {
+
+// ---------------------------------------------------------------- 1. Data
+
+pub const THREADS: usize = 4;
+pub const CORES: usize = 2;
+pub const ENDPOINTS: usize = 4;
+pub const SLOTS: usize = 4;  // capabilities per thread
+
+/// Permission to use one endpoint. Threads never see these, only the number
+/// of the slot holding one, so they cannot forge or alter them.
+#[derive(Clone, Copy)]
+pub struct Cap {
+    pub endpoint: usize,
+    pub send: bool,
+    pub receive: bool,
+    pub badge: u64,  // tells the receiver who is sending
+}
+
+pub type Caps = [Option<Cap>; SLOTS];
+
+#[derive(Clone, Copy)]
+pub enum State {
+    Inactive,
+    Ready,
+    Running(usize),                                 // on which core
+    BlockedSending { endpoint: usize, badge: u64 },
+    BlockedReceiving { endpoint: usize },
+    Faulted,                                        // never runs again
+}
+
+pub struct Thread {
+    pub ctx: Context,         // registers, while it is not running
+    pub state: State,
+    pub space: usize,         // its address space
+    pub caps: Caps,
+    pub next: Option<usize>,  // next thread in whichever queue holds this one
+}
+
+pub struct Queue {
+    pub head: Option<usize>,
+    pub tail: Option<usize>,
+    pub items: Ghost<Seq<usize>>,  // proof-only: the queue as a plain sequence
+}
+
+pub struct Endpoint {
+    pub waiting: Queue,
+    pub receivers: bool,  // are the waiters receivers, or senders?
+}
+
+pub struct Kernel {
+    pub threads: [Thread; THREADS],
+    pub ready: Queue,
+    pub endpoints: [Endpoint; ENDPOINTS],
+    pub current: [Option<usize>; CORES],
+}
+
+// ---------------------------------------------------------------- 2. Spec
+
+/// The kernel as a specification sees it: no links, only sequences.
+#[verifier::ext_equal]
+pub struct Abs {
+    pub states: Seq<State>,
+    pub regs: Seq<Regs>,
+    pub spaces: Seq<usize>,
+    pub caps: Seq<Seq<Option<Cap>>>,
+    pub ready: Seq<usize>,
+    pub endpoints: Seq<AbsEndpoint>,
+    pub current: Seq<Option<usize>>,
+}
+
+#[verifier::ext_equal]
+pub struct AbsEndpoint {
+    pub waiting: Seq<usize>,
+    pub receivers: bool,
+}
+
+/// The capability in a slot, if the number makes sense and the slot is full.
+pub open spec fn cap_at(caps: Seq<Option<Cap>>, slot: u64) -> Option<Cap> {
+    if slot < SLOTS { caps[slot as int] } else { None }
+}
+
+/// The current thread's call returns `v`.
+pub open spec fn result_spec(s: Abs, core: int, v: u64) -> Abs {
+    let a = s.current[core].unwrap() as int;
+    Abs { regs: s.regs.update(a, with_result(s.regs[a], v)), ..s }
+}
+
+/// The current thread stops running and joins the queue its new state names.
+pub open spec fn block_spec(s: Abs, core: int, e: int, state: State) -> Abs {
+    let a = s.current[core].unwrap();
+    Abs {
+        states: s.states.update(a as int, state),
+        endpoints: s.endpoints.update(e, AbsEndpoint {
+            waiting: s.endpoints[e].waiting.push(a),
+            receivers: state is BlockedReceiving,
+        }),
+        current: s.current.update(core, None),
+        ..s
+    }
+}
+
+/// The first thread waiting on endpoint `e` becomes ready.
+pub open spec fn wake_spec(s: Abs, e: int) -> Abs {
+    let b = s.endpoints[e].waiting[0];
+    Abs {
+        states: s.states.update(b as int, State::Ready),
+        endpoints: s.endpoints.update(e, AbsEndpoint {
+            waiting: s.endpoints[e].waiting.drop_first(), ..s.endpoints[e]
+        }),
+        ready: s.ready.push(b),
+        ..s
+    }
+}
+
+pub open spec fn message_spec(s: Abs, t: usize, m: u64, badge: u64) -> Abs {
+    Abs { regs: s.regs.update(t as int, with_message(s.regs[t as int], m, badge)), ..s }
+}
+
+pub open spec fn send_spec(s: Abs, core: int, e: usize, badge: u64, msg: u64, wait: bool) -> Abs {
+    let ep = s.endpoints[e as int];
+    if ep.waiting.len() > 0 && ep.receivers {
+        wake_spec(message_spec(result_spec(s, core, OK), ep.waiting[0], msg, badge), e as int)
+    } else if wait {
+        block_spec(result_spec(s, core, OK), core, e as int,
+            State::BlockedSending { endpoint: e, badge })
+    } else {
+        result_spec(s, core, WOULD_BLOCK)
+    }
+}
+
+pub open spec fn receive_spec(s: Abs, core: int, e: usize) -> Abs {
+    let a = s.current[core].unwrap();
+    let ep = s.endpoints[e as int];
+    if ep.waiting.len() > 0 && !ep.receivers {
+        let b = ep.waiting[0] as int;
+        wake_spec(message_spec(result_spec(s, core, OK), a,
+            message(s.regs[b]), s.states[b]->BlockedSending_badge), e as int)
+    } else {
+        block_spec(result_spec(s, core, OK), core, e as int,
+            State::BlockedReceiving { endpoint: e })
+    }
+}
+
+/// What `svc` does, whatever the thread put in its registers.
+pub open spec fn syscall_spec(s: Abs, core: int) -> Abs {
+    let a = s.current[core].unwrap() as int;
+    match request(s.regs[a]) {
+        Request::Send { slot, msg, wait } => match cap_at(s.caps[a], slot) {
+            Some(c) if c.send => send_spec(s, core, c.endpoint, c.badge, msg, wait),
+            _ => result_spec(s, core, NO_CAPABILITY),
+        },
+        Request::Receive { slot } => match cap_at(s.caps[a], slot) {
+            Some(c) if c.receive => receive_spec(s, core, c.endpoint),
+            _ => result_spec(s, core, NO_CAPABILITY),
+        },
+        Request::Yield => preempt_spec(result_spec(s, core, OK), core),
+        Request::Unknown => result_spec(s, core, BAD_CALL),
+    }
+}
+
+/// The current thread goes to the back of the ready queue: its time is up, or
+/// it asked to.
+pub open spec fn preempt_spec(s: Abs, core: int) -> Abs {
+    let a = s.current[core].unwrap();
+    Abs {
+        states: s.states.update(a as int, State::Ready),
+        ready: s.ready.push(a),
+        current: s.current.update(core, None),
+        ..s
+    }
+}
+
+/// The current thread did something illegal.
+pub open spec fn fault_spec(s: Abs, core: int) -> Abs {
+    let a = s.current[core].unwrap();
+    Abs {
+        states: s.states.update(a as int, State::Faulted),
+        current: s.current.update(core, None),
+        ..s
+    }
+}
+
+pub open spec fn start_spec(
+    s: Abs, t: usize, regs: Regs, space: usize, caps: Seq<Option<Cap>>) -> Abs {
+    Abs {
+        states: s.states.update(t as int, State::Ready),
+        regs: s.regs.update(t as int, regs),
+        spaces: s.spaces.update(t as int, space),
+        caps: s.caps.update(t as int, caps),
+        ready: s.ready.push(t),
+        ..s
+    }
+}
+
+/// An idle core takes the first ready thread, if there is one.
+pub open spec fn schedule_spec(s: Abs, core: int) -> Abs {
+    if s.current[core] is None && s.ready.len() > 0 {
+        let t = s.ready[0];
+        Abs {
+            states: s.states.update(t as int, State::Running(core as usize)),
+            ready: s.ready.drop_first(),
+            current: s.current.update(core, Some(t)),
+            ..s
+        }
+    } else {
+        s
+    }
+}
+
+/// The current thread ran for a while in user mode: its registers can now
+/// hold anything, but nothing else has changed. The entry code in boot.s is
+/// trusted to do exactly this.
+pub open spec fn user_ran(s: Abs, core: int, regs: Regs) -> Abs {
+    Abs { regs: s.regs.update(s.current[core].unwrap() as int, regs), ..s }
+}
+
+// ----------------------------------------------------------- 3. Invariant
+
+impl Queue {
+    /// The links in the thread table really do spell out `items`.
+    /// Opaque: only the queue's own proofs may look inside.
+    #[verifier::opaque]
+    pub open spec fn wf(self, ts: Seq<Thread>) -> bool {
+        let q = self.items@;
+        &&& q.no_duplicates()
+        &&& forall|i: int| 0 <= i < q.len() ==> (#[trigger] q[i]) < ts.len()
+        &&& self.head == (if q.len() > 0 { Some(q[0]) } else { None })
+        &&& self.tail == (if q.len() > 0 { Some(q.last()) } else { None })
+        &&& forall|i: int| 0 <= i < q.len() ==>
+            ts[(#[trigger] q[i]) as int].next == (if i + 1 < q.len() { Some(q[i + 1]) } else { None })
+    }
+}
+
+impl Kernel {
+    pub open spec fn view(self) -> Abs {
+        Abs {
+            states: self.threads@.map_values(|t: Thread| t.state),
+            regs: self.threads@.map_values(|t: Thread| t.ctx@),
+            spaces: self.threads@.map_values(|t: Thread| t.space),
+            caps: self.threads@.map_values(|t: Thread| t.caps@),
+            ready: self.ready.items@,
+            endpoints: self.endpoints@.map_values(|e: Endpoint| e@),
+            current: self.current@,
+        }
+    }
+
+    pub open spec fn inv(self) -> bool {
+        &&& self.ready.wf(self.threads@)
+        &&& forall|e: int| 0 <= e < ENDPOINTS ==>
+            (#[trigger] self.endpoints@[e]).waiting.wf(self.threads@)
+        &&& self@.inv()
+    }
+}
+
+impl Endpoint {
+    pub open spec fn view(self) -> AbsEndpoint {
+        AbsEndpoint { waiting: self.waiting.items@, receivers: self.receivers }
+    }
+}
+
+pub open spec fn caps_ok(caps: Seq<Option<Cap>>) -> bool {
+    &&& caps.len() == SLOTS
+    &&& forall|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some ==>
+        caps[i].unwrap().endpoint < ENDPOINTS
+}
+
+/// Do these capabilities allow sending to `e` with this badge?
+pub open spec fn may_send(caps: Seq<Option<Cap>>, e: usize, badge: u64) -> bool {
+    exists|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some
+        && caps[i].unwrap().endpoint == e && caps[i].unwrap().send
+        && caps[i].unwrap().badge == badge
+}
+
+pub open spec fn may_receive(caps: Seq<Option<Cap>>, e: usize) -> bool {
+    exists|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some
+        && caps[i].unwrap().endpoint == e && caps[i].unwrap().receive
+}
+
+/// Is a thread in this state waiting on endpoint `e`?
+pub open spec fn waits_on(state: State, e: int) -> bool {
+    match state {
+        State::BlockedSending { endpoint, .. } => endpoint == e,
+        State::BlockedReceiving { endpoint } => endpoint == e,
+        _ => false,
+    }
+}
+
+impl Abs {
+    pub open spec fn inv(self) -> bool {
+        &&& self.states.len() == THREADS && self.regs.len() == THREADS
+        &&& self.spaces.len() == THREADS && self.caps.len() == THREADS
+        &&& self.current.len() == CORES && self.endpoints.len() == ENDPOINTS
+        // No thread can ever be resumed with the kernel's privileges.
+        &&& forall|t: int| 0 <= t < THREADS ==> user_mode(#[trigger] self.regs[t])
+        &&& forall|t: int| 0 <= t < THREADS ==> caps_ok(#[trigger] self.caps[t])
+        // A thread is in a queue exactly when its state says so.
+        &&& forall|t: usize| #[trigger] self.ready.contains(t)
+                <==> t < THREADS && self.states[t as int] == State::Ready
+        &&& forall|e: int, t: usize| 0 <= e < ENDPOINTS ==>
+                (#[trigger] self.endpoints[e].waiting.contains(t)
+                    <==> t < THREADS && waits_on(self.states[t as int], e))
+        // Whoever waits is allowed to, and waits in the endpoint's direction.
+        &&& forall|t: int| 0 <= t < THREADS ==> match #[trigger] self.states[t] {
+                State::BlockedSending { endpoint, badge } => endpoint < ENDPOINTS
+                    && !self.endpoints[endpoint as int].receivers
+                    && may_send(self.caps[t], endpoint, badge),
+                State::BlockedReceiving { endpoint } => endpoint < ENDPOINTS
+                    && self.endpoints[endpoint as int].receivers
+                    && may_receive(self.caps[t], endpoint),
+                _ => true,
+            }
+        // Cores and running threads match one to one.
+        &&& forall|c: int| 0 <= c < CORES && (#[trigger] self.current[c]) is Some ==>
+            self.current[c].unwrap() < THREADS
+            && self.states[self.current[c].unwrap() as int] == State::Running(c as usize)
+        &&& forall|t: int| 0 <= t < THREADS && (#[trigger] self.states[t]) is Running ==>
+            self.states[t]->Running_0 < CORES
+            && self.current[self.states[t]->Running_0 as int] == Some(t as usize)
+    }
+}
+
+// ------------------------------------------------------------ 4. Theorems
+
+/// Running user code cannot break the kernel, whatever that code does.
+pub proof fn theorem_user_code_is_harmless(s: Abs, core: int, regs: Regs)
+    requires s.inv(), 0 <= core < CORES, s.current[core] is Some, user_mode(regs),
+    ensures user_ran(s, core, regs).inv(),
+{
+    let s2 = user_ran(s, core, regs);
+    assert forall|t: int| 0 <= t < THREADS implies user_mode(#[trigger] s2.regs[t]) by {
+        assert(user_mode(s.regs[t]));
+    }
+}
+
+/// Nobody can hog the processor: each time slice moves every waiting thread one
+/// place forward, and the first one runs.
+pub proof fn theorem_everyone_gets_a_turn(s: Abs, core: int, i: int)
+    requires s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= i < s.ready.len(),
+    ensures ({
+        let after = schedule_spec(preempt_spec(s, core), core);
+        if i == 0 { after.current[core] == Some(s.ready[0]) }
+        else { after.ready[i - 1] == s.ready[i] }
+    }),
+{
+}
+
+/// ISOLATION. A system call by thread `a` can touch another thread `t` only if
+/// `t` was waiting on an endpoint for which `a` holds the matching capability.
+pub proof fn theorem_isolation(s: Abs, core: int, t: int)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        0 <= t < THREADS, t != s.current[core].unwrap(),
+    ensures ({
+        let a = s.current[core].unwrap() as int;
+        let after = syscall_spec(s, core);
+        let untouched = after.states[t] == s.states[t] && after.regs[t] == s.regs[t];
+        match s.states[t] {
+            // It was waiting to receive: only a permitted sender can wake it,
+            // and the message carries a badge the sender really has.
+            State::BlockedReceiving { endpoint } => untouched
+                || after.states[t] == State::Ready && exists|b: u64|
+                    #[trigger] may_send(s.caps[a], endpoint, b)
+                    && after.regs[t] == with_message(s.regs[t], message(s.regs[a]), b),
+            // It was waiting to send: only a permitted receiver can wake it.
+            State::BlockedSending { endpoint, .. } => untouched
+                || after.states[t] == State::Ready && after.regs[t] == s.regs[t]
+                    && may_receive(s.caps[a], endpoint),
+            // Otherwise, nothing can touch it.
+            _ => untouched,
+        }
+    }),
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]));
+    match request(s.regs[a]) {
+        Request::Send { slot, msg, wait } => {
+            if let Some(c) = cap_at(s.caps[a], slot) {
+                let ep = s.endpoints[c.endpoint as int];
+                if c.send && ep.waiting.len() > 0 && ep.receivers {
+                    let b = ep.waiting[0];
+                    assert(ep.waiting.contains(b));
+                    assert(s.caps[a][slot as int] == Some(c));
+                    assert(may_send(s.caps[a], c.endpoint, c.badge));
+                    if t == b {
+                        assert(s.states[t] == State::BlockedReceiving { endpoint: c.endpoint });
+                        assert(with_message(s.regs[t], message(s.regs[a]), c.badge)
+                            == syscall_spec(s, core).regs[t]);
+                    }
+                }
+            }
+        }
+        Request::Receive { slot } => {
+            if let Some(c) = cap_at(s.caps[a], slot) {
+                let ep = s.endpoints[c.endpoint as int];
+                if c.receive && ep.waiting.len() > 0 && !ep.receivers {
+                    let b = ep.waiting[0];
+                    assert(ep.waiting.contains(b));
+                    assert(s.caps[a][slot as int] == Some(c));
+                    assert(may_receive(s.caps[a], c.endpoint));
+                    if t == b {
+                        assert(may_send(s.caps[t], c.endpoint, s.states[t]->BlockedSending_badge));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// No system call changes anyone's capabilities or address space, so nobody can
+/// gain authority they were not given at boot.
+pub proof fn theorem_authority_is_fixed(s: Abs, core: int)
+    ensures
+        syscall_spec(s, core).caps == s.caps,
+        syscall_spec(s, core).spaces == s.spaces,
+{
+}
+
+/// ISOLATION, for endpoints: one for which the caller has no capability at all
+/// is exactly as it was.
+pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, e < ENDPOINTS,
+        !may_receive(s.caps[s.current[core].unwrap() as int], e),
+        forall|b: u64| !may_send(s.caps[s.current[core].unwrap() as int], e, b),
+    ensures syscall_spec(s, core).endpoints[e as int] == s.endpoints[e as int],
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]));
+    match request(s.regs[a]) {
+        Request::Send { slot, .. } => {
+            if let Some(c) = cap_at(s.caps[a], slot) {
+                assert(s.caps[a][slot as int] == Some(c));
+                if c.send { assert(may_send(s.caps[a], c.endpoint, c.badge)); }
+            }
+        }
+        Request::Receive { slot } => {
+            if let Some(c) = cap_at(s.caps[a], slot) {
+                assert(s.caps[a][slot as int] == Some(c));
+                if c.receive { assert(may_receive(s.caps[a], c.endpoint)); }
+            }
+        }
+        _ => {}
+    }
+}
+
+// --------------------------------------------------------------- 5. Queue
+
+pub open spec fn disjoint(a: Seq<usize>, b: Seq<usize>) -> bool {
+    forall|x: usize| !(#[trigger] a.contains(x) && b.contains(x))
+}
+
+/// Only the links may differ between these tables.
+pub open spec fn only_links_changed(a: Seq<Thread>, b: Seq<Thread>) -> bool {
+    &&& a.len() == b.len()
+    &&& forall|i: int| 0 <= i < a.len() ==>
+        (#[trigger] b[i]).state == a[i].state && b[i].ctx == a[i].ctx && b[i].space == a[i].space
+        && b[i].caps == a[i].caps
+}
+
+/// Every queue that shares no thread with `members` survives the change.
+pub open spec fn others_kept(a: Seq<Thread>, b: Seq<Thread>, members: Seq<usize>) -> bool {
+    forall|o: Queue| o.wf(a) && disjoint(o.items@, members) ==> #[trigger] o.wf(b)
+}
+
+impl Queue {
+    pub fn empty() -> (q: Queue)
+        ensures
+            q.items@ == Seq::<usize>::empty(),
+            forall|ts: Seq<Thread>| #[trigger] q.wf(ts),
+    {
+        let q = Queue { head: None, tail: None, items: Ghost(Seq::empty()) };
+        proof { reveal(Queue::wf); }
+        q
+    }
+
+    /// Add `t` at the back.
+    pub fn push(&mut self, ts: &mut [Thread; THREADS], t: usize)
+        requires
+            old(self).wf(old(ts)@),
+            t < THREADS,
+            !old(self).items@.contains(t),
+        ensures
+            final(self).wf(final(ts)@),
+            final(self).items@ == old(self).items@.push(t),
+            forall|x: usize| #[trigger] final(self).items@.contains(x)
+                <==> old(self).items@.contains(x) || x == t,
+            only_links_changed(old(ts)@, final(ts)@),
+            others_kept(old(ts)@, final(ts)@, final(self).items@),
+    {
+        let ghost q = self.items@;
+        let ghost ts0 = ts@;
+        proof { reveal(Queue::wf); lemma_push(q, t); }
+        ts[t].next = None;
+        match self.tail {
+            None => { self.head = Some(t); }
+            Some(last) => { ts[last].next = Some(t); }
+        }
+        self.tail = Some(t);
+        self.items = Ghost(q.push(t));
+        proof { lemma_others_kept(ts0, ts@, q.push(t)); }
+    }
+
+    /// Remove the front thread, if there is one.
+    pub fn pop(&mut self, ts: &mut [Thread; THREADS]) -> (r: Option<usize>)
+        requires old(self).wf(old(ts)@),
+        ensures
+            final(self).wf(final(ts)@),
+            only_links_changed(old(ts)@, final(ts)@),
+            others_kept(old(ts)@, final(ts)@, old(self).items@),
+            match r {
+                None => old(self).items@.len() == 0 && final(self).items@ == old(self).items@,
+                Some(t) => {
+                    &&& t < THREADS
+                    &&& old(self).items@.len() > 0
+                    &&& t == old(self).items@[0]
+                    &&& old(self).items@.contains(t)
+                    &&& final(self).items@ == old(self).items@.drop_first()
+                    &&& forall|x: usize| #[trigger] final(self).items@.contains(x)
+                        <==> old(self).items@.contains(x) && x != t
+                },
+            },
+    {
+        let ghost q = self.items@;
+        let ghost ts0 = ts@;
+        proof { reveal(Queue::wf); }
+        match self.head {
+            None => None,
+            Some(t) => {
+                proof { lemma_drop_first(q); }
+                self.head = ts[t].next;
+                if self.head.is_none() { self.tail = None; }
+                ts[t].next = None;
+                self.items = Ghost(q.drop_first());
+                proof { lemma_others_kept(ts0, ts@, q); }
+                Some(t)
+            }
+        }
+    }
+}
+
+/// Everything about the table except thread `t` is the same, and no queue can
+/// notice the difference.
+pub open spec fn only_thread_changed(a: Seq<Thread>, b: Seq<Thread>, t: int) -> bool {
+    &&& a.len() == b.len()
+    &&& forall|i: int| 0 <= i < a.len() && i != t ==> #[trigger] b[i] == a[i]
+    &&& forall|o: Queue| o.wf(a) ==> #[trigger] o.wf(b)
+}
+
+pub fn set_program(
+    ts: &mut [Thread; THREADS], t: usize, ctx: Context, space: usize, caps: Caps)
+    requires t < THREADS,
+    ensures
+        only_thread_changed(old(ts)@, final(ts)@, t as int),
+        final(ts)@[t as int].state == old(ts)@[t as int].state,
+        final(ts)@[t as int].ctx == ctx,
+        final(ts)@[t as int].space == space,
+        final(ts)@[t as int].caps == caps,
+{
+    ts[t].ctx = ctx;
+    ts[t].space = space;
+    ts[t].caps = caps;
+    proof { reveal(Queue::wf); }
+}
+
+pub fn set_state(ts: &mut [Thread; THREADS], t: usize, state: State)
+    requires t < THREADS,
+    ensures
+        only_thread_changed(old(ts)@, final(ts)@, t as int),
+        final(ts)@[t as int].state == state,
+        final(ts)@[t as int].ctx == old(ts)@[t as int].ctx,
+        final(ts)@[t as int].space == old(ts)@[t as int].space,
+        final(ts)@[t as int].caps == old(ts)@[t as int].caps,
+{
+    ts[t].state = state;
+    proof { reveal(Queue::wf); }
+}
+
+pub fn set_message(ts: &mut [Thread; THREADS], t: usize, m: u64, badge: u64)
+    requires t < THREADS,
+    ensures
+        only_thread_changed(old(ts)@, final(ts)@, t as int),
+        final(ts)@[t as int].state == old(ts)@[t as int].state,
+        final(ts)@[t as int].ctx@ == with_message(old(ts)@[t as int].ctx@, m, badge),
+        final(ts)@[t as int].space == old(ts)@[t as int].space,
+        final(ts)@[t as int].caps == old(ts)@[t as int].caps,
+{
+    ts[t].ctx.set_message(m, badge);
+    proof { reveal(Queue::wf); }
+}
+
+pub fn set_result(ts: &mut [Thread; THREADS], t: usize, v: u64)
+    requires t < THREADS,
+    ensures
+        only_thread_changed(old(ts)@, final(ts)@, t as int),
+        final(ts)@[t as int].state == old(ts)@[t as int].state,
+        final(ts)@[t as int].ctx@ == with_result(old(ts)@[t as int].ctx@, v),
+        final(ts)@[t as int].space == old(ts)@[t as int].space,
+        final(ts)@[t as int].caps == old(ts)@[t as int].caps,
+{
+    ts[t].ctx.set_result(v);
+    proof { reveal(Queue::wf); }
+}
+
+proof fn lemma_push(q: Seq<usize>, t: usize)
+    ensures forall|x: usize| #[trigger] q.push(t).contains(x) <==> q.contains(x) || x == t,
+{
+    assert forall|x: usize| #[trigger] q.push(t).contains(x) <==> q.contains(x) || x == t by {
+        if q.contains(x) { let i = q.index_of(x); assert(q.push(t)[i] == x); }
+        assert(q.push(t)[q.len() as int] == t);
+    }
+}
+
+proof fn lemma_drop_first(q: Seq<usize>)
+    requires q.no_duplicates(), q.len() > 0,
+    ensures forall|x: usize| #[trigger] q.drop_first().contains(x) <==> q.contains(x) && x != q[0],
+{
+    assert forall|x: usize| #[trigger] q.drop_first().contains(x)
+        <==> q.contains(x) && x != q[0] by {
+        if q.contains(x) && x != q[0] {
+            let i = q.index_of(x);
+            assert(q.drop_first()[i - 1] == x);
+        }
+        if q.drop_first().contains(x) {
+            let i = q.drop_first().index_of(x);
+            assert(q[i + 1] == x);
+        }
+    }
+}
+
+proof fn lemma_others_kept(a: Seq<Thread>, b: Seq<Thread>, members: Seq<usize>)
+    requires
+        a.len() == b.len() == THREADS,
+        forall|i: int| 0 <= i < a.len() && !members.contains(i as usize) ==> #[trigger] b[i] == a[i],
+    ensures others_kept(a, b, members),
+{
+    reveal(Queue::wf);
+    assert forall|o: Queue| o.wf(a) && disjoint(o.items@, members) implies #[trigger] o.wf(b) by {
+        assert forall|i: int| 0 <= i < o.items@.len() implies
+            b[(#[trigger] o.items@[i]) as int] == a[o.items@[i] as int] by {
+            assert(o.items@.contains(o.items@[i]));
+        }
+    }
+}
+
+// -------------------------------------------------------------- 6. Kernel
+
+impl Kernel {
+    /// Boot: every thread inactive, every core idle.
+    pub fn new() -> (k: Kernel)
+        ensures
+            k.inv(),
+            k@.states =~= Seq::new(THREADS as nat, |i: int| State::Inactive),
+            k@.current =~= Seq::new(CORES as nat, |i: int| None::<usize>),
+            k@.ready.len() == 0,
+            forall|e: int| 0 <= e < ENDPOINTS ==> (#[trigger] k@.endpoints[e]).waiting.len() == 0,
+    {
+        let k = Kernel {
+            threads: [Self::unused(), Self::unused(), Self::unused(), Self::unused()],
+            ready: Queue::empty(),
+            endpoints: [Self::quiet(), Self::quiet(), Self::quiet(), Self::quiet()],
+            current: [None; CORES],
+        };
+        assert(k@.inv());
+        k
+    }
+
+    fn unused() -> (t: Thread)
+        ensures t.state == State::Inactive, user_mode(t.ctx@), caps_ok(t.caps@),
+    {
+        Thread {
+            ctx: Context::starting_at(0), state: State::Inactive, space: 0,
+            caps: [None; SLOTS], next: None,
+        }
+    }
+
+    fn quiet() -> (e: Endpoint)
+        ensures
+            e.waiting.items@.len() == 0,
+            forall|ts: Seq<Thread>| #[trigger] e.waiting.wf(ts),
+    {
+        Endpoint { waiting: Queue::empty(), receivers: false }
+    }
+
+    /// Make an inactive thread ready to run.
+    pub fn start(&mut self, t: usize, ctx: Context, space: usize, caps: Caps)
+        requires
+            old(self).inv(), t < THREADS, old(self)@.states[t as int] == State::Inactive,
+            user_mode(ctx@), caps_ok(caps@),
+        ensures
+            final(self).inv(),
+            final(self)@ == start_spec(old(self)@, t, ctx@, space, caps@),
+    {
+        proof { self.lemma_queues_disjoint(); self.lemma_not_queued(t); }
+        set_program(&mut self.threads, t, ctx, space, caps);
+        set_state(&mut self.threads, t, State::Ready);
+        self.ready.push(&mut self.threads, t);
+        assert(self@ =~= start_spec(old(self)@, t, ctx@, space, caps@));
+        proof { lemma_start_inv(old(self)@, t, ctx@, space, caps@); }
+    }
+
+    /// If `core` is idle, give it the first ready thread.
+    pub fn schedule(&mut self, core: usize)
+        requires old(self).inv(), core < CORES,
+        ensures final(self).inv(), final(self)@ == schedule_spec(old(self)@, core as int),
+    {
+        proof { self.lemma_queues_disjoint(); }
+        if self.current[core].is_none() {
+            if let Some(t) = self.ready.pop(&mut self.threads) {
+                set_state(&mut self.threads, t, State::Running(core));
+                self.current[core] = Some(t);
+            }
+        }
+        assert(self@ =~= schedule_spec(old(self)@, core as int));
+    }
+
+    /// Carry out the system call the thread on `core` has just made.
+    pub fn syscall(&mut self, core: usize)
+        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        ensures final(self).inv(), final(self)@ == syscall_spec(old(self)@, core as int),
+    {
+        let a = self.current[core].unwrap();
+        assert(caps_ok(self@.caps[a as int]));
+        match self.threads[a].ctx.request() {
+            Request::Send { slot, msg, wait } => match self.lookup(a, slot) {
+                Some(c) if c.send => {
+                    assert(self@.caps[a as int][slot as int] == Some(c));
+                    self.send(core, c.endpoint, c.badge, msg, wait)
+                }
+                _ => self.finish(core, NO_CAPABILITY),
+            },
+            Request::Receive { slot } => match self.lookup(a, slot) {
+                Some(c) if c.receive => {
+                    assert(self@.caps[a as int][slot as int] == Some(c));
+                    self.receive(core, c.endpoint)
+                }
+                _ => self.finish(core, NO_CAPABILITY),
+            },
+            Request::Yield => {
+                self.finish(core, OK);
+                self.preempt(core);
+            }
+            Request::Unknown => self.finish(core, BAD_CALL),
+        }
+    }
+
+    fn lookup(&self, t: usize, slot: u64) -> (c: Option<Cap>)
+        requires self.inv(), t < THREADS,
+        ensures c == cap_at(self@.caps[t as int], slot),
+    {
+        if slot < SLOTS as u64 { self.threads[t].caps[slot as usize] } else { None }
+    }
+
+    /// Send the thread on `core` to the back of the ready queue.
+    pub fn preempt(&mut self, core: usize)
+        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        ensures final(self).inv(), final(self)@ == preempt_spec(old(self)@, core as int),
+    {
+        let a = self.current[core].unwrap();
+        proof { self.lemma_queues_disjoint(); self.lemma_not_queued(a); }
+        set_state(&mut self.threads, a, State::Ready);
+        self.ready.push(&mut self.threads, a);
+        self.current[core] = None;
+        assert(self@ =~= preempt_spec(old(self)@, core as int));
+        proof { lemma_preempt_inv(old(self)@, core as int); }
+    }
+
+    /// Stop the thread on `core` for good.
+    pub fn fault(&mut self, core: usize)
+        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        ensures final(self).inv(), final(self)@ == fault_spec(old(self)@, core as int),
+    {
+        let a = self.current[core].unwrap();
+        set_state(&mut self.threads, a, State::Faulted);
+        self.current[core] = None;
+        assert(self@ =~= fault_spec(old(self)@, core as int));
+    }
+
+    fn finish(&mut self, core: usize, v: u64)
+        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        ensures final(self).inv(), final(self)@ == result_spec(old(self)@, core as int, v),
+    {
+        let a = self.current[core].unwrap();
+        set_result(&mut self.threads, a, v);
+        assert(self@ =~= result_spec(old(self)@, core as int, v));
+    }
+
+    fn deliver(&mut self, t: usize, m: u64, badge: u64)
+        requires old(self).inv(), t < THREADS,
+        ensures final(self).inv(), final(self)@ == message_spec(old(self)@, t, m, badge),
+    {
+        set_message(&mut self.threads, t, m, badge);
+        assert(self@ =~= message_spec(old(self)@, t, m, badge));
+    }
+
+    fn block(&mut self, core: usize, e: usize, state: State)
+        requires
+            old(self).inv(), core < CORES, e < ENDPOINTS,
+            old(self)@.current[core as int] is Some,
+            may_block(old(self)@, core as int, e as int, state),
+        ensures
+            final(self).inv(),
+            final(self)@ == block_spec(old(self)@, core as int, e as int, state),
+    {
+        let a = self.current[core].unwrap();
+        proof { self.lemma_queues_disjoint(); self.lemma_not_queued(a); }
+        let receiving = matches!(state, State::BlockedReceiving { .. });
+        set_state(&mut self.threads, a, state);
+        self.endpoints[e].waiting.push(&mut self.threads, a);
+        self.endpoints[e].receivers = receiving;
+        self.current[core] = None;
+        assert(self@ =~= block_spec(old(self)@, core as int, e as int, state));
+        proof { lemma_block_inv(old(self)@, core as int, e as int, state); }
+    }
+
+    fn wake(&mut self, e: usize)
+        requires
+            old(self).inv(), e < ENDPOINTS, old(self)@.endpoints[e as int].waiting.len() > 0,
+        ensures final(self).inv(), final(self)@ == wake_spec(old(self)@, e as int),
+    {
+        proof { self.lemma_queues_disjoint(); }
+        assert(self@.endpoints[e as int].waiting.no_duplicates()) by {
+            reveal(Queue::wf);
+            assert(self.endpoints@[e as int].waiting.wf(self.threads@));
+        }
+        let b = self.endpoints[e].waiting.pop(&mut self.threads).unwrap();
+        set_state(&mut self.threads, b, State::Ready);
+        self.ready.push(&mut self.threads, b);
+        assert(self@ =~= wake_spec(old(self)@, e as int));
+        proof { lemma_wake_inv(old(self)@, e as int); }
+    }
+
+    fn first_waiter(&self, e: usize) -> (r: Option<usize>)
+        requires self.inv(), e < ENDPOINTS,
+        ensures match r {
+            None => self@.endpoints[e as int].waiting.len() == 0,
+            Some(b) => self@.endpoints[e as int].waiting.len() > 0
+                && b == self@.endpoints[e as int].waiting[0] && b < THREADS
+                && self@.endpoints[e as int].waiting.contains(b),
+        },
+    {
+        proof { reveal(Queue::wf); }
+        assert(self.endpoints@[e as int].waiting.wf(self.threads@));
+        self.endpoints[e].waiting.head
+    }
+
+    fn send(&mut self, core: usize, e: usize, badge: u64, msg: u64, wait: bool)
+        requires
+            old(self).inv(), core < CORES, e < ENDPOINTS,
+            old(self)@.current[core as int] is Some,
+            may_send(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], e, badge),
+        ensures
+            final(self).inv(),
+            final(self)@ == send_spec(old(self)@, core as int, e, badge, msg, wait),
+    {
+        match self.first_waiter(e) {
+            Some(b) if self.endpoints[e].receivers => {
+                self.finish(core, OK);
+                self.deliver(b, msg, badge);
+                self.wake(e);
+            }
+            _ => {
+                if wait {
+                    self.finish(core, OK);
+                    self.block(core, e, State::BlockedSending { endpoint: e, badge });
+                } else {
+                    self.finish(core, WOULD_BLOCK);
+                }
+            }
+        }
+    }
+
+    fn receive(&mut self, core: usize, e: usize)
+        requires
+            old(self).inv(), core < CORES, e < ENDPOINTS,
+            old(self)@.current[core as int] is Some,
+            may_receive(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], e),
+        ensures
+            final(self).inv(),
+            final(self)@ == receive_spec(old(self)@, core as int, e),
+    {
+        let a = self.current[core].unwrap();
+        match self.first_waiter(e) {
+            Some(b) if !self.endpoints[e].receivers => {
+                let msg = self.threads[b].ctx.message();
+                assert(self@.states[b as int] is BlockedSending);
+                let badge = match self.threads[b].state {
+                    State::BlockedSending { badge, .. } => badge,
+                    _ => 0,  // proved impossible
+                };
+                self.finish(core, OK);
+                self.deliver(a, msg, badge);
+                self.wake(e);
+            }
+            _ => {
+                self.finish(core, OK);
+                self.block(core, e, State::BlockedReceiving { endpoint: e });
+            }
+        }
+    }
+
+    /// A thread that is neither ready nor blocked is in no queue.
+    proof fn lemma_not_queued(self, t: usize)
+        requires
+            self.inv(), t < THREADS,
+            self@.states[t as int] is Running || self@.states[t as int] is Inactive,
+        ensures
+            !self.ready.items@.contains(t),
+            forall|e: int| 0 <= e < ENDPOINTS ==>
+                !(#[trigger] self.endpoints@[e]).waiting.items@.contains(t),
+    {
+        assert(!self@.ready.contains(t));
+        assert forall|e: int| 0 <= e < ENDPOINTS implies
+            !(#[trigger] self.endpoints@[e]).waiting.items@.contains(t) by {
+            assert(!self@.endpoints[e].waiting.contains(t));
+        }
+    }
+
+    /// Nobody is in two queues at once.
+    proof fn lemma_queues_disjoint(self)
+        requires self.inv(),
+        ensures
+            forall|e: int| 0 <= e < ENDPOINTS ==>
+                disjoint(self.ready.items@, (#[trigger] self.endpoints@[e]).waiting.items@)
+                && disjoint(self.endpoints@[e].waiting.items@, self.ready.items@),
+            forall|e: int, f: int| 0 <= e < ENDPOINTS && 0 <= f < ENDPOINTS && e != f ==>
+                disjoint((#[trigger] self.endpoints@[e]).waiting.items@,
+                    (#[trigger] self.endpoints@[f]).waiting.items@),
+    {
+        assert forall|e: int, t: usize| 0 <= e < ENDPOINTS
+            && #[trigger] self.endpoints@[e].waiting.items@.contains(t) implies
+            t < THREADS && waits_on(self@.states[t as int], e) by {
+            assert(self@.endpoints[e].waiting.contains(t));
+        }
+        assert forall|t: usize| #[trigger] self.ready.items@.contains(t) implies
+            t < THREADS && self@.states[t as int] == State::Ready by {
+            assert(self@.ready.contains(t));
+        }
+    }
+}
+
+// The specification by itself preserves the invariant.
+
+/// May the current thread go to sleep on endpoint `e` in this state?
+pub open spec fn may_block(s: Abs, core: int, e: int, state: State) -> bool {
+    let caps = s.caps[s.current[core].unwrap() as int];
+    &&& s.endpoints[e].waiting.len() == 0
+            || s.endpoints[e].receivers == (state is BlockedReceiving)
+    &&& match state {
+        State::BlockedSending { endpoint, badge } =>
+            endpoint == e && may_send(caps, endpoint, badge),
+        State::BlockedReceiving { endpoint } => endpoint == e && may_receive(caps, endpoint),
+        _ => false,
+    }
+}
+
+proof fn lemma_start_inv(s: Abs, t: usize, regs: Regs, space: usize, caps: Seq<Option<Cap>>)
+    requires
+        s.inv(), t < THREADS, s.states[t as int] == State::Inactive,
+        user_mode(regs), caps_ok(caps),
+    ensures start_spec(s, t, regs, space, caps).inv(),
+{
+    let s2 = start_spec(s, t, regs, space, caps);
+    lemma_push(s.ready, t);
+    assert forall|i: int| 0 <= i < THREADS && i != t implies #[trigger] s2.states[i] == s.states[i]
+        && s2.caps[i] == s.caps[i] && s2.regs[i] == s.regs[i] by {}
+}
+
+proof fn lemma_preempt_inv(s: Abs, core: int)
+    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    ensures preempt_spec(s, core).inv(),
+{
+    let a = s.current[core].unwrap();
+    let s2 = preempt_spec(s, core);
+    lemma_push(s.ready, a);
+    assert forall|i: int| 0 <= i < THREADS && i != a implies
+        #[trigger] s2.states[i] == s.states[i] by {}
+}
+
+proof fn lemma_wake_inv(s: Abs, e: int)
+    requires s.inv(), 0 <= e < ENDPOINTS, s.endpoints[e].waiting.len() > 0,
+        s.endpoints[e].waiting.no_duplicates(),
+    ensures wake_spec(s, e).inv(),
+{
+    let b = s.endpoints[e].waiting[0];
+    let s2 = wake_spec(s, e);
+    assert(s.endpoints[e].waiting.contains(b));
+    lemma_push(s.ready, b);
+    lemma_drop_first(s.endpoints[e].waiting);
+    assert forall|i: int| 0 <= i < THREADS && i != b implies
+        #[trigger] s2.states[i] == s.states[i] by {}
+}
+
+proof fn lemma_block_inv(s: Abs, core: int, e: int, state: State)
+    requires
+        s.inv(), 0 <= core < CORES, 0 <= e < ENDPOINTS, s.current[core] is Some,
+        may_block(s, core, e, state),
+    ensures block_spec(s, core, e, state).inv(),
+{
+    let a = s.current[core].unwrap();
+    let s2 = block_spec(s, core, e, state);
+    lemma_push(s.endpoints[e].waiting, a);
+    lemma_nobody_waiting(s, e);
+    assert forall|i: int| 0 <= i < THREADS && i != a implies
+        #[trigger] s2.states[i] == s.states[i] by {}
+    assert forall|f: int| 0 <= f < ENDPOINTS && f != e implies
+        #[trigger] s2.endpoints[f] == s.endpoints[f] by {}
+}
+
+/// If an endpoint's queue is empty, nobody's state says they are in it.
+proof fn lemma_nobody_waiting(s: Abs, e: int)
+    requires s.inv(), 0 <= e < ENDPOINTS,
+    ensures s.endpoints[e].waiting.len() == 0 ==> forall|t: int| 0 <= t < THREADS ==>
+        !waits_on(#[trigger] s.states[t], e),
+{
+    assert forall|t: int| 0 <= t < THREADS && s.endpoints[e].waiting.len() == 0 implies
+        !waits_on(#[trigger] s.states[t], e) by {
+        assert(!s.endpoints[e].waiting.contains(t as usize));
+    }
+}
+
+// --------------------------------------------------------- 7. Walkthrough
+
+/// B waits, A sends 42 using a capability with badge 7. Never run: it checks
+/// that the contracts above are strong enough to predict what happens.
+pub fn walkthrough() -> (r: (u64, u64))
+    ensures r == (42u64, 7u64),
+{
+    let (a, b) = (0, 1);
+    let sender = Cap { endpoint: 2, send: true, receive: false, badge: 7 };
+    let receiver = Cap { endpoint: 2, send: false, receive: true, badge: 0 };
+    let mut k = Kernel::new();
+    k.start(b, Context::starting_at(0), 0, [Some(receiver), None, None, None]);
+    k.start(a, Context::starting_at(0), 0, [Some(sender), None, None, None]);
+    k.schedule(0);
+    assert(k@.caps[b as int][0] == Some(receiver));
+    k.receive(0, 2);
+    k.schedule(0);
+    assert(k@.caps[a as int][0] == Some(sender));
+    k.send(0, 2, 7, 42, true);
+    assert(message(k@.regs[b as int]) == 42 && badge(k@.regs[b as int]) == 7);
+    (k.threads[b].ctx.message(), k.threads[b].ctx.badge())
+}
+
+} // verus!

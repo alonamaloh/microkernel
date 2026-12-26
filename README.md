@@ -1,0 +1,31 @@
+# A verified microkernel
+
+A small microkernel for 64-bit Arm, written in Rust and proved correct with
+[Verus](https://github.com/verus-lang/verus). It is an early prototype that
+runs in QEMU.
+
+## Getting started
+
+You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`).
+
+    tools/get-verus.sh      # once: fetch the exact Verus version we use
+    cd kernel
+    ./check.sh              # check our proofs (about 2 seconds)
+    ./run.sh                # verify everything, build and boot (about 20 seconds)
+    ./boot.sh               # boot the last build; `./boot.sh tcg` emulates
+
+## What is verified
+
+`kernel/src/lib.rs` and the three files it includes are verified:
+
+| File | Contents |
+|---|---|
+| `ipc.rs` | Threads, endpoints, capabilities, messages, scheduling |
+| `context.rs` | Saved registers and system-call decoding |
+| `paging.rs` | Page tables |
+
+Everything else is trusted: `boot.s`, `machine.rs`, `mmu.rs`, `main.rs`, the
+linker script, the compiler and Verus itself. `user.s` holds the demonstration
+programs, which nobody needs to trust.
+
+`trial/` is the first experiment with Verus, kept for reference.
