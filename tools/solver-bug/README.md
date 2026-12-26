@@ -13,5 +13,6 @@ To try: `gunzip -c after.smt2.gz > /tmp/a.smt2 && ../verus/z3 /tmp/a.smt2 | sed 
 
 This is why all our scripts use `-V spinoff-all`: every function gets a new process.
 
-This is a bug in Z3, and not a contradiction in our assumptions or those of Verus:
-see `REPORT.md`, a draft that has not been sent to anyone, with a much smaller example.
+This is a known bug in Z3 (issue 11649), fixed in 5.4.2. It is not a contradiction in
+our assumptions. `REPORT.md` has a much smaller example, and `VERUS-REPORT.md` is a
+draft for Verus, which still ships 4.16.0. It has not been sent to anyone.

@@ -1,3 +1,7 @@
+> **Do not send this to Z3.** It is their issue 11649, fixed by pull request 11658 in
+> 5.4.2: with only that line changed, 4.16.0 no longer gives any of these wrong answers.
+> `VERUS-REPORT.md` is a draft for Verus. This file has the details of the example.
+
 # Wrong `unsat` for a satisfiable second query in incremental mode (4.15.3 to 5.4.1)
 
 `repro.smt2` has some quantified assertions and two queries, each in its own
@@ -25,8 +29,7 @@ first query but its `(check-sat)`.
 | 5.4.2, 5.5.0 | unknown | unknown | sat |
 
 These are the `z3` programs from the `z3-solver` packages on PyPI, on macOS (arm64).
-We do not know whether a change in 5.4.2 fixes the cause, or only hides it for this
-input. `repro-short.smt2` is half as long, but fails only in 4.15.8 and 4.16.0.
+`repro-short.smt2` is half as long, but fails only in 4.15.8 and 4.16.0.
 
 **Options.** The file sets nine options. Without `auto_config`, `smt.arith.nl` or
 `pi.enabled` it still fails. Without any one of `smt.case_split`,

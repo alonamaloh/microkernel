@@ -967,13 +967,20 @@ proof fn lemma_smaller_boundary(large: int, small: int, n: int)
     requires 1 <= large <= small <= 3, 0 <= n, n % span(large) == 0,
     ensures (n + span(large)) % span(small) == 0,
 {
+    // In each case, the sum is a multiple of the smaller size.
     if large == 1 {
-        let q = n / 0x4_0000;
-        assert(n == q * 0x4_0000);
-        if small == 1 { assert((n + 0x4_0000) % 0x4_0000 == 0); }
-        else if small == 2 { assert((n + 0x4_0000) % 512 == 0); }
-    } else if large == 2 {
-        if small == 2 { assert((n + 512) % 512 == 0); }
+        let q = n / 0x4_0000 + 1;
+        assert(n + 0x4_0000 == q * 0x4_0000);
+        if small == 1 {
+            vstd::arithmetic::div_mod::lemma_mod_multiples_basic(q, 0x4_0000);
+        } else if small == 2 {
+            assert(q * 0x4_0000 == (q * 512) * 512);
+            vstd::arithmetic::div_mod::lemma_mod_multiples_basic(q * 512, 512);
+        }
+    } else if large == 2 && small == 2 {
+        let q = n / 512 + 1;
+        assert(n + 512 == q * 512);
+        vstd::arithmetic::div_mod::lemma_mod_multiples_basic(q, 512);
     }
 }
 
@@ -1386,7 +1393,12 @@ impl Space {
             if l < 3 && plain_table(o.entry(a, i)) {
                 o.lemma_link(a, i);
                 lemma_place_of(l, m);
-                self.lemma_table_added_look(o, t, j, k, o.kid(a, i), l + 1, m);
+                // The new table was free, so nothing in `o` leads there.
+                let next = o.kid(a, i);
+                assert(o.places@[next] == place_of(l + 1, m) && 0 < next < o.used);
+                assert(next != k);
+                assert(self.kid(a, i) == next);
+                self.lemma_table_added_look(o, t, j, k, next, l + 1, m);
             }
         }
     }
