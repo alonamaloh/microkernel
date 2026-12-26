@@ -28,7 +28,9 @@ __user_console:
     mov  x19, #0x20000          // where its address space has the serial port
     mov  x20, #1                // are we at the start of a line?
     mov  x21, #0                // the last client's badge
-1:  mov  x0, #0
+1:  mov  sp, x19                // we need neither of these registers, but if the
+    msr  tpidr_el0, x19         // kernel mixed up ours and a client's, the tests
+    mov  x0, #0                 // in tests/hostile.s would notice
     mov  x7, #3                 // receive
     svc  #0
     cbz  w1, 1b
