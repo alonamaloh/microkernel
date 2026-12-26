@@ -12,3 +12,6 @@ means "proved".
 To try: `gunzip -c after.smt2.gz > /tmp/a.smt2 && ../verus/z3 /tmp/a.smt2 | sed -n '/TARGET-BEGIN/,/TARGET-END/p' | grep -w 'unsat\|unknown'`
 
 This is why all our scripts use `-V spinoff-all`: every function gets a new process.
+
+This is a bug in Z3, and not a contradiction in our assumptions or those of Verus:
+see `REPORT.md`, a draft that has not been sent to anyone, with a much smaller example.
