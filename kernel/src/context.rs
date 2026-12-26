@@ -40,6 +40,8 @@ pub struct Regs {
 //                x5 what the copy allows: 1 send + 2 receive + 4 grant
 //     RECEIVE and CALL can accept one:
 //                x6 0 for no, or 1 + the slot to put it in, replacing its contents
+//     MAP makes a page visible in our address space:
+//                x0 which capability, x1 the address, x5 1 to be able to write
 //   coming out:  x0 the result, x1 the message, x2 the sender's badge,
 //                x4 1 if a capability came with the message, or else 0
 pub const SEND: u64 = 1;
@@ -49,11 +51,14 @@ pub const YIELD: u64 = 4;
 pub const CALL: u64 = 5;  // send, then wait for the reply, in one step
 pub const ACKNOWLEDGE: u64 = 6;  // the device was served: allow its next interrupt
 
+pub const MAP: u64 = 7;
+
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
 pub const BAD_CALL: u64 = 2;
 pub const NO_CAPABILITY: u64 = 3;
 pub const REPLY_BUSY: u64 = 4;  // sent, but others are sending to our reply endpoint
+pub const CANNOT_MAP: u64 = 5;  // bad address, or something is there already
 
 /// Which capability to pass on, and with which of its rights.
 #[derive(Clone, Copy)]
@@ -71,6 +76,7 @@ pub enum Request {
     Yield,
     Call { slot: u64, msg: u64, reply_slot: u64, pass: Option<Pass>, into: Option<u64> },
     Acknowledge { slot: u64 },
+    Map { slot: u64, address: u64, write: bool },
     Unknown,
 }
 
@@ -99,6 +105,7 @@ pub open spec fn request(r: Regs) -> Request {
         Request::Call { slot, msg, reply_slot: r.x[3], pass: pass(r), into: into(r) }
     }
     else if r.x[7] == ACKNOWLEDGE { Request::Acknowledge { slot: r.x[0] } }
+    else if r.x[7] == MAP { Request::Map { slot, address: r.x[1], write: r.x[5] & 1 != 0 } }
     else { Request::Unknown }
 }
 
@@ -164,6 +171,7 @@ impl Context {
             Request::Call { slot, msg, reply_slot: self.x[3], pass, into }
         }
         else if self.x[7] == ACKNOWLEDGE { Request::Acknowledge { slot } }
+        else if self.x[7] == MAP { Request::Map { slot, address: msg, write: rights & 1 != 0 } }
         else { Request::Unknown }
     }
 

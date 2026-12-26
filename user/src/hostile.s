@@ -5,7 +5,9 @@
 // it prints means that it got away with it.
 //
 // Capabilities: 0 sends to the console, 1 sends to the square server,
-// 2 receives its replies, 3 sends to an endpoint where nobody listens.
+// 2 receives its replies, 3 sends to an endpoint where nobody listens,
+// 4 is a page of memory, 5 is the same page, but only to read. The other two
+// slots are empty.
 
 .macro syscall number
     mov  x7, #\number
@@ -68,7 +70,7 @@
 .text
 .global main
 main:
-    cmp  x20, #25
+    cmp  x20, #29
     b.hi failed
     adr  x0, menu
     add  x0, x0, x20, lsl #2    // each entry is one 4-byte branch
@@ -100,6 +102,10 @@ menu:
     b    overflow_stack         // 23
     b    floats_and_interrupts  // 24
     b    pass_without_rights    // 25
+    b    write_read_only_page   // 26
+    b    execute_page           // 27
+    b    use_unmapped_window    // 28
+    b    map_pages              // 29
 
 // --- Attacks
 
@@ -159,6 +165,35 @@ overflow_stack:                 // the page below it must not be ours
 1:  str  xzr, [sp, #-16]!
     subs x1, x1, #16
     b.ne 1b
+    b    failed
+
+.macro map_page slot, address, rights
+    mov  x0, #\slot
+    ldr  x1, =\address
+    mov  x5, #\rights
+    syscall 7
+.endm
+
+write_read_only_page:
+    map_page 5, 0x200000, 0
+    cbnz x0, failed
+    ldr  x0, =0x200000
+    ldr  x1, [x0]               // reading is fine
+    str  x1, [x0]
+    b    failed
+execute_page:
+    map_page 4, 0x200000, 1
+    cbnz x0, failed
+    ldr  x0, =0x200000
+    ldr  w1, =0xd65f03c0        // ret
+    str  w1, [x0]
+    blr  x0
+    b    failed
+use_unmapped_window:
+    map_page 4, 0x200000, 1
+    cbnz x0, failed
+    ldr  x0, =0x201000          // the page after it
+    ldr  x1, [x0]
     b    failed
 
 // --- Promises
@@ -267,7 +302,7 @@ call_without_rights:
     mov  x3, #0                 // cannot receive the reply with this
     syscall 5
     expect x0, 3
-    mov  x0, #4                 // no such slot to send with
+    mov  x0, #4                 // a page is not an endpoint
     mov  x3, #2
     syscall 5
     expect x0, 3
@@ -289,11 +324,13 @@ call_without_rights:
 pass_without_rights:
     refused_pass 1              // we may print, but not grant that
     refused_pass 4              // the same for the last slot
-    refused_pass 5              // these slots do not exist
+    refused_pass 5              // and for the page
+    refused_pass 7              // an empty slot
+    refused_pass 9              // these slots do not exist
     refused_pass -1
     mov  x4, #0
     mov  x0, #2                 // nor can we receive into one like that
-    mov  x6, #5
+    mov  x6, #9
     syscall 3
     expect x0, 3
     mov  x0, #1                 // a proper call. The reply brings nothing
@@ -306,6 +343,40 @@ pass_without_rights:
     cbnz x0, failed
     cbnz x4, failed
     expect x1, 81
+    b    passed
+
+map_pages:
+    map_page 5, 0x200000, 1     // we may only read with this one
+    expect x0, 3
+    map_page 0, 0x200000, 0     // an endpoint is not a page
+    expect x0, 3
+    map_page 6, 0x200000, 0     // an empty slot
+    expect x0, 3
+    map_page 4, 0x200008, 1     // not the start of a page
+    expect x0, 5
+    map_page 4, 0x1ff000, 1     // before the window
+    expect x0, 5
+    map_page 4, 0x400000, 1     // after it
+    expect x0, 5
+    map_page 4, 0xffffff8040200000, 1
+    expect x0, 5
+    ldr  x9, =0x200000          // probe it before it is mapped, so that the MMU
+    prfm pldl1keep, [x9]        // might remember that nothing was there
+    map_page 4, 0x200000, 1     // all of this is allowed
+    expect x0, 0
+    map_page 5, 0x3ff000, 0     // the last page of the window
+    expect x0, 0
+    map_page 4, 0x3ff000, 1     // already in use
+    expect x0, 5
+    ldr  x10, =0x200000         // what we write through one...
+    ldr  x11, =0x3ff000         // ...we read through the other
+    ldr  x12, =0x1234567890
+    ldr  x13, [x11, #8]
+    cbnz x13, failed            // it started out empty
+    str  x12, [x10, #8]
+    ldr  x13, [x11, #8]
+    cmp  x12, x13
+    b.ne failed
     b    passed
 
 acknowledge:

@@ -4,12 +4,16 @@
 //! A message holds up to 8 characters, so a line takes several. We keep each
 //! client's characters until it sends an empty message, so that clients that
 //! print at the same time do not mix.
+//!
+//! A client can also share a page of memory with us, and have us print what is
+//! in it. We only ever look at the first page that each client shares.
 #![no_std]
 #![no_main]
 
-use user::{serial_port, stop, Receiver};
+use user::{serial_port, stop, Message, Page, Receiver, Sender, PAGE_SIZE};
 
 const CLIENTS: Receiver = Receiver(0);
+const GIFT: u64 = 1; // the slot for a client's page
 const MAX_BADGE: usize = 3;
 
 /// What a client has sent, but we have not printed yet.
@@ -30,8 +34,8 @@ fn put(byte: u8) {
 }
 
 impl Screen {
-    fn print(&mut self, client: usize, text: &mut Text) {
-        for &byte in &text.bytes[..text.length] {
+    fn print(&mut self, client: usize, bytes: impl Iterator<Item = u8>) {
+        for byte in bytes {
             if client != self.last_client && !self.at_line_start {
                 put(b'\n'); // somebody else's line is unfinished
                 self.at_line_start = true;
@@ -45,8 +49,25 @@ impl Screen {
             put(byte);
             self.at_line_start = byte == b'\n';
         }
+    }
+
+    fn print_text(&mut self, client: usize, text: &mut Text) {
+        self.print(client, text.bytes[..text.length].iter().copied());
         text.length = 0;
     }
+}
+
+/// Print the first `message.value` bytes of the page in the slot for gifts.
+/// `page` is where we have mapped the one that this client shared before.
+fn print_page(screen: &mut Screen, client: usize, page: &mut Option<*mut u8>, message: Message) {
+    if page.is_none() {
+        // This fails if the client passed something other than a page.
+        *page = Page(GIFT).map(client, false).ok();
+    }
+    let Some(start) = *page else { return };
+    let length = PAGE_SIZE.min(message.value as usize);
+    // The client can change the page at any time, so read each byte just once.
+    screen.print(client, (0..length).map(|i| unsafe { start.add(i).read_volatile() }));
 }
 
 /// Change registers that we do not need. If the kernel mixed up ours and a
@@ -76,24 +97,29 @@ fn dirty_registers() {
 #[no_mangle]
 extern "C" fn main() -> ! {
     let mut screen = Screen { at_line_start: true, last_client: 0 };
+    let mut pages = [None; MAX_BADGE + 1];
     let mut texts = [Text { bytes: [0; 128], length: 0 }; MAX_BADGE + 1];
     loop {
         dirty_registers();
 
-        let Ok(message) = CLIENTS.receive() else { stop() };
+        let Ok(message) = CLIENTS.receive_into(Sender(GIFT)) else { stop() };
         let client = message.badge as usize;
+        if message.gift {
+            print_page(&mut screen, client, &mut pages[client], message);
+            continue;
+        }
         let text = &mut texts[client];
         for byte in message.value.to_le_bytes() {
             if byte != 0 {
                 text.bytes[text.length] = byte;
                 text.length += 1;
                 if text.length == text.bytes.len() {
-                    screen.print(client, text);
+                    screen.print_text(client, text);
                 }
             }
         }
         if message.value == 0 {
-            screen.print(client, text);
+            screen.print_text(client, text);
         }
     }
 }

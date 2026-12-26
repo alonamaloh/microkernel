@@ -9,6 +9,7 @@
 //!   6. Kernel     the operations, proved to match the spec
 
 use crate::context::*;
+use crate::paging::*;
 use vstd::prelude::*;
 
 verus! {
@@ -18,17 +19,26 @@ verus! {
 pub const THREADS: usize = 8;
 pub const CORES: usize = 2;
 pub const ENDPOINTS: usize = 8;
-pub const SLOTS: usize = 4;  // capabilities per thread
+pub const SLOTS: usize = 8;  // capabilities per thread
 pub const LEVELS: usize = 4; // priorities, 0 to 3; higher ones run first
 
 /// The badge on messages that come from a device. No capability can have it.
 pub const INTERRUPT_BADGE: u64 = 0xffff_ffff_ffff_ffff;
 
-/// Permission to use one endpoint. Threads never see these, only the number
-/// of the slot holding one, so they cannot forge or alter them.
+#[derive(Clone, Copy)]
+pub enum Object {
+    Endpoint(usize),
+    Memory(u64),  // the physical address of a page
+}
+
+/// Permission to use one object. Threads never see these, only the number of
+/// the slot holding one, so they cannot forge or alter them.
+///
+/// `send` is the right to put information in: to send, or to write to memory.
+/// `receive` is the right to get it out: to receive, or to read.
 #[derive(Clone, Copy)]
 pub struct Cap {
-    pub endpoint: usize,
+    pub object: Object,
     pub send: bool,
     pub receive: bool,
     pub grant: bool,  // may its holder pass on copies?
@@ -87,6 +97,7 @@ pub struct Kernel {
     pub ready: [Queue; LEVELS],  // one per priority
     pub endpoints: [Endpoint; ENDPOINTS],
     pub current: [Option<usize>; CORES],
+    pub tables: &'static mut PageTables,
 }
 
 /// Why a core entered the kernel.
@@ -106,6 +117,7 @@ pub struct Next {
     pub interrupt: Option<usize>,  // a core that should look at who should run
     pub stopped: Option<usize>,    // a thread that was stopped for a fault
     pub rearm: Option<usize>,      // allow this endpoint's device to interrupt again
+    pub mapped: bool,              // the page tables may have changed
     pub finished: bool,            // nothing runs, and no device can change that
 }
 
@@ -122,6 +134,16 @@ pub struct Abs {
     pub ready: Seq<Seq<usize>>,
     pub endpoints: Seq<AbsEndpoint>,
     pub current: Seq<Option<usize>>,
+    /// Every address space: page number -> what is mapped there.
+    pub maps: Map<int, Map<int, Mapping>>,
+    pub fixed: Fixed,
+}
+
+/// Where the kernel is in physical memory.
+pub ghost struct Fixed {
+    pub tables: int,
+    pub kernel_lo: int,
+    pub kernel_hi: int,
 }
 
 #[verifier::ext_equal]
@@ -135,6 +157,39 @@ pub struct AbsEndpoint {
 /// The capability in a slot, if the number makes sense and the slot is full.
 pub open spec fn cap_at(caps: Seq<Option<Cap>>, slot: u64) -> Option<Cap> {
     if slot < SLOTS { caps[slot as int] } else { None }
+}
+
+/// If a slot allows sending to an endpoint: which one, and with which badge.
+pub open spec fn send_right(caps: Seq<Option<Cap>>, slot: u64) -> Option<(usize, u64)> {
+    match cap_at(caps, slot) {
+        Some(c) => match c.object {
+            Object::Endpoint(e) => if c.send { Some((e, c.badge)) } else { None },
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+pub open spec fn receive_right(caps: Seq<Option<Cap>>, slot: u64) -> Option<usize> {
+    match cap_at(caps, slot) {
+        Some(c) => match c.object {
+            Object::Endpoint(e) => if c.receive { Some(e) } else { None },
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// If a slot allows reading a page, and also writing it if `write`: which one.
+pub open spec fn memory_right(caps: Seq<Option<Cap>>, slot: u64, write: bool) -> Option<u64> {
+    match cap_at(caps, slot) {
+        Some(c) => match c.object {
+            Object::Memory(frame) =>
+                if c.receive && (write ==> c.send) { Some(frame) } else { None },
+            _ => None,
+        },
+        None => None,
+    }
 }
 
 /// The copy that a thread with these capabilities passes on: `Some(None)` if it
@@ -349,33 +404,50 @@ pub open spec fn receive_spec(s: Abs, core: int, e: usize, into: Option<usize>) 
     }
 }
 
+/// Make a page visible to all threads in the caller's address space.
+pub open spec fn map_spec(s: Abs, core: int, frame: u64, address: u64, write: bool) -> Abs {
+    let space = s.spaces[s.current[core].unwrap() as int] as int;
+    let n = address as int / 4096;
+    let page = user_page(frame, write);
+    if address % 4096 == 0 && WINDOW <= n < WINDOW + WINDOW_PAGES
+        && allowed(page, s.fixed.kernel_lo, s.fixed.kernel_hi)
+        && !s.maps[space].contains_key(n) {
+        Abs { maps: s.maps.insert(space, s.maps[space].insert(n, page)), ..result_spec(s, core, OK) }
+    } else {
+        result_spec(s, core, CANNOT_MAP)
+    }
+}
+
 /// What `svc` does, whatever the thread put in its registers.
 pub open spec fn syscall_spec(s: Abs, core: int) -> Abs {
     let a = s.current[core].unwrap() as int;
     match request(s.regs[a]) {
         Request::Send { slot, msg, wait, pass } =>
-            match (cap_at(s.caps[a], slot), gift_spec(s.caps[a], pass)) {
-                (Some(c), Some(gift)) if c.send =>
-                    send_spec(s, core, c.endpoint, Mail { msg, badge: c.badge, gift }, wait),
+            match (send_right(s.caps[a], slot), gift_spec(s.caps[a], pass)) {
+                (Some((e, badge)), Some(gift)) =>
+                    send_spec(s, core, e, Mail { msg, badge, gift }, wait),
                 _ => result_spec(s, core, NO_CAPABILITY),
             },
-        Request::Receive { slot, into } => match (cap_at(s.caps[a], slot), into_spec(into)) {
-            (Some(c), Some(into)) if c.receive => receive_spec(s, core, c.endpoint, into),
+        Request::Receive { slot, into } => match (receive_right(s.caps[a], slot), into_spec(into)) {
+            (Some(e), Some(into)) => receive_spec(s, core, e, into),
             _ => result_spec(s, core, NO_CAPABILITY),
         },
         Request::Yield => preempt_spec(result_spec(s, core, OK), core),
         Request::Call { slot, msg, reply_slot, pass, into } =>
-            match (cap_at(s.caps[a], slot), cap_at(s.caps[a], reply_slot),
+            match (send_right(s.caps[a], slot), receive_right(s.caps[a], reply_slot),
                 gift_spec(s.caps[a], pass), into_spec(into)) {
-                (Some(c), Some(r), Some(gift), Some(into)) if c.send && r.receive =>
-                    call_spec(s, core, c.endpoint, Mail { msg, badge: c.badge, gift },
-                        r.endpoint, into),
+                (Some((e, badge)), Some(r), Some(gift), Some(into)) =>
+                    call_spec(s, core, e, Mail { msg, badge, gift }, r, into),
                 _ => result_spec(s, core, NO_CAPABILITY),
             },
         // Whoever may receive a device's messages may also acknowledge them.
-        Request::Acknowledge { slot } => match cap_at(s.caps[a], slot) {
-            Some(c) if c.receive => result_spec(s, core, OK),
-            _ => result_spec(s, core, NO_CAPABILITY),
+        Request::Acknowledge { slot } => match receive_right(s.caps[a], slot) {
+            Some(_) => result_spec(s, core, OK),
+            None => result_spec(s, core, NO_CAPABILITY),
+        },
+        Request::Map { slot, address, write } => match memory_right(s.caps[a], slot, write) {
+            Some(frame) => map_spec(s, core, frame, address, write),
+            None => result_spec(s, core, NO_CAPABILITY),
         },
         Request::Unknown => result_spec(s, core, BAD_CALL),
     }
@@ -530,6 +602,12 @@ impl Kernel {
             ready: self.ready@.map_values(|q: Queue| q.items@),
             endpoints: self.endpoints@.map_values(|e: Endpoint| e@),
             current: self.current@,
+            maps: self.tables.maps@,
+            fixed: Fixed {
+                tables: self.tables.base as int,
+                kernel_lo: self.tables.kernel_lo as int,
+                kernel_hi: self.tables.kernel_hi as int,
+            },
         }
     }
 
@@ -537,8 +615,16 @@ impl Kernel {
         &&& forall|p: int| 0 <= p < LEVELS ==> (#[trigger] self.ready@[p]).wf(self.threads@)
         &&& forall|e: int| 0 <= e < ENDPOINTS ==>
             (#[trigger] self.endpoints@[e]).waiting.wf(self.threads@)
+        &&& tables_ok(*self.tables, self@.spaces)
         &&& self@.inv()
     }
+}
+
+/// The page tables are right, and every thread has a window to map things in.
+#[verifier::opaque]
+pub open spec fn tables_ok(tables: PageTables, spaces: Seq<usize>) -> bool {
+    tables.inv() && forall|t: int| 0 <= t < spaces.len() ==>
+        tables.has_window(#[trigger] spaces[t] as int)
 }
 
 impl Endpoint {
@@ -553,24 +639,49 @@ impl Endpoint {
 pub open spec fn caps_ok(caps: Seq<Option<Cap>>) -> bool {
     &&& caps.len() == SLOTS
     &&& forall|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some ==>
-        caps[i].unwrap().endpoint < ENDPOINTS && caps[i].unwrap().badge != INTERRUPT_BADGE
+        cap_ok(caps[i].unwrap())
+}
+
+pub open spec fn cap_ok(c: Cap) -> bool {
+    &&& c.object matches Object::Endpoint(e) ==> e < ENDPOINTS
+    &&& c.badge != INTERRUPT_BADGE
 }
 
 /// Do these capabilities allow sending to `e` with this badge?
 pub open spec fn may_send(caps: Seq<Option<Cap>>, e: usize, badge: u64) -> bool {
     exists|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some
-        && caps[i].unwrap().endpoint == e && caps[i].unwrap().send
+        && caps[i].unwrap().object == Object::Endpoint(e) && caps[i].unwrap().send
         && caps[i].unwrap().badge == badge
 }
 
 pub open spec fn may_receive(caps: Seq<Option<Cap>>, e: usize) -> bool {
     exists|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some
-        && caps[i].unwrap().endpoint == e && caps[i].unwrap().receive
+        && caps[i].unwrap().object == Object::Endpoint(e) && caps[i].unwrap().receive
+}
+
+/// Do these capabilities allow using this page, also for writing if `write`?
+pub open spec fn may_access(caps: Seq<Option<Cap>>, frame: u64, write: bool) -> bool {
+    exists|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some
+        && caps[i].unwrap().object == Object::Memory(frame) && caps[i].unwrap().receive
+        && (write ==> caps[i].unwrap().send)
+}
+
+/// What the numbers of slots give access to, the capabilities allow.
+proof fn lemma_rights(caps: Seq<Option<Cap>>, slot: u64)
+    requires caps_ok(caps),
+    ensures
+        send_right(caps, slot) matches Some((e, badge)) ==>
+            e < ENDPOINTS && may_send(caps, e, badge),
+        receive_right(caps, slot) matches Some(e) ==> e < ENDPOINTS && may_receive(caps, e),
+        forall|write: bool| #[trigger] memory_right(caps, slot, write) is Some ==>
+            may_access(caps, memory_right(caps, slot, write).unwrap(), write),
+{
+    if slot < SLOTS { assert(caps[slot as int] == cap_at(caps, slot)); }
 }
 
 /// Is `c` a copy of `d`, perhaps with fewer rights?
 pub open spec fn weaker(c: Cap, d: Cap) -> bool {
-    &&& c.endpoint == d.endpoint && c.badge == d.badge
+    &&& c.object == d.object && c.badge == d.badge
     &&& c.send ==> d.send
     &&& c.receive ==> d.receive
     &&& c.grant ==> d.grant
@@ -614,6 +725,8 @@ impl Abs {
         // No thread can ever be resumed with the kernel's privileges.
         &&& forall|t: int| 0 <= t < THREADS ==> user_mode(#[trigger] self.regs[t])
         &&& forall|t: int| 0 <= t < THREADS ==> caps_ok(#[trigger] self.caps[t])
+        &&& forall|t: int| 0 <= t < THREADS ==>
+                self.maps.contains_key(#[trigger] self.spaces[t] as int)
         // A thread is in a queue exactly when its state says so.
         &&& forall|p: int, t: usize| 0 <= p < LEVELS ==>
                 (#[trigger] self.ready[p].contains(t) <==> t < THREADS
@@ -776,13 +889,10 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int)
             lemma_isolation_send(s, core, slot, msg, pass);
         }
         Request::Receive { slot, .. } => {
-            if let Some(c) = cap_at(s.caps[a], slot) {
-                let ep = s.endpoints[c.endpoint as int];
-                if c.receive && ep.waiting.len() > 0 && !ep.receivers {
-                    assert(ep.waiting.contains(ep.waiting[0]));
-                    assert(s.caps[a][slot as int] == Some(c));
-                    assert(may_receive(s.caps[a], c.endpoint));
-                }
+            lemma_rights(s.caps[a], slot);
+            if let Some(e) = receive_right(s.caps[a], slot) {
+                let ep = s.endpoints[e as int];
+                if ep.waiting.len() > 0 { assert(ep.waiting.contains(ep.waiting[0])); }
             }
         }
         _ => {}
@@ -794,13 +904,13 @@ proof fn lemma_isolation_send(s: Abs, core: int, slot: u64, msg: u64, pass: Opti
     requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
     ensures ({
         let caps = s.caps[s.current[core].unwrap() as int];
-        match (cap_at(caps, slot), gift_spec(caps, pass)) {
-            (Some(c), Some(gift)) if c.send => {
-                let ep = s.endpoints[c.endpoint as int];
-                &&& may_mail(caps, c.endpoint, Mail { msg, badge: c.badge, gift })
+        match (send_right(caps, slot), gift_spec(caps, pass)) {
+            (Some((e, badge)), Some(gift)) => {
+                let ep = s.endpoints[e as int];
+                &&& may_mail(caps, e, Mail { msg, badge, gift })
                 &&& ep.waiting.len() > 0 && ep.receivers ==> ep.waiting[0] < THREADS
                     && s.states[ep.waiting[0] as int] is BlockedReceiving
-                    && s.states[ep.waiting[0] as int]->BlockedReceiving_endpoint == c.endpoint
+                    && s.states[ep.waiting[0] as int]->BlockedReceiving_endpoint == e
             },
             _ => true,
         }
@@ -809,9 +919,9 @@ proof fn lemma_isolation_send(s: Abs, core: int, slot: u64, msg: u64, pass: Opti
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]));
     lemma_gift(s.caps[a], pass);
-    if let Some(c) = cap_at(s.caps[a], slot) {
-        assert(s.caps[a][slot as int] == Some(c));
-        let ep = s.endpoints[c.endpoint as int];
+    lemma_rights(s.caps[a], slot);
+    if let Some((e, _)) = send_right(s.caps[a], slot) {
+        let ep = s.endpoints[e as int];
         if ep.waiting.len() > 0 { assert(ep.waiting.contains(ep.waiting[0])); }
     }
 }
@@ -869,6 +979,28 @@ pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: in
     }
 }
 
+/// MEMORY NEEDS CAPABILITIES. After a system call, every page of every address
+/// space is as it was, or it is in the caller's, and the caller has a capability
+/// for exactly this use of it.
+pub proof fn theorem_memory_needs_capabilities(s: Abs, core: int, r: int, n: int)
+    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    ensures ({
+        let a = s.current[core].unwrap() as int;
+        let (before, after) = (s.maps[r], syscall_spec(s, core).maps[r]);
+        &&& syscall_spec(s, core).maps.dom() =~= s.maps.dom()
+        &&& before.contains_key(n) ==> after.contains_key(n) && after[n] == before[n]
+        &&& after.contains_key(n) && !before.contains_key(n) ==>
+                r == s.spaces[a] && may_access(s.caps[a], after[n].frame, after[n].perms.write)
+                && after[n] == user_page(after[n].frame, after[n].perms.write)
+                && allowed(after[n], s.fixed.kernel_lo, s.fixed.kernel_hi)
+    }),
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]));
+    assert(s.maps.contains_key(s.spaces[a] as int));
+    if let Request::Map { slot, .. } = request(s.regs[a]) { lemma_rights(s.caps[a], slot); }
+}
+
 /// If a system call changes its caller's capabilities, then it was a receive,
 /// and somebody was waiting to send that capability.
 proof fn lemma_own_gift(s: Abs, core: int, i: int)
@@ -890,16 +1022,16 @@ proof fn lemma_own_gift(s: Abs, core: int, i: int)
             lemma_isolation_send(s, core, slot, msg, pass);
         }
         Request::Receive { slot, .. } => {
-            if let Some(c) = cap_at(s.caps[a], slot) {
-                assert(s.caps[a][slot as int] == Some(c));
-                let ep = s.endpoints[c.endpoint as int];
-                if c.receive && ep.waiting.len() > 0 && !ep.receivers {
+            lemma_rights(s.caps[a], slot);
+            if let Some(e) = receive_right(s.caps[a], slot) {
+                let ep = s.endpoints[e as int];
+                if ep.waiting.len() > 0 && !ep.receivers {
                     let b = ep.waiting[0];
                     assert(ep.waiting.contains(b));
                     assert(s.states[b as int] is BlockedSending);
                     let mail = mail_of(s, b as int);
-                    assert(may_receive(s.caps[a], c.endpoint));
-                    assert(may_send(s.caps[b as int], c.endpoint, mail.badge));
+                    assert(may_receive(s.caps[a], e));
+                    assert(may_send(s.caps[b as int], e, mail.badge));
                     assert(may_give(s.caps[b as int], mail.gift));
                 }
             }
@@ -930,31 +1062,19 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize)
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]));
     match request(s.regs[a]) {
-        Request::Send { slot, .. } => {
-            if let Some(c) = cap_at(s.caps[a], slot) {
-                assert(s.caps[a][slot as int] == Some(c));
-                if c.send { assert(may_send(s.caps[a], c.endpoint, c.badge)); }
-            }
-        }
+        Request::Send { slot, .. } => { lemma_rights(s.caps[a], slot); }
         Request::Call { slot, reply_slot, .. } => {
-            if let (Some(c), Some(r)) = (cap_at(s.caps[a], slot), cap_at(s.caps[a], reply_slot)) {
-                assert(s.caps[a][slot as int] == Some(c));
-                assert(s.caps[a][reply_slot as int] == Some(r));
-                if c.send { assert(may_send(s.caps[a], c.endpoint, c.badge)); }
-                if r.receive { assert(may_receive(s.caps[a], r.endpoint)); }
-            }
+            lemma_rights(s.caps[a], slot);
+            lemma_rights(s.caps[a], reply_slot);
         }
         Request::Receive { slot, .. } => {
-            if let Some(c) = cap_at(s.caps[a], slot) {
-                assert(s.caps[a][slot as int] == Some(c));
-                if c.receive {
-                    assert(may_receive(s.caps[a], c.endpoint));
-                    let ep = s.endpoints[c.endpoint as int];
-                    if ep.waiting.len() > 0 && !ep.receivers {
-                        let b = ep.waiting[0];
-                        assert(ep.waiting.contains(b));
-                        assert(s.states[b as int]->BlockedSending_endpoint == c.endpoint);
-                    }
+            lemma_rights(s.caps[a], slot);
+            if let Some(f) = receive_right(s.caps[a], slot) {
+                let ep = s.endpoints[f as int];
+                if ep.waiting.len() > 0 && !ep.receivers {
+                    let b = ep.waiting[0];
+                    assert(ep.waiting.contains(b));
+                    assert(s.states[b as int]->BlockedSending_endpoint == f);
                 }
             }
         }
@@ -1282,10 +1402,17 @@ proof fn lemma_others_kept(a: Seq<Thread>, b: Seq<Thread>, members: Seq<usize>)
 
 impl Kernel {
     /// Boot: every thread inactive, every core idle.
-    /// `devices` says which endpoints receive a device's interrupts.
-    pub fn new(devices: [bool; ENDPOINTS]) -> (k: Kernel)
+    /// `devices` says which endpoints receive a device's interrupts, and `space`
+    /// is an address space for threads that do not exist yet.
+    pub fn new(devices: [bool; ENDPOINTS], tables: &'static mut PageTables, space: usize)
+        -> (k: Kernel)
+        requires old(tables).inv(), old(tables).has_window(space as int),
         ensures
             k.inv(),
+            *k.tables == *old(tables),
+            forall|t: int| 0 <= t < THREADS ==> #[trigger] k@.spaces[t] == space,
+            forall|t: int, i: int| 0 <= t < THREADS && 0 <= i < SLOTS ==>
+                (#[trigger] k@.caps[t][i]) is None,
             k@.states =~= Seq::new(THREADS as nat, |i: int| State::Inactive),
             k@.current =~= Seq::new(CORES as nat, |i: int| None::<usize>),
             forall|p: int| 0 <= p < LEVELS ==> (#[trigger] k@.ready[p]).len() == 0,
@@ -1295,8 +1422,9 @@ impl Kernel {
     {
         let k = Kernel {
             threads: [
-                Self::unused(), Self::unused(), Self::unused(), Self::unused(),
-                Self::unused(), Self::unused(), Self::unused(), Self::unused(),
+                Self::unused(space), Self::unused(space), Self::unused(space),
+                Self::unused(space), Self::unused(space), Self::unused(space),
+                Self::unused(space), Self::unused(space),
             ],
             ready: [Queue::empty(), Queue::empty(), Queue::empty(), Queue::empty()],
             endpoints: [
@@ -1305,17 +1433,22 @@ impl Kernel {
                 Self::quiet(devices[6]), Self::quiet(devices[7]),
             ],
             current: [None; CORES],
+            tables,
         };
+        proof { k.tables.lemma_roots(space as int); }
         assert(k@.inv());
+        assert(tables_ok(*k.tables, k@.spaces)) by { reveal(tables_ok); }
         proof { lemma_top(k@.ready, LEVELS as int); }
         k
     }
 
-    fn unused() -> (t: Thread)
-        ensures t.state == State::Inactive, user_mode(t.ctx@), caps_ok(t.caps@), t.priority == 0,
+    fn unused(space: usize) -> (t: Thread)
+        ensures
+            t.state == State::Inactive, user_mode(t.ctx@), caps_ok(t.caps@), t.priority == 0,
+            t.space == space, forall|i: int| 0 <= i < SLOTS ==> (#[trigger] t.caps@[i]) is None,
     {
         Thread {
-            ctx: Context::starting_at(0), state: State::Inactive, space: 0,
+            ctx: Context::starting_at(0), state: State::Inactive, space,
             caps: [None; SLOTS], priority: 0, next: None,
         }
     }
@@ -1347,6 +1480,7 @@ impl Kernel {
                     }
                     &&& next.interrupt is None ==>
                         forall|c: int| 0 <= c < CORES ==> !#[trigger] outranked(after, c)
+                    &&& !next.mapped ==> after.maps == old(self)@.maps
                     &&& next.finished ==> {
                         &&& forall|c: int| 0 <= c < CORES ==> #[trigger] after.current[c] is None
                         &&& forall|e: int| 0 <= e < ENDPOINTS
@@ -1365,6 +1499,7 @@ impl Kernel {
         let before = self.current[core];
         let mut stopped = None;
         let mut rearm = None;
+        let mut mapped = false;
         if let Event::Interrupt { endpoint } = event {
             if endpoint >= ENDPOINTS { return None; }
         }
@@ -1375,6 +1510,7 @@ impl Kernel {
                 match event {
                     Event::SystemCall => {
                         rearm = self.acknowledged(core);
+                        mapped = matches!(self.threads[t].ctx.request(), Request::Map { .. });
                         self.syscall(core);
                     }
                     Event::Fault => {
@@ -1400,11 +1536,13 @@ impl Kernel {
                 let changed = match before { Some(b) => b != t, None => true };
                 Some(Next {
                     space: Some(self.threads[t].space), changed, interrupt, stopped, rearm,
-                    finished,
+                    mapped, finished,
                 })
             }
             None => {
-                Some(Next { space: None, changed: true, interrupt, stopped, rearm, finished })
+                Some(Next {
+                    space: None, changed: true, interrupt, stopped, rearm, mapped, finished,
+                })
             }
         }
     }
@@ -1418,12 +1556,7 @@ impl Kernel {
     {
         let a = self.current[core].unwrap();
         if let Request::Acknowledge { slot } = self.threads[a].ctx.request() {
-            if let Some(c) = self.lookup(a, slot) {
-                if c.receive {
-                    assert(self@.caps[a as int][slot as int] == Some(c));
-                    return Some(c.endpoint);
-                }
-            }
+            return self.receive_right(a, slot);
         }
         None
     }
@@ -1552,8 +1685,10 @@ impl Kernel {
         requires
             old(self).inv(), t < THREADS, old(self)@.states[t as int] == State::Inactive,
             user_mode(ctx@), caps_ok(caps@), priority < LEVELS,
+            old(self).tables.has_window(space as int),
         ensures
             final(self).inv(),
+            *final(self).tables == *old(self).tables,
             final(self)@ == start_spec(old(self)@, t, ctx@, space, caps@, priority),
     {
         proof { self.lemma_queues_disjoint(); self.lemma_not_queued(t); }
@@ -1561,7 +1696,12 @@ impl Kernel {
         set_state(&mut self.threads, t, State::Ready);
         self.ready[priority].push(&mut self.threads, t);
         assert(self@ =~= start_spec(old(self)@, t, ctx@, space, caps@, priority));
-        proof { lemma_start_inv(old(self)@, t, ctx@, space, caps@, priority); }
+        proof {
+            assert(self.tables.inv()) by { reveal(tables_ok); }
+            self.tables.lemma_roots(space as int);
+            lemma_start_inv(old(self)@, t, ctx@, space, caps@, priority);
+            assert(tables_ok(*self.tables, self@.spaces)) by { reveal(tables_ok); }
+        }
     }
 
     /// Decide who runs next on `core`.
@@ -1632,40 +1772,37 @@ impl Kernel {
         assert(caps_ok(self@.caps[a as int]));
         match self.threads[a].ctx.request() {
             Request::Send { slot, msg, wait, pass } => {
-                match (self.lookup(a, slot), self.gift(a, pass)) {
-                    (Some(c), Some(gift)) if c.send => {
-                        assert(self@.caps[a as int][slot as int] == Some(c));
-                        self.send(core, c.endpoint, Mail { msg, badge: c.badge, gift }, wait)
-                    }
+                match (self.send_right(a, slot), self.gift(a, pass)) {
+                    (Some((e, badge)), Some(gift)) =>
+                        self.send(core, e, Mail { msg, badge, gift }, wait),
                     _ => self.finish(core, NO_CAPABILITY),
                 }
             }
-            Request::Receive { slot, into } => match (self.lookup(a, slot), check_slot(into)) {
-                (Some(c), Some(into)) if c.receive => {
-                    assert(self@.caps[a as int][slot as int] == Some(c));
-                    self.receive(core, c.endpoint, into)
+            Request::Receive { slot, into } => {
+                match (self.receive_right(a, slot), check_slot(into)) {
+                    (Some(e), Some(into)) => self.receive(core, e, into),
+                    _ => self.finish(core, NO_CAPABILITY),
                 }
-                _ => self.finish(core, NO_CAPABILITY),
-            },
+            }
             Request::Yield => {
                 self.finish(core, OK);
                 self.preempt(core);
             }
             Request::Call { slot, msg, reply_slot, pass, into } => {
-                match (self.lookup(a, slot), self.lookup(a, reply_slot),
+                match (self.send_right(a, slot), self.receive_right(a, reply_slot),
                     self.gift(a, pass), check_slot(into)) {
-                    (Some(c), Some(r), Some(gift), Some(into)) if c.send && r.receive => {
-                        assert(self@.caps[a as int][slot as int] == Some(c));
-                        assert(self@.caps[a as int][reply_slot as int] == Some(r));
-                        let mail = Mail { msg, badge: c.badge, gift };
-                        self.call(core, c.endpoint, mail, r.endpoint, into)
-                    }
+                    (Some((e, badge)), Some(r), Some(gift), Some(into)) =>
+                        self.call(core, e, Mail { msg, badge, gift }, r, into),
                     _ => self.finish(core, NO_CAPABILITY),
                 }
             }
-            Request::Acknowledge { slot } => match self.lookup(a, slot) {
-                Some(c) if c.receive => self.finish(core, OK),
-                _ => self.finish(core, NO_CAPABILITY),
+            Request::Acknowledge { slot } => match self.receive_right(a, slot) {
+                Some(_) => self.finish(core, OK),
+                None => self.finish(core, NO_CAPABILITY),
+            },
+            Request::Map { slot, address, write } => match self.memory_right(a, slot, write) {
+                Some(frame) => self.map(core, frame, address, write),
+                None => self.finish(core, NO_CAPABILITY),
             },
             Request::Unknown => self.finish(core, BAD_CALL),
         }
@@ -1676,6 +1813,78 @@ impl Kernel {
         ensures c == cap_at(self@.caps[t as int], slot),
     {
         if slot < SLOTS as u64 { self.threads[t].caps[slot as usize] } else { None }
+    }
+
+    fn send_right(&self, t: usize, slot: u64) -> (r: Option<(usize, u64)>)
+        requires self.inv(), t < THREADS,
+        ensures
+            r == send_right(self@.caps[t as int], slot),
+            r matches Some((e, badge)) ==>
+                e < ENDPOINTS && may_send(self@.caps[t as int], e, badge),
+    {
+        proof { lemma_rights(self@.caps[t as int], slot); }
+        match self.lookup(t, slot) {
+            Some(Cap { object: Object::Endpoint(e), send, badge, .. }) =>
+                if send { Some((e, badge)) } else { None },
+            _ => None,
+        }
+    }
+
+    fn receive_right(&self, t: usize, slot: u64) -> (r: Option<usize>)
+        requires self.inv(), t < THREADS,
+        ensures
+            r == receive_right(self@.caps[t as int], slot),
+            r matches Some(e) ==> e < ENDPOINTS && may_receive(self@.caps[t as int], e),
+    {
+        proof { lemma_rights(self@.caps[t as int], slot); }
+        match self.lookup(t, slot) {
+            Some(Cap { object: Object::Endpoint(e), receive, .. }) =>
+                if receive { Some(e) } else { None },
+            _ => None,
+        }
+    }
+
+    fn memory_right(&self, t: usize, slot: u64, write: bool) -> (r: Option<u64>)
+        requires self.inv(), t < THREADS,
+        ensures r == memory_right(self@.caps[t as int], slot, write),
+    {
+        match self.lookup(t, slot) {
+            Some(Cap { object: Object::Memory(frame), send, receive, .. }) =>
+                if receive && (!write || send) { Some(frame) } else { None },
+            _ => None,
+        }
+    }
+
+    /// Map a page for the thread on `core`, which may use it like this.
+    fn map(&mut self, core: usize, frame: u64, address: u64, write: bool)
+        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        ensures
+            final(self).inv(),
+            final(self)@ == map_spec(old(self)@, core as int, frame, address, write),
+    {
+        let a = self.current[core].unwrap();
+        let space = self.threads[a].space;
+        proof {
+            reveal(tables_ok);
+            assert(self@.spaces[a as int] == space);
+        }
+        let n = address / 4096;
+        let sensible = address % 4096 == 0 && WINDOW <= n && n < WINDOW + WINDOW_PAGES
+            && frame % 4096 == 0 && frame < 0x1_0000_0000_0000
+            && (frame + 4096 <= self.tables.kernel_lo || self.tables.kernel_hi <= frame);
+        if !sensible {
+            self.finish(core, CANNOT_MAP);
+            return;
+        }
+        let page = Mapping { frame, perms: Perms { user: true, write, exec: false, device: false } };
+        let ok = self.tables.map_in_window(space, (n - WINDOW) as usize, page);
+        proof {
+            assert(self.threads@ == old(self).threads@);
+            assert(self@.spaces == old(self)@.spaces);
+            lemma_map_inv(old(self)@, self@);
+        }
+        self.finish(core, if ok { OK } else { CANNOT_MAP });
+        assert(self@ =~= map_spec(old(self)@, core as int, frame, address, write));
     }
 
     /// The copy of a capability that thread `t` wants to pass on, if it may.
@@ -1689,7 +1898,7 @@ impl Kernel {
         let Some(p) = pass else { return Some(None); };
         match self.lookup(t, p.slot) {
             Some(c) if c.grant => Some(Some(Cap {
-                endpoint: c.endpoint,
+                object: c.object,
                 send: c.send && p.send,
                 receive: c.receive && p.receive,
                 grant: p.grant,
@@ -2043,8 +2252,7 @@ pub open spec fn can_run(state: State) -> bool {
 
 /// Does this carry a capability that a thread can have, if any?
 pub open spec fn mail_ok(mail: Mail) -> bool {
-    mail.gift is Some ==>
-        mail.gift.unwrap().endpoint < ENDPOINTS && mail.gift.unwrap().badge != INTERRUPT_BADGE
+    mail.gift is Some ==> cap_ok(mail.gift.unwrap())
 }
 
 proof fn lemma_mail_ok(s: Abs, t: int, e: usize, mail: Mail)
@@ -2052,6 +2260,17 @@ proof fn lemma_mail_ok(s: Abs, t: int, e: usize, mail: Mail)
     ensures mail_ok(mail),
 {
     assert(caps_ok(s.caps[t]));
+}
+
+/// Mapping a page does not affect anything else.
+proof fn lemma_map_inv(s: Abs, s2: Abs)
+    requires s.inv(), s2 == (Abs { maps: s2.maps, ..s }), s2.maps.dom() =~= s.maps.dom(),
+    ensures s2.inv(),
+{
+    assert forall|t: int| 0 <= t < THREADS implies
+        s2.maps.contains_key(#[trigger] s2.spaces[t] as int) by {
+        assert(s.maps.contains_key(s.spaces[t] as int));
+    }
 }
 
 /// Receiving a capability is harmless, once the thread is not waiting.
@@ -2349,29 +2568,35 @@ proof fn lemma_syscall_inv(s: Abs, core: int)
     match request(s.regs[a]) {
         Request::Send { slot, msg, wait, pass } => {
             lemma_gift(s.caps[a], pass);
-            if let (Some(c), Some(gift)) = (cap_at(s.caps[a], slot), gift_spec(s.caps[a], pass)) {
-                assert(s.caps[a][slot as int] == Some(c));
-                if c.send {
-                    lemma_send_inv(s, core, c.endpoint, Mail { msg, badge: c.badge, gift }, wait);
-                }
+            lemma_rights(s.caps[a], slot);
+            if let (Some((e, badge)), Some(gift)) =
+                (send_right(s.caps[a], slot), gift_spec(s.caps[a], pass)) {
+                lemma_send_inv(s, core, e, Mail { msg, badge, gift }, wait);
             }
         }
         Request::Receive { slot, into } => {
-            if let (Some(c), Some(into)) = (cap_at(s.caps[a], slot), into_spec(into)) {
-                assert(s.caps[a][slot as int] == Some(c));
-                if c.receive { lemma_receive_inv(s, core, c.endpoint, into); }
+            lemma_rights(s.caps[a], slot);
+            if let (Some(e), Some(into)) = (receive_right(s.caps[a], slot), into_spec(into)) {
+                lemma_receive_inv(s, core, e, into);
             }
         }
         Request::Call { slot, msg, reply_slot, pass, into } => {
             lemma_gift(s.caps[a], pass);
-            if let (Some(c), Some(r), Some(gift), Some(into)) = (cap_at(s.caps[a], slot),
-                cap_at(s.caps[a], reply_slot), gift_spec(s.caps[a], pass), into_spec(into)) {
-                assert(s.caps[a][slot as int] == Some(c));
-                assert(s.caps[a][reply_slot as int] == Some(r));
-                if c.send && r.receive {
-                    lemma_call_inv(s, core, c.endpoint, Mail { msg, badge: c.badge, gift },
-                        r.endpoint, into);
-                }
+            lemma_rights(s.caps[a], slot);
+            lemma_rights(s.caps[a], reply_slot);
+            if let (Some((e, badge)), Some(r), Some(gift), Some(into)) =
+                (send_right(s.caps[a], slot), receive_right(s.caps[a], reply_slot),
+                    gift_spec(s.caps[a], pass), into_spec(into)) {
+                lemma_call_inv(s, core, e, Mail { msg, badge, gift }, r, into);
+            }
+        }
+        Request::Map { slot, address, write } => {
+            if let Some(frame) = memory_right(s.caps[a], slot, write) {
+                let s1 = result_spec(s, core, OK);
+                let s2 = map_spec(s, core, frame, address, write);
+                lemma_result_inv(s, core, CANNOT_MAP);
+                assert(s.maps.contains_key(s.spaces[a] as int));
+                if s2.maps != s.maps { lemma_map_inv(s1, s2); }
             }
         }
         Request::Yield => { lemma_preempt_inv(result_spec(s, core, OK), core); }
@@ -2384,7 +2609,7 @@ proof fn lemma_start_inv(
     s: Abs, t: usize, regs: Regs, space: usize, caps: Seq<Option<Cap>>, priority: usize)
     requires
         s.inv(), t < THREADS, s.states[t as int] == State::Inactive,
-        user_mode(regs), caps_ok(caps), priority < LEVELS,
+        user_mode(regs), caps_ok(caps), priority < LEVELS, s.maps.contains_key(space as int),
     ensures start_spec(s, t, regs, space, caps, priority).inv(),
 {
     let s2 = start_spec(s, t, regs, space, caps, priority);
@@ -2392,7 +2617,7 @@ proof fn lemma_start_inv(
     assert forall|p: int| 0 <= p < LEVELS implies !(#[trigger] s.ready[p]).contains(t) by {}
     assert forall|i: int| 0 <= i < THREADS && i != t implies #[trigger] s2.states[i] == s.states[i]
         && s2.caps[i] == s.caps[i] && s2.regs[i] == s.regs[i]
-        && s2.priorities[i] == s.priorities[i] by {}
+        && s2.priorities[i] == s.priorities[i] && s2.spaces[i] == s.spaces[i] by {}
 }
 
 proof fn lemma_preempt_inv(s: Abs, core: int)
@@ -2508,18 +2733,23 @@ proof fn lemma_nobody_waiting(s: Abs, e: int)
 /// B waits, A sends 42 using a capability with badge 7, and passes on a copy
 /// of that capability, but not the right to grant it. Never run: it checks that
 /// the contracts above are strong enough to predict what happens.
-pub fn walkthrough() -> (r: (u64, u64, Option<Cap>))
+pub fn walkthrough(tables: &'static mut PageTables, space: usize)
+    -> (r: (u64, u64, Option<Cap>))
+    requires old(tables).inv(), old(tables).has_window(space as int),
     ensures
         r == (42u64, 7u64,
-            Some(Cap { endpoint: 2, send: true, receive: false, grant: false, badge: 7 })),
+            Some(Cap { object: Object::Endpoint(2), send: true, receive: false, grant: false, badge: 7 })),
 {
     let (a, b) = (0, 1);
-    let sender = Cap { endpoint: 2, send: true, receive: false, grant: true, badge: 7 };
-    let receiver = Cap { endpoint: 2, send: false, receive: true, grant: false, badge: 0 };
-    let mut k = Kernel::new([false; ENDPOINTS]);
+    let sender = Cap { object: Object::Endpoint(2), send: true, receive: false, grant: true, badge: 7 };
+    let receiver = Cap { object: Object::Endpoint(2), send: false, receive: true, grant: false, badge: 0 };
+    let mut k = Kernel::new([false; ENDPOINTS], tables, space);
     proof { reveal_with_fuel(top, 5); }
-    k.start(b, Context::starting_at(0), 0, [Some(receiver), None, None, None], 1);
-    k.start(a, Context::starting_at(0), 0, [Some(sender), None, None, None], 1);
+    let mut caps = [None; SLOTS];
+    caps[0] = Some(receiver);
+    k.start(b, Context::starting_at(0), space, caps, 1);
+    caps[0] = Some(sender);
+    k.start(a, Context::starting_at(0), space, caps, 1);
     let ghost caps = k@.caps;
     assert(caps[a as int][0] == Some(sender) && caps[b as int][0] == Some(receiver));
     assert(may_send(caps[a as int], 2, 7) && may_receive(caps[b as int], 2));

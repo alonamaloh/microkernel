@@ -38,6 +38,10 @@ that carry the `grant` right, so the policy has to take that into account. If
 it does, then no thread ever holds anything outside it, and threads that it keeps
 apart can never disturb each other.
 
+Memory works the same way. A capability for a page lets a thread map it into its
+address space, and share it by passing on a copy. To the policy, writing to a page
+that another thread reads is just another way to communicate.
+
 Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `mmu.rs`,
 `image.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
 

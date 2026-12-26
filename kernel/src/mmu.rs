@@ -18,6 +18,7 @@ static PAGE_TABLES: Shared = Shared(UnsafeCell::new(MaybeUninit::zeroed()));
 pub struct Spaces<const N: usize> {
     pub kernel: usize,
     test: usize,
+    pub nobody: usize, // for threads that do not exist yet
     pub users: [usize; N],
 }
 
@@ -29,6 +30,15 @@ pub struct Memory {
 
 fn tables() -> *mut PageTables {
     PAGE_TABLES.0.get().cast()
+}
+
+/// The page tables, for the kernel to own from now on. Call once.
+///
+/// # Safety
+/// `build` must have finished, and nothing else in this file but `ttbr0` and
+/// `root_address` may be used afterwards.
+pub unsafe fn take_tables() -> &'static mut PageTables {
+    &mut *tables()
 }
 
 /// Physical address of an address space's top table.
@@ -70,7 +80,8 @@ const fn user(write: bool, exec: bool) -> Perms {
 }
 
 /// Where user programs have their image, and some of them the serial port. An
-/// image that is large enough to reach the serial port fails to map.
+/// image that is large enough to reach the serial port fails to map. The window
+/// for mapping pages at run time (see paging.rs) comes after both.
 pub const USER_START: u64 = 0x1_0000;
 const USER_UART: u64 = 0x1f_0000;
 
@@ -99,11 +110,13 @@ pub fn build<const N: usize>(programs: [Memory; N]) -> Spaces<N> {
     t.init(base, l.kernel_start, l.kernel_end);
 
     let mut space = || t.new_space().expect("no room for address spaces");
-    let s = Spaces { kernel: space(), test: space(), users: [(); N].map(|_| space()) };
+    let s = Spaces { kernel: space(), test: space(), nobody: space(), users: [(); N].map(|_| space()) };
     let mut built = map_kernel(t, s.kernel).and_then(|_| map_test_pages(t, s.test));
     for (space, memory) in s.users.into_iter().zip(programs) {
         built = built.and_then(|_| map_user(t, space, memory));
+        built = built.and_then(|_| t.add_window(space));
     }
+    built = built.and_then(|_| t.add_window(s.nobody));
     if built.is_err() {
         panic!("could not build the address spaces");
     }

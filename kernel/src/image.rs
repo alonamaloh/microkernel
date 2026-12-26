@@ -12,6 +12,17 @@ pub struct Bytes<const N: usize>(pub UnsafeCell<[u8; N]>);
 // program changes it.
 unsafe impl<const N: usize> Sync for Bytes<N> {}
 
+/// A page of zeros for user programs, outside kernel memory.
+#[macro_export]
+macro_rules! free_page {
+    () => {{
+        #[link_section = ".user"]
+        static PAGE: $crate::image::Bytes<4096> =
+            $crate::image::Bytes(core::cell::UnsafeCell::new([0; 4096]));
+        PAGE.0.get() as u64 - $crate::machine::HIGH
+    }};
+}
+
 /// An image that ../user/build.sh made, by its name.
 #[macro_export]
 macro_rules! image {

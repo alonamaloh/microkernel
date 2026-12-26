@@ -44,6 +44,7 @@ pub enum Error {
     BadCall,
     NoCapability,
     ReplyBusy,
+    CannotMap,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +97,7 @@ fn system_call(call: Call) -> Result<Message, Error> {
         1 => Err(Error::WouldBlock),
         3 => Err(Error::NoCapability),
         4 => Err(Error::ReplyBusy),
+        5 => Err(Error::CannotMap),
         _ => Err(Error::BadCall),
     }
 }
@@ -156,6 +158,38 @@ impl Receiver {
     }
 }
 
+/// A capability for a page of memory.
+#[derive(Clone, Copy)]
+pub struct Page(pub u64);
+
+pub const PAGE_SIZE: usize = 4096;
+/// The kernel lets us map pages from here on, at `PLACES` consecutive places.
+const WINDOW: usize = 0x20_0000;
+pub const PLACES: usize = 512;
+
+impl Page {
+    /// Make the page visible in our address space, at one of the places. It
+    /// stays there for good.
+    pub fn map(self, place: usize, write: bool) -> Result<*mut u8, Error> {
+        let address = WINDOW + place * PAGE_SIZE;
+        let result: u64;
+        unsafe {
+            asm!("svc #0", in("x7") 7u64, in("x1") address, in("x5") write as u64,
+                 inout("x0") self.0 => result, options(nostack));
+        }
+        match result {
+            0 => Ok(address as *mut u8),
+            3 => Err(Error::NoCapability),
+            _ => Err(Error::CannotMap),
+        }
+    }
+
+    /// A copy of the capability that only allows reading, to pass on.
+    pub fn read_only(self) -> Gift {
+        Gift { slot: self.0, rights: RECEIVE }
+    }
+}
+
 /// Do something illegal, so that the kernel stops us.
 pub fn stop() -> ! {
     unsafe { asm!("brk #0", options(noreturn)) }
@@ -168,8 +202,11 @@ pub fn stop() -> ! {
 ///
 /// Each message holds up to 8 characters. Unused bytes are 0. The server prints
 /// them when it receives a message with no characters at all.
+///
+/// A message that brings a page is different: it asks for that many bytes from
+/// the page to be printed.
 struct Console;
-const CONSOLE: Sender = Sender(0);
+pub const CONSOLE: Sender = Sender(0);
 
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {

@@ -135,6 +135,13 @@ pub fn set_low_tables(ttbr0: Option<u64>) {
     unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) ttbr0) };
 }
 
+/// Make sure that every core's MMU sees changes to the page tables. Only empty
+/// entries were filled in, and those are never cached, so there is nothing to
+/// flush.
+pub fn publish_tables() {
+    unsafe { asm!("dsb ishst", "isb") };
+}
+
 /// Forget all cached translations on this core.
 pub fn flush_translations() {
     unsafe { asm!("dsb ish", "tlbi vmalle1", "dsb nsh", "isb") };

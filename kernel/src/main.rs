@@ -11,7 +11,7 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::context::Context;
-use kernel::ipc::{Cap, Caps, Event, Kernel, CORES, ENDPOINTS};
+use kernel::ipc::{Cap, Caps, Event, Kernel, Object, CORES, ENDPOINTS, SLOTS};
 use kernel::lock::Lock;
 
 const _: &[u8] = include_bytes!("../kernel.ld"); // rebuild when it changes
@@ -47,15 +47,32 @@ const DEVICES: [bool; ENDPOINTS] = {
 };
 
 const fn send(endpoint: usize, badge: u64) -> Option<Cap> {
-    Some(Cap { endpoint, send: true, receive: false, grant: false, badge })
+    let object = Object::Endpoint(endpoint);
+    Some(Cap { object, send: true, receive: false, grant: false, badge })
 }
 const fn receive(endpoint: usize) -> Option<Cap> {
-    Some(Cap { endpoint, send: false, receive: true, grant: false, badge: 0 })
+    let object = Object::Endpoint(endpoint);
+    Some(Cap { object, send: false, receive: true, grant: false, badge: 0 })
 }
 /// For a client to receive replies. It may pass on copies, so that servers can
-/// send there: this is the only capability that can spread.
+/// send there.
 const fn reply(endpoint: usize) -> Option<Cap> {
-    Some(Cap { endpoint, send: true, receive: true, grant: true, badge: 0 })
+    let object = Object::Endpoint(endpoint);
+    Some(Cap { object, send: true, receive: true, grant: true, badge: 0 })
+}
+/// A page of memory. With `grant`, its owner can share it.
+const fn page(address: u64, write: bool, grant: bool) -> Option<Cap> {
+    Some(Cap { object: Object::Memory(address), send: write, receive: true, grant, badge: 0 })
+}
+/// These capabilities in the first slots, and nothing in the others.
+const fn slots<const N: usize>(list: [Option<Cap>; N]) -> Caps {
+    let mut caps = [None; SLOTS];
+    let mut i = 0;
+    while i < N {
+        caps[i] = list[i];
+        i += 1;
+    }
+    caps
 }
 
 struct Program {
@@ -69,36 +86,42 @@ struct Program {
 /// at once. The busy program gets whatever time is left.
 fn programs() -> [Program; 6] {
     let hostile = cfg!(feature = "hostile");
+    let free_page = free_page!();
     [
         Program { // console server
             image: image!("console"),
             serial_port: true,
-            caps: [receive(TO_CONSOLE), None, None, None],
+            // Slot 1 is for a page that a client wants to have printed.
+            caps: slots([receive(TO_CONSOLE)]),
             priority: 3,
         },
         Program { // keyboard driver
             image: image!("keyboard"),
             serial_port: true,
             // During the hostile tests, the shell must not wake up and print.
-            caps: [
+            caps: slots([
                 receive(KEYBOARD),
                 if hostile { None } else { send(INPUT, 1) },
                 receive(NEVER),
-                None,
-            ],
+            ]),
             priority: 3,
         },
         Program { // square server
             image: image!("square"),
             serial_port: false,
             // Clients say where to send the reply. That goes into slot 1.
-            caps: [receive(TO_SQUARE), None, None, None],
+            caps: slots([receive(TO_SQUARE)]),
             priority: 2,
         },
         Program { // shell
             image: image!("shell"),
             serial_port: false,
-            caps: [send(TO_CONSOLE, 3), receive(INPUT), send(TO_SQUARE, 2), reply(REPLY_TO_SHELL)],
+            caps: slots([
+                send(TO_CONSOLE, 3),
+                receive(INPUT),
+                send(TO_SQUARE, 2),
+                reply(REPLY_TO_SHELL),
+            ]),
             priority: 2,
         },
         Program { // sender, or a hostile program in its place
@@ -107,23 +130,27 @@ fn programs() -> [Program; 6] {
             #[cfg(feature = "hostile")]
             image: image!("hostile"),
             serial_port: false,
-            caps: [
+            caps: slots([
                 send(TO_CONSOLE, 1),
                 send(TO_SQUARE, 1),
                 reply(REPLY_TO_SENDER),
                 #[cfg(not(feature = "hostile"))]
-                None,
+                page(free_page, true, true),
                 #[cfg(feature = "hostile")]
                 send(NOBODY_LISTENS, 1),
-            ],
+                #[cfg(feature = "hostile")]
+                page(free_page, true, false),
+                #[cfg(feature = "hostile")]
+                page(free_page, false, false),
+            ]),
             priority: 1,
         },
         Program { // busy
             image: image!("busy"),
             serial_port: false,
             // It must not print during the hostile tests.
-            caps: if hostile { [None; 4] } else {
-                [send(TO_CONSOLE, 2), send(INPUT, 2), receive(NEVER), None]
+            caps: if hostile { slots([]) } else {
+                slots([send(TO_CONSOLE, 2), send(INPUT, 2), receive(NEVER)])
             },
             priority: 0,
         },
@@ -145,7 +172,8 @@ extern "C" fn kmain() -> ! {
     mmu::compare_with_hardware(&spaces);
     machine::set_up_shared_interrupts();
 
-    let mut k = Kernel::new(DEVICES);
+    let tables = unsafe { mmu::take_tables() };
+    let mut k = Kernel::new(DEVICES, tables, spaces.nobody);
     for (t, p) in programs.into_iter().enumerate() {
         #[allow(unused_mut)]
         let mut ctx = Context::starting_at(p.image.entry());
@@ -233,6 +261,9 @@ fn enter(ctx: &mut Context, mut event: Event) {
         let next = lock.enter(core, ctx, event).expect("event without a thread");
         if let Some(other) = next.interrupt {
             machine::interrupt_core(other);
+        }
+        if next.mapped {
+            machine::publish_tables();
         }
         if next.rearm == Some(KEYBOARD) {
             machine::allow_serial_interrupt();
