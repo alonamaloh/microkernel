@@ -6,8 +6,8 @@
 //
 // Capabilities: 0 sends to the console, 1 sends to the square server,
 // 2 receives its replies, 3 sends to an endpoint where nobody listens,
-// 4 is a page of memory, 5 is the same page, but only to read. The other two
-// slots are empty.
+// 4 is a page of memory that we own, 5 another one, which is live, 6 is a page
+// that we can only read, 7 sends to victim.rs.
 
 .macro syscall number
     mov  x7, #\number
@@ -70,7 +70,7 @@
 .text
 .global main
 main:
-    cmp  x20, #29
+    cmp  x20, #31
     b.hi failed
     adr  x0, menu
     add  x0, x0, x20, lsl #2    // each entry is one 4-byte branch
@@ -106,6 +106,8 @@ menu:
     b    execute_page           // 27
     b    use_unmapped_window    // 28
     b    map_pages              // 29
+    b    take_back              // 30
+    b    move_pages             // 31
 
 // --- Attacks
 
@@ -175,7 +177,7 @@ overflow_stack:                 // the page below it must not be ours
 .endm
 
 write_read_only_page:
-    map_page 5, 0x200000, 0
+    map_page 6, 0x200000, 0
     cbnz x0, failed
     ldr  x0, =0x200000
     ldr  x1, [x0]               // reading is fine
@@ -324,8 +326,7 @@ call_without_rights:
 pass_without_rights:
     refused_pass 1              // we may print, but not grant that
     refused_pass 4              // the same for the last slot
-    refused_pass 5              // and for the page
-    refused_pass 7              // an empty slot
+    refused_pass 7              // and for the page we can only read
     refused_pass 9              // these slots do not exist
     refused_pass -1
     mov  x4, #0
@@ -345,13 +346,41 @@ pass_without_rights:
     expect x1, 81
     b    passed
 
+.macro page_call number, slot, option, result
+    mov  x0, #\slot
+    mov  x5, #\option
+    syscall \number
+    expect x0, \result
+.endm
+.macro unmap_page slot, result
+    page_call 8, \slot, 0, \result
+.endm
+.macro drop_cap slot, result
+    page_call 9, \slot, 0, \result
+.endm
+.macro revoke slot, force, result
+    page_call 10, \slot, \force, \result
+.endm
+.macro pass_page to, slot, rights, result
+    mov  x0, #\to
+    mov  x1, #0
+    mov  x4, #(\slot + 1)
+    mov  x5, #\rights
+    syscall 1
+    expect x0, \result
+.endm
+
 map_pages:
-    map_page 5, 0x200000, 1     // we may only read with this one
-    expect x0, 3
     map_page 0, 0x200000, 0     // an endpoint is not a page
     expect x0, 3
-    map_page 6, 0x200000, 0     // an empty slot
+    map_page 100, 0x200000, 0   // no such slot
     expect x0, 3
+    map_page 6, 0x200000, 1     // we can only read this one
+    expect x0, 6
+    map_page 4, 0x200000, 0     // we have to know that we can write...
+    expect x0, 6
+    map_page 5, 0x200000, 1     // ...and whether it is live
+    expect x0, 6
     map_page 4, 0x200008, 1     // not the start of a page
     expect x0, 5
     map_page 4, 0x1ff000, 1     // before the window
@@ -362,21 +391,67 @@ map_pages:
     expect x0, 5
     ldr  x9, =0x200000          // probe it before it is mapped, so that the MMU
     prfm pldl1keep, [x9]        // might remember that nothing was there
-    map_page 4, 0x200000, 1     // all of this is allowed
+    map_page 4, 0x200000, 1     // this is allowed
     expect x0, 0
-    map_page 5, 0x3ff000, 0     // the last page of the window
-    expect x0, 0
-    map_page 4, 0x3ff000, 1     // already in use
+    map_page 4, 0x201000, 1     // but only once
+    expect x0, 6
+    map_page 5, 0x200000, 3     // something is there already
     expect x0, 5
-    ldr  x10, =0x200000         // what we write through one...
-    ldr  x11, =0x3ff000         // ...we read through the other
+    map_page 5, 0x201000, 3
+    expect x0, 0
+    ldr  x10, =0x200000
     ldr  x12, =0x1234567890
-    ldr  x13, [x11, #8]
+    ldr  x13, [x10, #8]
     cbnz x13, failed            // it started out empty
     str  x12, [x10, #8]
-    ldr  x13, [x11, #8]
+    pass_page 7, 4, 3, 6        // cannot lend it while it is mapped...
+    pass_page 7, 4, 2, 6        // ...not even to read: we could still write
+    pass_page 7, 4, 8, 6        // nor move it
+    drop_cap 4, 6               // nor lose it
+    unmap_page 4, 0
+    unmap_page 4, 5             // it no longer is
+    map_page 4, 0x3ff000, 1     // now somewhere else: the end of the window
+    expect x0, 0
+    ldr  x10, =0x3ff000
+    ldr  x13, [x10, #8]         // the same page
     cmp  x12, x13
     b.ne failed
+    revoke 0, 1, 3              // we do not own the console
+    revoke 6, 1, 3              // nor this
+    drop_cap 6, 0
+    drop_cap 6, 3               // now it is gone
+    revoke 2, 0, 0              // nobody has a copy of our reply endpoint
+    b    passed
+
+take_back:                      // from victim.rs, while it is using the page
+    pass_page 7, 4, 3, 0        // lend it, to write
+    map_page 4, 0x200000, 1     // so now we can neither write...
+    expect x0, 6
+    map_page 4, 0x200000, 0     // ...nor read
+    expect x0, 6
+    revoke 4, 0, 6              // it is still in use
+    ldr  x1, =0x2000000         // let the victim write for a while
+1:  subs x1, x1, #1
+    b.ne 1b
+    revoke 4, 1, 0              // by force
+    map_page 4, 0x200000, 1
+    expect x0, 0
+    ldr  x10, =0x200000
+    ldr  x12, [x10]
+    cbz  x12, failed            // did it ever write?
+    ldr  x1, =0x2000000         // it must have stopped by now
+2:  ldr  x13, [x10]
+    cmp  x12, x13
+    b.ne failed
+    subs x1, x1, #1
+    b.ne 2b
+    b    passed
+
+move_pages:
+    pass_page 7, 4, 8, 0        // move it
+    map_page 4, 0x200000, 1     // gone
+    expect x0, 3
+    revoke 4, 1, 3              // for good
     b    passed
 
 acknowledge:

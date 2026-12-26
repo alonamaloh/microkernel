@@ -95,14 +95,19 @@ impl Lock {
     /// Handle one event on `core`, whose user registers were `ctx`. Afterwards
     /// `ctx` holds the registers of the thread to continue. See
     /// `Kernel::handle` for exactly what this does.
-    pub fn enter(&self, core: usize, ctx: &mut Context, event: Event) -> (r: Option<Next>)
-        requires self.wf(), core < CORES,
+    ///
+    /// `update_mmu` must make all cores' MMUs notice the change it is told about.
+    /// We still hold the lock then, so nobody can act on the new state before.
+    pub fn enter<F: Fn(MmuChange)>(
+        &self, core: usize, ctx: &mut Context, event: Event, update_mmu: F) -> (r: Option<Next>)
+        requires self.wf(), core < CORES, forall|c: MmuChange| update_mmu.requires((c,)),
         ensures r is Some && r.unwrap().space is Some ==> user_mode(final(ctx)@),
     {
         let Tracked(mut permission) = self.acquire();
         let k = self.state.borrow_mut(Tracked(&mut permission));
         proof { lemma_reachable_step(self.boot(), k@, core as int, ctx@, event); }
         let r = k.handle(core, ctx, event);
+        if let Some(next) = &r { update_mmu(next.mmu); }
         self.release(Tracked(permission));
         r
     }

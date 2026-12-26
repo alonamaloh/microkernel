@@ -2,32 +2,22 @@
 #![no_std]
 #![no_main]
 
-use user::{println, stop, Error, Gift, Page, Receiver, Sender, CONSOLE, PAGE_SIZE, SEND};
+use user::{println, stop, Error, Gift, PrintPage, Receiver, Sender, SEND};
 
 const SQUARE: Sender = Sender(1);
-const SQUARE_REPLY: Receiver = Receiver(2);
-const PAGE: Page = Page(3);
-
-/// Print through a page that we share with the console server, instead of
-/// sending 8 characters at a time.
-fn print_page(text: &str) -> Result<(), Error> {
-    let page = PAGE.map(0, true)?;
-    let shared = unsafe { core::slice::from_raw_parts_mut(page, PAGE_SIZE) };
-    shared[..text.len()].copy_from_slice(text.as_bytes());
-    CONSOLE.send_with(text.len() as u64, PAGE.read_only())?;
-    CONSOLE.send(0) // wait until it has printed that
-}
-
+const REPLY: Receiver = Receiver(2);
 #[no_mangle]
 extern "C" fn main() -> ! {
     println!("hello from a Rust program at EL0");
 
     for n in 1..=20 {
-        assert_eq!(SQUARE.call(n, SQUARE_REPLY), Ok(n * n));
+        assert_eq!(SQUARE.call(n, REPLY), Ok(n * n));
     }
     println!("asked the square server 20 times: all correct");
 
-    print_page("this line went to the console in a single message, by sharing memory\n").unwrap();
+    let mut page = PrintPage::new(3, REPLY).unwrap();
+    page.print(0, b"this whole line is on a page that the console server lent me\n").unwrap();
+    page.print(0, b"and here is the same page again\n").unwrap();
 
     // Receiving with a capability that only allows sending would steal others'
     // messages. The other two slots hold nothing, and do not exist.

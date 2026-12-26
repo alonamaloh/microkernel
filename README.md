@@ -14,7 +14,8 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
     ./run.sh                # verify everything, build and boot (about 20 seconds)
     ./boot.sh               # boot the last build; `./boot.sh tcg` emulates
     ./type.sh               # type at the shell, and check its answers
-    ./attack.sh             # run hostile user programs (about 15 seconds)
+    ./attack.sh             # run hostile user programs
+    ./attack.sh tcg         # the same, emulated: this notices more kinds of bugs
     ./stability.sh          # check the proofs under several solver seeds
 
 After booting, you can type numbers at a small shell. Ctrl-D ends the session;
@@ -39,8 +40,15 @@ it does, then no thread ever holds anything outside it, and threads that it keep
 apart can never disturb each other.
 
 Memory works the same way. A capability for a page lets a thread map it into its
-address space, and share it by passing on a copy. To the policy, writing to a page
-that another thread reads is just another way to communicate.
+address space. The owner of a page can lend it, take it back, or move it to
+somebody else, by rules like those of Rust's borrow checker:
+
+- A page never has more than one writer.
+- Unless the page is *live*, nobody else can read it while it has one.
+
+`theorem_one_writer_on_machine` says that this is true of the real page tables,
+and of the translations that the cores remember. `theorem_revoke` says that when
+an owner takes something back, no copy is left anywhere.
 
 Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `mmu.rs`,
 `image.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
@@ -53,7 +61,7 @@ its standard library. Each file in `user/src/bin` is one program, and
 
 To add a program, create `user/src/bin/<name>.rs` and add an entry to
 `programs()` in `kernel/src/main.rs`, which says what it may do. Also raise the
-number in `[Program; 6]`: the kernel has room for 8. A program that prints needs
+number `PROGRAMS`: the kernel has room for 8. A program that prints needs
 a badge of its own, up to `MAX_BADGE` in `console.rs`. Then use `./run.sh`.
 
 `trial/` is the first experiment with Verus, kept for reference.

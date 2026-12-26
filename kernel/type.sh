@@ -31,7 +31,9 @@ trap 'rm -f "$log"' EXIT
 } | tests/limit 60 ./boot.sh "$@" >"$log" 2>&1
 output=$(<"$log")
 answers=$(sed -n 's/.*its square is \([0-9]*\).*/\1/p' <<<"$output")
-if [ "$answers" = "${expected%$'\n'}" ] && grep -q 'powering off' <<<"$output"
+# The sender prints twice using a page that the console server lends to it.
+pages=$(grep -c '^\[1\] .* page' <<<"$output")
+if [ "$answers" = "${expected%$'\n'}" ] && [ "$pages" = 2 ] && grep -q 'powering off' <<<"$output"
 then echo "typing test: passed"
 else echo "typing test: FAILED"; tail -20 <<<"$output"; exit 1
 fi

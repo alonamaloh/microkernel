@@ -56,6 +56,12 @@ pub open spec fn user_page(frame: u64, write: bool) -> Mapping {
     Mapping { frame, perms: Perms { user: true, write, exec: false, device: false } }
 }
 
+/// Everything that was mapped still is, in the same way.
+pub open spec fn grew(a: Map<int, Map<int, Mapping>>, b: Map<int, Map<int, Mapping>>) -> bool {
+    forall|r: int, n: int| a.contains_key(r) && #[trigger] a[r].contains_key(n) ==>
+        b.contains_key(r) && b[r].contains_key(n) && b[r][n] == a[r][n]
+}
+
 // ------------------------------------------------------------ 2. Hardware
 
 /// What the MMU lets each privilege level do with a page.
@@ -180,6 +186,10 @@ pub open spec fn page_entry(m: Mapping) -> u64 {
         | (if m.perms.write { 0u64 } else { 0x80 })
         | (if m.perms.user && m.perms.exec { 0u64 } else { 0x0040_0000_0000_0000 })
         | (if !m.perms.user && m.perms.exec { 0u64 } else { 0x0020_0000_0000_0000 })
+}
+
+pub open spec fn leaf_entry(m: Option<Mapping>) -> u64 {
+    match m { Some(m) => page_entry(m), None => 0 }
 }
 
 impl PageTables {
@@ -511,7 +521,7 @@ impl PageTables {
         proof {
             let space = self.maps@[root as int].insert(n as int, m);
             self.maps@ = self.maps@.insert(root as int, space);
-            self.lemma_after_map(before, root as int, n as int, t3 as int, m);
+            self.lemma_after_map(before, root as int, n as int, t3 as int, Some(m));
         }
         Ok(())
     }
@@ -582,10 +592,52 @@ impl PageTables {
         proof {
             let space = self.maps@[root as int].insert(n, m);
             self.maps@ = self.maps@.insert(root as int, space);
-            self.lemma_after_map(*old(self), root as int, n, t3 as int, m);
-            self.lemma_after_map_windows(*old(self), root as int, n, t3 as int, m);
+            self.lemma_after_map(*old(self), root as int, n, t3 as int, Some(m));
+            self.lemma_after_map_windows(*old(self), root as int, n, t3 as int, Some(m));
         }
         true
+    }
+
+    /// Find the entry for page `i` of the window. Returns its table.
+    #[allow(unused_variables)] // only proofs use `i`
+    fn find_in_window(&self, root: usize, i: usize) -> (t3: usize)
+        requires self.inv(), self.has_window(root as int), i < WINDOW_PAGES,
+        ensures
+            t3 < self.used,
+            self.leaf(root as int, WINDOW + i) == self.entry(t3 as int, i as int),
+            self.places@[t3 as int] == (Place { root: root as int, level: 3, prefix: 1 }),
+            self.kid(self.kid(root as int, 0), 1) == t3,
+    {
+        let ghost n = WINDOW + i;
+        proof {
+            self.lemma_root_place(root as int);
+            assert(n / 0x4_0000 == 0 && (n / 512) % 512 == 1 && n % 512 == i && n / 512 == 1);
+            self.lemma_path(root as int, n);
+        }
+        let t2 = self.follow(root, 0).unwrap();
+        self.follow(t2, 1).unwrap()
+    }
+
+    /// Empty page `i` of the window.
+    pub fn unmap_in_window(&mut self, root: usize, i: usize)
+        requires old(self).inv(), old(self).has_window(root as int), i < WINDOW_PAGES,
+        ensures
+            final(self).inv(),
+            final(self).same_config(*old(self)),
+            forall|s: int| old(self).has_window(s) ==> #[trigger] final(self).has_window(s),
+            final(self).maps@ == old(self).maps@.insert(
+                root as int, old(self).maps@[root as int].remove(WINDOW + i)),
+    {
+        let ghost n = WINDOW + i;
+        let t3 = self.find_in_window(root, i);
+        self.pages[t3][i] = 0;
+        proof {
+            assert(n / 0x4_0000 == 0 && (n / 512) % 512 == 1 && n % 512 == i && n / 512 == 1);
+            let space = self.maps@[root as int].remove(n);
+            self.maps@ = self.maps@.insert(root as int, space);
+            self.lemma_after_map(*old(self), root as int, n, t3 as int, None);
+            self.lemma_after_map_windows(*old(self), root as int, n, t3 as int, None);
+        }
     }
 
     /// Map each page from `start` up to `end` to the physical page with the
@@ -756,7 +808,8 @@ impl PageTables {
     }
 
     /// Nor does filling in a last-level table.
-    proof fn lemma_after_map_windows(self, o: PageTables, r: int, n: int, t3: int, m: Mapping)
+    proof fn lemma_after_map_windows(
+        self, o: PageTables, r: int, n: int, t3: int, m: Option<Mapping>)
         requires self.one_page_changed(o, r, n, t3, m),
         ensures forall|s: int| o.has_window(s) ==> #[trigger] self.has_window(s),
     {
@@ -1004,24 +1057,28 @@ impl PageTables {
         }
     }
 
-    /// `self` is `o` after page `n` of space `r`, held in table `t3`, became `m`.
+    /// `self` is `o` after page `n` of space `r`, held in table `t3`, became `m`,
+    /// or empty.
     pub open spec fn one_page_changed(
-        self, o: PageTables, r: int, n: int, t3: int, m: Mapping) -> bool {
+        self, o: PageTables, r: int, n: int, t3: int, m: Option<Mapping>) -> bool {
         &&& o.inv() && o.is_root(r) && 0 <= n < 0x800_0000 && 0 <= t3 < o.used
-        &&& allowed(m, o.kernel_lo as int, o.kernel_hi as int)
+        &&& m is Some ==> allowed(m.unwrap(), o.kernel_lo as int, o.kernel_hi as int)
         &&& o.places@[t3] == (Place { root: r, level: 3, prefix: n / 512 })
         &&& o.entry(r, n / 0x4_0000) != 0
         &&& o.entry(o.kid(r, n / 0x4_0000), (n / 512) % 512) != 0
         &&& o.kid(o.kid(r, n / 0x4_0000), (n / 512) % 512) == t3
         &&& self.same_config(o) && self.used == o.used
         &&& self.places@ == o.places@ && self.parents@ == o.parents@
-        &&& self.entry(t3, n % 512) == page_entry(m)
+        &&& self.entry(t3, n % 512) == leaf_entry(m)
         &&& forall|a: int, b: int| 0 <= a < TABLES && 0 <= b < 512
             && !(a == t3 && b == n % 512) ==> #[trigger] self.entry(a, b) == o.entry(a, b)
-        &&& self.maps@ == o.maps@.insert(r, o.maps@[r].insert(n, m))
+        &&& self.maps@ == o.maps@.insert(r, match m {
+                Some(m) => o.maps@[r].insert(n, m),
+                None => o.maps@[r].remove(n),
+            })
     }
 
-    proof fn lemma_after_map(self, o: PageTables, r: int, n: int, t3: int, m: Mapping)
+    proof fn lemma_after_map(self, o: PageTables, r: int, n: int, t3: int, m: Option<Mapping>)
         requires self.one_page_changed(o, r, n, t3, m),
         ensures self.inv(),
     {
@@ -1049,7 +1106,8 @@ impl PageTables {
     }
 
     /// Changing a last-level table leaves the links alone.
-    proof fn lemma_after_map_links(self, o: PageTables, r: int, n: int, t3: int, m: Mapping)
+    proof fn lemma_after_map_links(
+        self, o: PageTables, r: int, n: int, t3: int, m: Option<Mapping>)
         requires self.one_page_changed(o, r, n, t3, m),
         ensures self.wf_links(),
     {
@@ -1061,10 +1119,10 @@ impl PageTables {
 
     /// Only page `n` of space `r` is affected.
     proof fn lemma_after_map_leaf(
-        self, o: PageTables, r: int, n: int, t3: int, m: Mapping, r2: int, n2: int)
+        self, o: PageTables, r: int, n: int, t3: int, m: Option<Mapping>, r2: int, n2: int)
         requires self.one_page_changed(o, r, n, t3, m), o.is_root(r2), 0 <= n2 < 0x800_0000,
         ensures
-            self.leaf(r2, n2) == (if r2 == r && n2 == n { page_entry(m) } else { o.leaf(r2, n2) }),
+            self.leaf(r2, n2) == (if r2 == r && n2 == n { leaf_entry(m) } else { o.leaf(r2, n2) }),
     {
         o.lemma_path(r2, n2);
         let (i1, i2, i3) = (n2 / 0x4_0000, (n2 / 512) % 512, n2 % 512);

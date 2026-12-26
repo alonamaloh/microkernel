@@ -4,6 +4,7 @@
 use core::arch::{asm, global_asm};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
+use kernel::ipc::MmuChange;
 
 global_asm!(include_str!("boot.s"));
 
@@ -135,11 +136,19 @@ pub fn set_low_tables(ttbr0: Option<u64>) {
     unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) ttbr0) };
 }
 
-/// Make sure that every core's MMU sees changes to the page tables. Only empty
-/// entries were filled in, and those are never cached, so there is nothing to
-/// flush.
-pub fn publish_tables() {
-    unsafe { asm!("dsb ishst", "isb") };
+/// Make sure that every core's MMU notices this change to the page tables.
+/// Returns when they all have.
+pub fn update_mmu(change: MmuChange) {
+    match change {
+        MmuChange::Nothing => {}
+        // MMUs never remember that nothing was there, so no need to flush.
+        MmuChange::Added => unsafe { asm!("dsb ishst", "isb") },
+        // "is" makes this reach all cores. We also wait for accesses that began
+        // with an old translation.
+        MmuChange::Removed => unsafe {
+            asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb")
+        },
+    }
 }
 
 /// Forget all cached translations on this core.

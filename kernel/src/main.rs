@@ -39,6 +39,8 @@ const INPUT: usize = 5; // what was typed
 const NEVER: usize = 6; // nobody can send here: a place to wait forever
 #[cfg(feature = "hostile")]
 const NOBODY_LISTENS: usize = 7;
+#[cfg(feature = "hostile")]
+const TO_VICTIM: usize = 8;
 
 const DEVICES: [bool; ENDPOINTS] = {
     let mut devices = [false; ENDPOINTS];
@@ -46,23 +48,41 @@ const DEVICES: [bool; ENDPOINTS] = {
     devices
 };
 
+/// The rights that are left out below.
+const NOTHING: Cap = Cap {
+    object: Object::Endpoint(0),
+    send: false,
+    receive: false,
+    grant: false,
+    own: false,
+    badge: 0,
+    mapped: None,
+};
 const fn send(endpoint: usize, badge: u64) -> Option<Cap> {
     let object = Object::Endpoint(endpoint);
-    Some(Cap { object, send: true, receive: false, grant: false, badge })
+    Some(Cap { object, send: true, receive: false, badge, ..NOTHING })
 }
 const fn receive(endpoint: usize) -> Option<Cap> {
     let object = Object::Endpoint(endpoint);
-    Some(Cap { object, send: false, receive: true, grant: false, badge: 0 })
+    Some(Cap { object, send: false, receive: true, ..NOTHING })
 }
 /// For a client to receive replies. It may pass on copies, so that servers can
-/// send there.
+/// send there, and take them back.
 const fn reply(endpoint: usize) -> Option<Cap> {
     let object = Object::Endpoint(endpoint);
-    Some(Cap { object, send: true, receive: true, grant: true, badge: 0 })
+    Some(Cap { object, send: true, receive: true, grant: true, own: true, ..NOTHING })
 }
-/// A page of memory. With `grant`, its owner can share it.
-const fn page(address: u64, write: bool, grant: bool) -> Option<Cap> {
-    Some(Cap { object: Object::Memory(address), send: write, receive: true, grant, badge: 0 })
+/// A page of memory. Its owner can lend it, take it back, or move it to somebody
+/// else. If it is `live`, others can read it while one writes.
+const fn page(address: u64, live: bool) -> Option<Cap> {
+    let object = Object::Memory { frame: address, live };
+    Some(Cap { object, send: true, receive: true, grant: true, own: true, ..NOTHING })
+}
+/// A page that nobody ever writes to.
+#[cfg(feature = "hostile")]
+const fn constant_page(address: u64) -> Option<Cap> {
+    let object = Object::Memory { frame: address, live: false };
+    Some(Cap { object, receive: true, ..NOTHING })
 }
 /// These capabilities in the first slots, and nothing in the others.
 const fn slots<const N: usize>(list: [Option<Cap>; N]) -> Caps {
@@ -84,15 +104,22 @@ struct Program {
 
 /// Every user program. Servers run ahead of their clients, so that they answer
 /// at once. The busy program gets whatever time is left.
-fn programs() -> [Program; 6] {
+const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 6 };
+fn programs() -> [Program; PROGRAMS] {
     let hostile = cfg!(feature = "hostile");
-    let free_page = free_page!();
     [
         Program { // console server
             image: image!("console"),
             serial_port: true,
-            // Slot 1 is for a page that a client wants to have printed.
-            caps: slots([receive(TO_CONSOLE)]),
+            // Slot 1 is for replying to a client. Then there is a page to lend
+            // to each of the clients 1 to 3.
+            caps: slots([
+                receive(TO_CONSOLE),
+                None,
+                page(free_page!(), false),
+                page(free_page!(), false),
+                page(free_page!(), false),
+            ]),
             priority: 3,
         },
         Program { // keyboard driver
@@ -134,14 +161,16 @@ fn programs() -> [Program; 6] {
                 send(TO_CONSOLE, 1),
                 send(TO_SQUARE, 1),
                 reply(REPLY_TO_SENDER),
-                #[cfg(not(feature = "hostile"))]
-                page(free_page, true, true),
                 #[cfg(feature = "hostile")]
                 send(NOBODY_LISTENS, 1),
                 #[cfg(feature = "hostile")]
-                page(free_page, true, false),
+                page(free_page!(), false),
                 #[cfg(feature = "hostile")]
-                page(free_page, false, false),
+                page(free_page!(), true),
+                #[cfg(feature = "hostile")]
+                constant_page(free_page!()),
+                #[cfg(feature = "hostile")]
+                send(TO_VICTIM, 1),
             ]),
             priority: 1,
         },
@@ -153,6 +182,13 @@ fn programs() -> [Program; 6] {
                 slots([send(TO_CONSOLE, 2), send(INPUT, 2), receive(NEVER)])
             },
             priority: 0,
+        },
+        #[cfg(feature = "hostile")]
+        Program { // borrows a page, and does not want to give it back
+            image: image!("victim"),
+            serial_port: false,
+            caps: slots([receive(TO_VICTIM)]),
+            priority: 1,
         },
     ]
 }
@@ -181,7 +217,8 @@ extern "C" fn kmain() -> ! {
         {
             ctx.x[20] = test;
         }
-        k.start(t, ctx, spaces.users[t], p.caps, p.priority);
+        let ok = k.start(t, ctx, spaces.users[t], p.caps, p.priority);
+        assert!(ok, "program {t} has a page that somebody else has too");
     }
     unsafe { (*KERNEL.0.get()).write(Lock::new(k)) };
     println!("kernel: starting user programs on {CORES} cores");
@@ -258,12 +295,9 @@ fn enter(ctx: &mut Context, mut event: Event) {
     assert!(core < CORES);
     loop {
         ENTRIES[core].fetch_add(1, Ordering::Relaxed);
-        let next = lock.enter(core, ctx, event).expect("event without a thread");
+        let next = lock.enter(core, ctx, event, machine::update_mmu).expect("event without a thread");
         if let Some(other) = next.interrupt {
             machine::interrupt_core(other);
-        }
-        if next.mapped {
-            machine::publish_tables();
         }
         if next.rearm == Some(KEYBOARD) {
             machine::allow_serial_interrupt();

@@ -45,6 +45,21 @@ pub enum Error {
     NoCapability,
     ReplyBusy,
     CannotMap,
+    InUse,
+    Revoked,
+}
+
+fn check(result: u64) -> Result<(), Error> {
+    match result {
+        0 => Ok(()),
+        1 => Err(Error::WouldBlock),
+        3 => Err(Error::NoCapability),
+        4 => Err(Error::ReplyBusy),
+        5 => Err(Error::CannotMap),
+        6 => Err(Error::InUse),
+        7 => Err(Error::Revoked),
+        _ => Err(Error::BadCall),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,8 +71,8 @@ pub struct Message {
     pub gift: bool,
 }
 
-/// A copy of one of our capabilities, to pass on. The kernel allows this only
-/// for some of them. The copy never has more rights than ours.
+/// One of our capabilities, or a copy of it, to pass on. The kernel allows this
+/// only for some of them. A copy never has more rights than ours.
 #[derive(Clone, Copy)]
 pub struct Gift {
     pub slot: u64,
@@ -67,6 +82,7 @@ pub struct Gift {
 pub const SEND: u64 = 1;
 pub const RECEIVE: u64 = 2;
 pub const GRANT: u64 = 4; // the right to pass it on again
+pub const MOVE: u64 = 8; // not a copy, but the page itself
 
 /// What goes into the registers for a system call. Not all calls use all.
 #[derive(Default)]
@@ -92,14 +108,7 @@ fn system_call(call: Call) -> Result<Message, Error> {
              inout("x1") call.message => value, out("x2") badge, inout("x4") pass => gift,
              options(nostack));
     }
-    match result {
-        0 => Ok(Message { value, badge, gift: gift != 0 }),
-        1 => Err(Error::WouldBlock),
-        3 => Err(Error::NoCapability),
-        4 => Err(Error::ReplyBusy),
-        5 => Err(Error::CannotMap),
-        _ => Err(Error::BadCall),
-    }
+    check(result).map(|_| Message { value, badge, gift: gift != 0 })
 }
 
 impl Sender {
@@ -123,6 +132,14 @@ impl Sender {
             .map(|_| ())
     }
 
+    /// The same, and pass on a capability.
+    pub fn try_send_with(self, value: u64, gift: Gift) -> Result<(), Error> {
+        system_call(Call {
+            number: 2, slot: self.0, message: value, gift: Some(gift), ..Default::default()
+        })
+        .map(|_| ())
+    }
+
     /// Send, then wait for the answer on `reply`, in one step. The server gets
     /// a copy of `reply` that only allows sending, to answer with.
     pub fn call(self, value: u64, reply: Receiver) -> Result<u64, Error> {
@@ -131,6 +148,14 @@ impl Sender {
             gift: Some(Gift { slot: reply.0, rights: SEND }), into: None,
         })
         .map(|m| m.value)
+    }
+
+    /// The same, for an answer that brings a capability into slot `into`.
+    pub fn call_into(self, value: u64, reply: Receiver, into: u64) -> Result<Message, Error> {
+        system_call(Call {
+            number: 5, slot: self.0, message: value, reply: reply.0,
+            gift: Some(Gift { slot: reply.0, rights: SEND }), into: Some(into),
+        })
     }
 }
 
@@ -158,7 +183,9 @@ impl Receiver {
     }
 }
 
-/// A capability for a page of memory.
+/// A capability for a page of memory. The kernel applies the rules that Rust has
+/// for references: one can write, or any number can read. So the views below
+/// are as safe as other references, even though the page is shared.
 #[derive(Clone, Copy)]
 pub struct Page(pub u64);
 
@@ -167,26 +194,94 @@ pub const PAGE_SIZE: usize = 4096;
 const WINDOW: usize = 0x20_0000;
 pub const PLACES: usize = 512;
 
+/// A page we can read, and nobody can change. Goes away with this value.
+pub struct ReadView(Page, usize);
+/// A page we can write, and nobody else can see. Goes away with this value.
+pub struct WriteView(Page, usize);
+
 impl Page {
-    /// Make the page visible in our address space, at one of the places. It
-    /// stays there for good.
-    pub fn map(self, place: usize, write: bool) -> Result<*mut u8, Error> {
+    fn map(self, place: usize, expect: u64) -> Result<usize, Error> {
+        assert!(place < PLACES);
         let address = WINDOW + place * PAGE_SIZE;
-        let result: u64;
-        unsafe {
-            asm!("svc #0", in("x7") 7u64, in("x1") address, in("x5") write as u64,
-                 inout("x0") self.0 => result, options(nostack));
-        }
-        match result {
-            0 => Ok(address as *mut u8),
-            3 => Err(Error::NoCapability),
-            _ => Err(Error::CannotMap),
-        }
+        page_call(7, self.0, address as u64, expect)?;
+        Ok(address)
     }
 
-    /// A copy of the capability that only allows reading, to pass on.
-    pub fn read_only(self) -> Gift {
+    /// Read the page, at one of the places in our address space.
+    pub fn read(self, place: usize) -> Result<ReadView, Error> {
+        // If we could also write to it, then we have to say so.
+        self.map(place, 0)
+            .or_else(|_| self.map(place, 1))
+            .map(|address| ReadView(self, address))
+    }
+
+    pub fn write(self, place: usize) -> Result<WriteView, Error> {
+        self.map(place, 1).map(|address| WriteView(self, address))
+    }
+
+    /// Lend the page. Until the borrower gives it up, or we take it back, we
+    /// can only read it too.
+    pub fn lend_to_read(self) -> Gift {
         Gift { slot: self.0, rights: RECEIVE }
+    }
+
+    /// Lend the page. In the meantime, we cannot use it at all.
+    pub fn lend_to_write(self) -> Gift {
+        Gift { slot: self.0, rights: SEND | RECEIVE }
+    }
+
+    /// Give the page away. If we own it, then the receiver will.
+    pub fn move_away(self) -> Gift {
+        Gift { slot: self.0, rights: MOVE }
+    }
+
+    /// Return a page that we borrowed.
+    pub fn give_up(self) -> Result<(), Error> {
+        page_call(9, self.0, 0, 0)
+    }
+
+    /// Take back a page that we own. If somebody still has it, then this fails,
+    /// or with `force`, they lose it.
+    pub fn take_back(self, force: bool) -> Result<(), Error> {
+        page_call(10, self.0, 0, force as u64)
+    }
+}
+
+/// These calls all use their registers in the same way.
+fn page_call(number: u64, slot: u64, address: u64, options: u64) -> Result<(), Error> {
+    let result: u64;
+    unsafe {
+        asm!("svc #0", in("x7") number, in("x1") address, in("x5") options,
+             inout("x0") slot => result, options(nostack));
+    }
+    check(result)
+}
+
+impl core::ops::Deref for ReadView {
+    type Target = [u8; PAGE_SIZE];
+    fn deref(&self) -> &[u8; PAGE_SIZE] {
+        unsafe { &*(self.1 as *const _) }
+    }
+}
+impl core::ops::Deref for WriteView {
+    type Target = [u8; PAGE_SIZE];
+    fn deref(&self) -> &[u8; PAGE_SIZE] {
+        unsafe { &*(self.1 as *const _) }
+    }
+}
+impl core::ops::DerefMut for WriteView {
+    fn deref_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
+        unsafe { &mut *(self.1 as *mut _) }
+    }
+}
+impl Drop for ReadView {
+    fn drop(&mut self) {
+        let _ = page_call(8, self.0 .0, 0, 0);
+    }
+}
+impl Drop for WriteView {
+    fn drop(&mut self) {
+        let _ = page_call(8, self.0 .0, 0, 0);
     }
 }
 
@@ -203,8 +298,7 @@ pub fn stop() -> ! {
 /// Each message holds up to 8 characters. Unused bytes are 0. The server prints
 /// them when it receives a message with no characters at all.
 ///
-/// A message that brings a page is different: it asks for that many bytes from
-/// the page to be printed.
+/// For long texts, there is a faster way: see `PrintPage`.
 struct Console;
 pub const CONSOLE: Sender = Sender(0);
 
@@ -225,6 +319,37 @@ pub fn print_text(text: fmt::Arguments) {
     // that our text is out when we continue.
     let _ = CONSOLE.send(0);
     let _ = CONSOLE.send(0);
+}
+
+/// Prints whole pages. The console server lends us a page to write in. To print
+/// it, we give it up, and the server lends it to us again when it is done.
+///
+/// The server owns the page. If it were ours, we could take it away while the
+/// server reads it, and the server would crash.
+pub struct PrintPage {
+    slot: u64,
+    reply: Receiver,
+}
+
+impl PrintPage {
+    /// Uses an empty slot for the page, and `reply` for the server's answers.
+    pub fn new(slot: u64, reply: Receiver) -> Result<PrintPage, Error> {
+        let page = PrintPage { slot, reply };
+        page.ask(0)?;
+        Ok(page)
+    }
+
+    fn ask(&self, length: usize) -> Result<(), Error> {
+        let answer = CONSOLE.call_into(length as u64, self.reply, self.slot)?;
+        if answer.gift { Ok(()) } else { Err(Error::NoCapability) }
+    }
+
+    /// Print up to a page, using this place in our address space.
+    pub fn print(&mut self, place: usize, text: &[u8]) -> Result<(), Error> {
+        Page(self.slot).write(place)?[..text.len()].copy_from_slice(text);
+        Page(self.slot).give_up()?;
+        self.ask(text.len())
+    }
 }
 
 #[macro_export]

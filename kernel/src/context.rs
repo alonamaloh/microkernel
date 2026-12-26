@@ -35,13 +35,20 @@ pub struct Regs {
 // The system-call convention:
 //   going in:    x7 which call, x0 which capability, x1 the message,
 //                x3 which capability to receive the reply with (CALL only)
-//     SEND, TRY_SEND and CALL can pass on a copy of a capability:
+//     SEND, TRY_SEND and CALL can pass on a capability:
 //                x4 0 for none, or 1 + the number of its slot
-//                x5 what the copy allows: 1 send + 2 receive + 4 grant
+//                x5 what the copy allows: 1 send + 2 receive + 4 grant,
+//                   or 8 to move a page: we no longer have it then
 //     RECEIVE and CALL can accept one:
-//                x6 0 for no, or 1 + the slot to put it in, replacing its contents
-//     MAP makes a page visible in our address space:
-//                x0 which capability, x1 the address, x5 1 to be able to write
+//                x6 0 for no, or 1 + the slot to put it in. That replaces a
+//                   capability for an endpoint, but never one for a page
+//     These have a capability in x0:
+//     MAP        makes a page visible in our address space, at the address in x1.
+//                x5 is what we expect: 1 if we can write + 2 if it is live
+//     UNMAP      undoes that
+//     DROP       gives up a capability that we do not own
+//     REVOKE     takes back all copies of one that we own. With 0 in x5, it
+//                fails if there are any; with 1, they disappear
 //   coming out:  x0 the result, x1 the message, x2 the sender's badge,
 //                x4 1 if a capability came with the message, or else 0
 pub const SEND: u64 = 1;
@@ -52,6 +59,9 @@ pub const CALL: u64 = 5;  // send, then wait for the reply, in one step
 pub const ACKNOWLEDGE: u64 = 6;  // the device was served: allow its next interrupt
 
 pub const MAP: u64 = 7;
+pub const UNMAP: u64 = 8;
+pub const DROP: u64 = 9;
+pub const REVOKE: u64 = 10;
 
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
@@ -59,6 +69,8 @@ pub const BAD_CALL: u64 = 2;
 pub const NO_CAPABILITY: u64 = 3;
 pub const REPLY_BUSY: u64 = 4;  // sent, but others are sending to our reply endpoint
 pub const CANNOT_MAP: u64 = 5;  // bad address, or something is there already
+pub const IN_USE: u64 = 6;      // the page is lent, or mapped, in a way that prevents this
+pub const REVOKED: u64 = 7;     // the endpoint's owner revoked it while we waited
 
 /// Which capability to pass on, and with which of its rights.
 #[derive(Clone, Copy)]
@@ -67,6 +79,7 @@ pub struct Pass {
     pub send: bool,
     pub receive: bool,
     pub grant: bool,
+    pub whole: bool,  // move it instead
 }
 
 #[derive(Clone, Copy)]
@@ -76,7 +89,10 @@ pub enum Request {
     Yield,
     Call { slot: u64, msg: u64, reply_slot: u64, pass: Option<Pass>, into: Option<u64> },
     Acknowledge { slot: u64 },
-    Map { slot: u64, address: u64, write: bool },
+    Map { slot: u64, address: u64, write: bool, live: bool },
+    Unmap { slot: u64 },
+    Drop { slot: u64 },
+    Revoke { slot: u64, force: bool },
     Unknown,
 }
 
@@ -87,6 +103,7 @@ pub open spec fn pass(r: Regs) -> Option<Pass> {
             send: r.x[5] & 1 != 0,
             receive: r.x[5] & 2 != 0,
             grant: r.x[5] & 4 != 0,
+            whole: r.x[5] & 8 != 0,
         })
     }
 }
@@ -105,7 +122,12 @@ pub open spec fn request(r: Regs) -> Request {
         Request::Call { slot, msg, reply_slot: r.x[3], pass: pass(r), into: into(r) }
     }
     else if r.x[7] == ACKNOWLEDGE { Request::Acknowledge { slot: r.x[0] } }
-    else if r.x[7] == MAP { Request::Map { slot, address: r.x[1], write: r.x[5] & 1 != 0 } }
+    else if r.x[7] == MAP {
+        Request::Map { slot, address: msg, write: r.x[5] & 1 != 0, live: r.x[5] & 2 != 0 }
+    }
+    else if r.x[7] == UNMAP { Request::Unmap { slot } }
+    else if r.x[7] == DROP { Request::Drop { slot } }
+    else if r.x[7] == REVOKE { Request::Revoke { slot, force: r.x[5] & 1 != 0 } }
     else { Request::Unknown }
 }
 
@@ -160,6 +182,7 @@ impl Context {
                 send: rights & 1 != 0,
                 receive: rights & 2 != 0,
                 grant: rights & 4 != 0,
+                whole: rights & 8 != 0,
             })
         };
         let into = if self.x[6] == 0 { None } else { Some(self.x[6] - 1) };
@@ -171,7 +194,12 @@ impl Context {
             Request::Call { slot, msg, reply_slot: self.x[3], pass, into }
         }
         else if self.x[7] == ACKNOWLEDGE { Request::Acknowledge { slot } }
-        else if self.x[7] == MAP { Request::Map { slot, address: msg, write: rights & 1 != 0 } }
+        else if self.x[7] == MAP {
+            Request::Map { slot, address: msg, write: rights & 1 != 0, live: rights & 2 != 0 }
+        }
+        else if self.x[7] == UNMAP { Request::Unmap { slot } }
+        else if self.x[7] == DROP { Request::Drop { slot } }
+        else if self.x[7] == REVOKE { Request::Revoke { slot, force: rights & 1 != 0 } }
         else { Request::Unknown }
     }
 

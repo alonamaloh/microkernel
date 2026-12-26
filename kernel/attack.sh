@@ -20,8 +20,12 @@ run_once() {
     output=$(tests/limit 30 ./boot.sh "$accel" "$kernel" \
         -device loader,addr=0x49000000,data="$number",data-len=8 <<<$'\004' 2>&1)
     ok=no
-    # Two threads must have been stopped: the hostile one and the busy one.
-    if [ "$(grep -c 'stops its thread' <<<"$output")" = 2 ] && grep -q 'powering off' <<<"$output"; then
+    # Two threads must have been stopped: the hostile one and the busy one. The
+    # last tests also give a page to the victim. It must lose that in test 30.
+    stopped=2
+    [ "$number" -ge 30 ] && stopped=3
+    [ "$number" = 30 ] && ! grep -q 'illegal access to 0x200000' <<<"$output" && stopped=never
+    if [ "$(grep -c 'stops its thread' <<<"$output")" = $stopped ] && grep -q 'powering off' <<<"$output"; then
         case $kind in
             attack) grep -q 'test:' <<<"$output" || ok=yes ;;
             promise) grep -q 'test: passed' <<<"$output" && ok=yes ;;
@@ -63,5 +67,7 @@ promise 18 "20000 calls get the right reply, using both cores"
 promise 19 "calls need both capabilities"
 promise 25 "passing a capability needs permission"
 promise 29 "mapping pages works, and needs permission"
+promise 30 "taking back a page works at once, on both cores"
+promise 31 "a page that was moved is gone"
 promise 20 "acknowledging a device needs a capability"
 TESTS

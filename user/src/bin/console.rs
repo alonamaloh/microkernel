@@ -5,16 +5,21 @@
 //! client's characters until it sends an empty message, so that clients that
 //! print at the same time do not mix.
 //!
-//! A client can also share a page of memory with us, and have us print what is
-//! in it. We only ever look at the first page that each client shares.
+//! We also lend each client a page of memory, to print long texts. See
+//! `PrintPage` in the library for the client's side.
 #![no_std]
 #![no_main]
 
-use user::{serial_port, stop, Message, Page, Receiver, Sender, PAGE_SIZE};
+use user::{serial_port, stop, Page, Receiver, Sender, PAGE_SIZE};
 
 const CLIENTS: Receiver = Receiver(0);
-const GIFT: u64 = 1; // the slot for a client's page
+const REPLY: Sender = Sender(1); // to whoever wants to use its page
 const MAX_BADGE: usize = 3;
+
+/// The page that we lend to a client.
+fn page_for(client: usize) -> Page {
+    Page(1 + client as u64)
+}
 
 /// What a client has sent, but we have not printed yet.
 #[derive(Clone, Copy)]
@@ -57,17 +62,16 @@ impl Screen {
     }
 }
 
-/// Print the first `message.value` bytes of the page in the slot for gifts.
-/// `page` is where we have mapped the one that this client shared before.
-fn print_page(screen: &mut Screen, client: usize, page: &mut Option<*mut u8>, message: Message) {
-    if page.is_none() {
-        // This fails if the client passed something other than a page.
-        *page = Page(GIFT).map(client, false).ok();
+/// Print the beginning of a client's page, and lend it to the client again.
+fn print_page(screen: &mut Screen, client: usize, length: usize) {
+    let page = page_for(client);
+    // The client should have given it up. If not, then that is its problem.
+    let _ = page.take_back(true);
+    if let Ok(text) = page.read(0) {
+        // From here on, nobody can change the text, or take it away.
+        screen.print(client, text[..length.min(PAGE_SIZE)].iter().copied());
     }
-    let Some(start) = *page else { return };
-    let length = PAGE_SIZE.min(message.value as usize);
-    // The client can change the page at any time, so read each byte just once.
-    screen.print(client, (0..length).map(|i| unsafe { start.add(i).read_volatile() }));
+    let _ = REPLY.try_send_with(0, page.lend_to_write());
 }
 
 /// Change registers that we do not need. If the kernel mixed up ours and a
@@ -97,15 +101,14 @@ fn dirty_registers() {
 #[no_mangle]
 extern "C" fn main() -> ! {
     let mut screen = Screen { at_line_start: true, last_client: 0 };
-    let mut pages = [None; MAX_BADGE + 1];
     let mut texts = [Text { bytes: [0; 128], length: 0 }; MAX_BADGE + 1];
     loop {
         dirty_registers();
 
-        let Ok(message) = CLIENTS.receive_into(Sender(GIFT)) else { stop() };
+        let Ok(message) = CLIENTS.receive_into(REPLY) else { stop() };
         let client = message.badge as usize;
         if message.gift {
-            print_page(&mut screen, client, &mut pages[client], message);
+            print_page(&mut screen, client, message.value as usize);
             continue;
         }
         let text = &mut texts[client];
