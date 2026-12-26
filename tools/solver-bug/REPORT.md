@@ -14,8 +14,9 @@ patterns). Z3 answers `sat`, in every version below. The negation of each single
 assertion is `unsat` under these definitions, so each of them holds.
 
 **It depends on the first query.** Without it, the answer to the second is `unknown`.
-In a slightly smaller variant, the answer was also `unknown` when only the
-`(check-sat)` of the first query was removed, or everything in it but the `(check-sat)`.
+It is
+also `unknown` in 4.16.0 if only the first `(check-sat)` is removed, or everything in the
+first query but its `(check-sat)`.
 
 | Version | `repro.smt2`, second query | without the first query | `model.smt2` |
 |---|---|---|---|
