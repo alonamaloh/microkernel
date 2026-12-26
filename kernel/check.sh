@@ -11,6 +11,9 @@ pids+=($!)
 { $verus tests/paging_host.rs --no-verify --compile -o target/paging_host >target/paging_host.log 2>&1 \
     && target/paging_host || { cat target/paging_host.log; exit 1; }; } &
 pids+=($!)
+{ $verus tests/space_host.rs --no-verify --compile -O -o target/space_host >target/space_host.log 2>&1 \
+    && target/space_host || { cat target/space_host.log; exit 1; }; } &
+pids+=($!)
 { $verus --crate-type=lib ../queue/src/lib.rs --no-cheating; } &
 pids+=($!)
 { (cd ../queue && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
