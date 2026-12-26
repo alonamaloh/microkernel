@@ -228,12 +228,7 @@ impl Memory {
     /// Cut memory that we own in two. The first part has `at` pages, and keeps
     /// its slot. The rest goes to an empty slot.
     pub fn split(self, at: usize, into: u64) -> Result<(Memory, Memory), Error> {
-        let result: u64;
-        unsafe {
-            asm!("svc #0", in("x7") 17u64, in("x1") at, in("x6") into + 1,
-                 inout("x0") self.slot => result, options(nostack));
-        }
-        check(result)?;
+        cut(self.slot, at, into)?;
         Ok((
             Memory { pages: at, ..self },
             Memory { slot: into, pages: self.pages - at, first: self.first + at },
@@ -364,9 +359,47 @@ impl Drop for WriteView {
     }
 }
 
-/// Control over another thread: an empty shell with slots and an address space.
+/// Split what is in this slot after its first `at` pages or threads. The rest goes to
+/// slot `into`.
+fn cut(slot: u64, at: usize, into: u64) -> Result<(), Error> {
+    let result: u64;
+    unsafe {
+        asm!("svc #0", in("x7") 17u64, in("x1") at, in("x6") into + 1,
+             inout("x0") slot => result, options(nostack));
+    }
+    check(result)
+}
+
+/// A capability to control so many threads. One slot is enough for all of them.
+#[derive(Clone, Copy, Debug)]
+pub struct Threads {
+    pub slot: u64,
+    pub count: usize,
+}
+
+impl Threads {
+    pub fn get(self, index: usize) -> Thread {
+        assert!(index < self.count);
+        Thread(self.slot | (index as u64) << 32)
+    }
+
+    /// The first `at` threads, and the others, which go to slot `into`.
+    pub fn split(self, at: usize, into: u64) -> Result<(Threads, Threads), Error> {
+        cut(self.slot, at, into)?;
+        Ok((Threads { count: at, ..self }, Threads { slot: into, count: self.count - at }))
+    }
+
+    /// Undo that.
+    pub fn merge(self, next: Threads) -> Result<Threads, Error> {
+        page_call(18, self.slot, next.slot, 0)?;
+        Ok(Threads { count: self.count + next.count, ..self })
+    }
+}
+
+/// Control over another thread: an empty shell with slots and an address space. Which
+/// one: the slot of the capability, and in the upper half, which of its threads.
 #[derive(Clone, Copy)]
-pub struct Thread(pub u64);
+pub struct Thread(u64);
 
 pub const SLOTS: u64 = 16;
 /// If this slot allows sending somewhere, then the kernel signals there when the

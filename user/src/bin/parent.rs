@@ -3,10 +3,10 @@
 #![no_std]
 #![no_main]
 
-use user::{exit, println, Error, Gift, Loaded, Memory, Receiver, Thread, LAST_WORDS, NEWS, SEND};
+use user::{exit, println, Error, Gift, Loaded, Memory, Receiver, Thread, Threads, LAST_WORDS, NEWS, SEND};
 
 const FROM_CHILD: Receiver = Receiver(1);
-const THREAD: Thread = Thread(2);
+const THREADS: u64 = 2;
 const MEMORY: u64 = 3;
 const EMPTY_SLOTS: [u64; 9] = [4, 5, 6, 7, 8, 9, 10, 11, 12];
 
@@ -14,11 +14,11 @@ static CHILD: &[u8] = include_bytes!("../../target/images/child");
 static GIANT: &[u8] = include_bytes!("../../target/images/giant");
 static SIEVE: &[u8] = include_bytes!("../../target/images/sieve");
 
-fn start(program: &[u8], memory: Memory, argument: u64) -> Loaded {
+fn start(thread: Thread, program: &[u8], memory: Memory, argument: u64) -> Loaded {
     let to_us = Gift { slot: FROM_CHILD.0, rights: SEND };
-    THREAD.give(to_us, 0).unwrap();
-    THREAD.give(to_us, LAST_WORDS).unwrap();
-    THREAD.load(program, memory, &EMPTY_SLOTS, 0, argument, 1).unwrap()
+    thread.give(to_us, 0).unwrap();
+    thread.give(to_us, LAST_WORDS).unwrap();
+    thread.load(program, memory, &EMPTY_SLOTS, 0, argument, 1).unwrap()
 }
 
 /// What the child sends us. It must not be a signal that an earlier child has ended.
@@ -33,34 +33,38 @@ fn wait_until_it_ends() {
 }
 
 #[no_mangle]
-extern "C" fn main(free_pages: usize, first_page: usize) -> ! {
+extern "C" fn main(free_pages: usize, first_page: usize, threads: usize) -> ! {
+    let threads = Threads { slot: THREADS, count: threads };
+    let thread = threads.get(0);
     let mut memory = Memory { slot: MEMORY, pages: free_pages, first: first_page };
     const TIMES: u64 = 1000;
     for n in 2..2 + TIMES {
-        let loaded = start(CHILD, memory, n);
+        // Each on another thread, if there are enough.
+        let thread = threads.get(n as usize % threads.count);
+        let loaded = start(thread, CHILD, memory, n);
         assert_eq!(answer(), n * n);
         wait_until_it_ends();
-        memory = THREAD.clean_up(loaded).unwrap();
+        memory = thread.clean_up(loaded).unwrap();
     }
-    println!("created and destroyed {TIMES} programs");
+    println!("created and destroyed {TIMES} programs, on {} threads", threads.count.min(TIMES as usize));
 
-    let loaded = start(CHILD, memory, 1);
+    let loaded = start(thread, CHILD, memory, 1);
     wait_until_it_ends();
-    memory = THREAD.clean_up(loaded).unwrap();
+    memory = thread.clean_up(loaded).unwrap();
     println!("a child crashed, and I noticed");
 
     // By now the other core is running the child, most of the time. It has to
     // stop much sooner than at the end of its time slice.
     let (mut running, mut slow) = (0, 0);
     for _ in 0..100 {
-        let loaded = start(CHILD, memory, 0);
+        let loaded = start(thread, CHILD, memory, 0);
         answer();
         for _ in 0..10_000 {
             core::hint::spin_loop();
         }
         // It may be running, so nobody can take away its page tables now.
-        assert_eq!(THREAD.strip(memory), Err(Error::NoCapability));
-        let asked = THREAD.stop().unwrap();
+        assert_eq!(thread.strip(memory), Err(Error::NoCapability));
+        let asked = thread.stop().unwrap();
         if asked > 1 {
             // It was running, so its core ended it, and that tells us. (If it was only
             // ready to run, `stop` just takes it out of the queue, without a signal.)
@@ -68,25 +72,32 @@ extern "C" fn main(free_pages: usize, first_page: usize) -> ! {
         }
         running += (asked > 1) as u32;
         slow += (asked > 5_000) as u32;
-        memory = THREAD.clean_up(loaded).unwrap();
+        memory = thread.clean_up(loaded).unwrap();
     }
     assert!(running >= 10 && slow <= 10, "running: {running}, slow: {slow}");
     println!("stopped 100 programs that would have run forever");
 
-    let loaded = start(SIEVE, memory, 0);
+    let loaded = start(thread, SIEVE, memory, 0);
     let (primes, used) = (answer(), loaded.pages() / 256);
     wait_until_it_ends();
-    memory = THREAD.clean_up(loaded).unwrap();
+    memory = thread.clean_up(loaded).unwrap();
     println!("a program with {used} MB of memory found {primes} primes below 50 million");
 
     if memory.pages > 0xd_0000 {
-        let loaded = start(GIANT, memory, 0);
+        let loaded = start(thread, GIANT, memory, 0);
         let good = answer();
         let (used, tables) = (loaded.pages() / 256, loaded.table_pages() * 4);
         wait_until_it_ends();
-        memory = THREAD.clean_up(loaded).unwrap();
+        memory = thread.clean_up(loaded).unwrap();
         println!("a program used {used} MB, with {tables} KB of page tables: {good} pages are good");
     }
+
+    // One can also give away a part of the threads. The numbers in it start from 0.
+    let (few, rest) = threads.split(3, EMPTY_SLOTS[0]).unwrap();
+    assert_eq!(few.get(2).stop(), Ok(1));
+    assert_eq!(Threads { count: 4, ..few }.get(3).stop(), Err(Error::NoCapability));
+    assert_eq!(rest.get(rest.count - 1).stop(), Ok(1));
+    assert_eq!(few.merge(rest).unwrap().count, threads.count);
 
     // Everything is one piece again.
     assert_eq!(memory.pages, free_pages);

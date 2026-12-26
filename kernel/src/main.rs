@@ -99,9 +99,9 @@ const fn memory(address: u64, pages: u64, live: bool) -> Option<Cap> {
 fn free_memory(free: Free) -> Option<Cap> {
     memory(free.start, (free.end - free.start) / 4096, false)
 }
-/// Control over thread number `t`, which has no program at boot.
-const fn thread(t: usize) -> Option<Cap> {
-    Some(Cap { object: Object::Thread(t), grant: true, own: true, ..NOTHING })
+/// Control over so many threads, which have no program at boot.
+const fn spare_threads(first: usize, count: usize) -> Option<Cap> {
+    Some(Cap { object: Object::Threads { first, count }, grant: true, own: true, ..NOTHING })
 }
 /// The kernel's messages, for the console server to print. The kernel writes
 /// them, so nobody else may.
@@ -136,7 +136,7 @@ struct Program {
 /// Every user program. Servers run ahead of their clients, so that they answer
 /// at once. The busy program gets whatever time is left.
 const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 9 };
-fn programs(free: Free) -> [Program; PROGRAMS] {
+fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; PROGRAMS] {
     let hostile = cfg!(feature = "hostile");
     [
         Program { // console server
@@ -205,7 +205,7 @@ fn programs(free: Free) -> [Program; PROGRAMS] {
                 #[cfg(feature = "hostile")]
                 send(TO_VICTIM, 1),
                 #[cfg(feature = "hostile")]
-                thread(PROGRAMS),
+                spare_threads(PROGRAMS, 2),
                 #[cfg(feature = "hostile")]
                 memory(free.start, 3, false),
                 #[cfg(feature = "hostile")]
@@ -249,7 +249,7 @@ fn programs(free: Free) -> [Program; PROGRAMS] {
             caps: slots([
                 send(TO_CONSOLE, 4),
                 reply(TO_PARENT),
-                thread(PROGRAMS),
+                spare_threads(PROGRAMS, threads - PROGRAMS),
                 free_memory(free),
             ]),
             priority: 1,
@@ -295,7 +295,7 @@ fn number_of_threads(ram: u64) -> usize {
     use core::mem::size_of;
     let each = size_of::<Thread>() + size_of::<Endpoint>() + size_of::<Option<Space>>()
         + SLOTS * 2 * size_of::<usize>();
-    ((ram / FOR_TABLES) as usize / each).max(PROGRAMS + 1)
+    ((ram / FOR_TABLES) as usize / each).max(PROGRAMS + 2)
 }
 
 #[no_mangle]
@@ -315,7 +315,7 @@ extern "C" fn kmain() -> ! {
     };
     let list = free.table(threads, |_| None);
     free.start = free.start.next_multiple_of(2 << 20); // so that large pages fit
-    let programs = programs(free);
+    let programs = programs(free, threads);
     let kernel_space = mmu::kernel_space(end_of_ram);
     let memory = |p: &Program| mmu::Memory { image: p.image, serial_port: p.serial_port };
     let spaces = mmu::user_spaces(&programs.each_ref().map(memory), list, free.start);
@@ -335,10 +335,14 @@ extern "C" fn kmain() -> ! {
             ctx.x[20] = test;
         }
         // The first two arguments: how many pages of memory a program has in slot 3,
-        // and which. It needs that only to see where large pages fit.
+        // and which. It needs that only to see where large pages fit. The third: how
+        // many threads it controls in slot 2.
         if let Some(Cap { object: Object::Memory { frame, pages, .. }, .. }) = p.caps[3] {
             ctx.x[0] = pages;
             ctx.x[1] = frame / 4096;
+        }
+        if let Some(Cap { object: Object::Threads { count, .. }, .. }) = p.caps[2] {
+            ctx.x[2] = count as u64;
         }
         let ok = k.start(t, ctx, t, p.caps, p.priority);
         assert!(ok, "program {t} has a page that somebody else has too");

@@ -301,7 +301,7 @@ pub open spec fn is_closed(policy: Policy) -> bool {
 
 /// Does this policy let `x` hold `k`, which allows controlling thread `t`?
 pub open spec fn controls(policy: Policy, x: int, k: Cap, t: int) -> bool {
-    policy(x, k) && k.own && k.object == Object::Thread(t as usize) && 0 <= t < threads()
+    policy(x, k) && k.own && k.object == (Object::Threads { first: t as usize, count: 1 }) && 0 <= t < threads()
 }
 
 /// By this policy, can `a` ever influence `v`? That is, by exchanging messages,
@@ -737,8 +737,8 @@ proof fn lemma_controls(k: Abs, policy: Policy, a: int, t: usize) -> (c: Cap)
     ensures controls(policy, a, c, t as int),
 {
     let i = choose|i: int| 0 <= i < SLOTS && (#[trigger] k.caps[a][i]) is Some
-        && k.caps[a][i].unwrap().object == Object::Thread(t) && k.caps[a][i].unwrap().own;
-    let c = full(k.caps[a][i].unwrap());
+        && has_thread(k.caps[a][i].unwrap().object, t) && k.caps[a][i].unwrap().own;
+    let c = thread_unit(k.caps[a][i].unwrap(), t);
     assert(holds(k, a, i, c));
     c
 }
@@ -767,7 +767,17 @@ proof fn lemma_policy_take_back(s: System, policy: Policy, a: int, v: int)
             c.object->Memory_frame
         };
         assert(caps_ok(k.caps[a]) && caps_ok(k.caps[u]));
-        let (x, y) = (unit_at(c, frame), unit_at(d, frame));
+        // The same if it is about threads.
+        let t = if c.object is Threads && c.object->Threads_first < d.object->Threads_first {
+            d.object->Threads_first
+        } else {
+            c.object->Threads_first
+        };
+        let (x, y) = if c.object is Threads {
+            (thread_unit(c, t), thread_unit(d, t))
+        } else {
+            (unit_at(c, frame), unit_at(d, frame))
+        };
         assert(holds(k, a, i, x));
         assert(holds(k, u, j, y));
         assert(policy(a, x) && policy(u, y));
@@ -1529,7 +1539,7 @@ proof fn lemma_example(k: Abs, tables: Seq<Option<Space>>)
     // So a run exists: at least the one with no steps.
     assert(is_run(seq![s], Seq::empty()));
     // Let every thread but number 2 have anything at all.
-    let policy: Policy = |t: int, c: Cap| t != 2 && c.object != Object::Thread(2);
+    let policy: Policy = |t: int, c: Cap| t != 2 && !has_thread(c.object, 2);
     assert forall|t: int| 0 <= t < threads() implies #[trigger] k.spaces[t] == t by {}
     assert forall|t: int, n: int| 0 <= t < threads()
         && #[trigger] k.maps[k.spaces[t] as int].contains_key(n)

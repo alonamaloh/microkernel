@@ -7,7 +7,7 @@
 // Capabilities: 0 sends to the console, 1 sends to the square server,
 // 2 receives its replies, 3 sends to an endpoint where nobody listens,
 // 4 is a page of memory that we own, 5 another one, which is live, 6 is a page
-// that we can only read, 7 sends to victim.rs, 8 controls a thread that has no
+// that we can only read, 7 sends to victim.rs, 8 controls two threads that have no
 // program, 9 is three pages that we own, and
 // 10 four more. The others are empty.
 
@@ -460,10 +460,15 @@ move_pages:
     b    passed
 
 .macro start_thread slot, priority, result
-    mov  x0, #\slot
+    ldr  x0, =\slot
     ldr  x1, =0x40000000
     mov  x3, #\priority
     syscall 14
+    expect x0, \result
+.endm
+.macro stop_thread which, result
+    ldr  x0, =\which
+    syscall 15
     expect x0, \result
 .endm
 .macro take_from_thread into, result
@@ -547,9 +552,20 @@ threads:
     start_thread 0, 0, 3        // an endpoint is not a thread
     start_thread 12, 0, 3       // an empty slot
     start_thread 8, 2, 3        // it cannot be more important than us
-    mov  x0, #12                // stop nobody
-    syscall 15
-    expect x0, 3
+    stop_thread 12, 3           // stop nobody
+    stop_thread 0x100000008, 0  // slot 8 has two threads: 0 and 1...
+    stop_thread 0x200000008, 3  // ...but not 2...
+    stop_thread 0xffffffff00000008, 3 // ...or whatever would come around again
+    start_thread 0x200000008, 0, 3
+    split 8, 2, 13, 6           // both parts need something
+    split 8, 1, 13, 0
+    stop_thread 0x100000008, 3  // now it has only one
+    stop_thread 13, 0
+    merge 13, 8, 6              // the wrong way round
+    merge 9, 13, 6              // pages and threads
+    pass_page 7, 13, 4, 6       // a thread cannot be lent
+    merge 8, 13, 0
+    stop_thread 0x100000008, 0
     mov  x0, #8                 // move our page to its slot 0
     mov  x4, #5
     mov  x5, #8

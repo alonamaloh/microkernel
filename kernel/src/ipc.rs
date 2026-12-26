@@ -48,9 +48,10 @@ pub enum Object {
     /// read them while another writes to them. If not, whoever reads them knows
     /// that they are not changing: see `compatible`.
     Memory { frame: u64, pages: u64, live: bool },
-    /// Control over a thread, and over its address space. Only one capability for
-    /// each thread exists: it can move, but not be copied.
-    Thread(usize),
+    /// Control over so many threads, from number `first`, and over their address
+    /// spaces. Only one capability for each thread exists: it can move, and be split,
+    /// but not be copied. System calls say which of them they mean: see `pick`.
+    Threads { first: usize, count: usize },
 }
 
 /// Permission to use one object. Threads never see these, only the number of
@@ -276,14 +277,29 @@ pub open spec fn receive_right(caps: Seq<Option<Cap>>, slot: u64) -> Option<usiz
 }
 
 /// If a slot allows controlling a thread: which one.
-pub open spec fn thread_right(caps: Seq<Option<Cap>>, slot: u64) -> Option<usize> {
+pub open spec fn thread_right(caps: Seq<Option<Cap>>, who: u64) -> Option<usize> {
+    let (slot, index) = pick(who);
     match cap_at(caps, slot) {
         Some(c) => match c.object {
-            Object::Thread(t) => if c.own { Some(t) } else { None },
+            Object::Threads { first, count } =>
+                if c.own && index < count { Some((first + index) as usize) } else { None },
             _ => None,
         },
         None => None,
     }
+}
+
+/// How a system call names a thread: the slot is in the lower half of the register, and
+/// which of the threads there in the upper half, from 0.
+pub open spec fn pick(who: u64) -> (u64, u64) { (who % 0x1_0000_0000, who / 0x1_0000_0000) }
+
+pub open spec fn has_thread(o: Object, t: usize) -> bool {
+    o matches Object::Threads { first, count } && first <= t < first + count
+}
+
+/// Do these ranges have nothing in common?
+pub open spec fn disjoint_ranges(f: usize, p: usize, g: usize, q: usize) -> bool {
+    f + p <= g || g + q <= f
 }
 
 /// Only then can another thread change its slots or page tables, or start it.
@@ -308,7 +324,11 @@ pub open spec fn apart(f: u64, p: u64, g: u64, q: u64) -> bool {
 }
 
 pub open spec fn size(o: Object) -> int {
-    match o { Object::Memory { pages, .. } => pages as int, _ => 0 }
+    match o {
+        Object::Memory { pages, .. } => pages as int,
+        Object::Threads { count, .. } => count as int,
+        _ => 0,
+    }
 }
 
 /// Is this page part of that object?
@@ -330,7 +350,8 @@ pub open spec fn compatible(c: Cap, d: Cap) -> bool {
             &&& !(c.send && d.send)
             &&& live || !(c.send && d.receive) && !(d.send && c.receive)
         },
-        (Object::Thread(t), Object::Thread(u)) => t != u,
+        (Object::Threads { first: f, count: p }, Object::Threads { first: g, count: q }) =>
+            disjoint_ranges(f, p, g, q),
         (Object::Endpoint(e), Object::Endpoint(f)) => e != f || !(c.own && d.own),
         _ => true,
     }
@@ -350,7 +371,7 @@ pub open spec fn share(c: Cap, p: Pass) -> Option<(Option<Cap>, Cap)> {
                 Some((Some(c),
                     Cap { send: c.send && p.send, receive: c.receive && p.receive, ..copy }))
             },
-            Object::Thread(_) => if p.whole { Some((None, c)) } else { None },
+            Object::Threads { .. } => if p.whole { Some((None, c)) } else { None },
             Object::Memory { live, .. } => if p.whole {
                 if c.mapped is None { Some((None, c)) } else { None }
             } else if p.send {
@@ -781,7 +802,8 @@ pub open spec fn same_object(a: Object, b: Object) -> bool {
         (Object::Endpoint(e), Object::Endpoint(f)) => e == f,
         (Object::Memory { frame: f, pages: p, .. }, Object::Memory { frame: g, pages: q, .. }) =>
             !apart(f, p, g, q),
-        (Object::Thread(t), Object::Thread(u)) => t == u,
+        (Object::Threads { first: f, count: p }, Object::Threads { first: g, count: q }) =>
+            !disjoint_ranges(f, p, g, q),
         _ => false,
     }
 }
@@ -823,8 +845,8 @@ pub open spec fn all_slots() -> int { threads() * SLOTS }
 
 /// Does its holder own this memory, without having lent or mapped it?
 pub open spec fn is_undivided(s: Abs, c: Cap) -> bool {
-    c.own && c.object is Memory && c.send && c.receive && c.mapped is None
-        && !is_lent(s.caps, c.object)
+    c.own && !(c.object is Endpoint) && (c.object is Memory ==> c.send && c.receive)
+        && c.mapped is None && !is_lent(s.caps, c.object)
 }
 
 pub open spec fn set_spec(s: Abs, t: int, i: int, new: Option<Cap>) -> Abs {
@@ -839,6 +861,15 @@ pub open spec fn parts(c: Cap, at: u64) -> (Cap, Cap) {
             Cap {
                 object: Object::Memory {
                     frame: (frame + at * 4096) as u64, pages: (pages - at) as u64, live,
+                },
+                ..c
+            },
+        ),
+        Object::Threads { first, count } => (
+            Cap { object: Object::Threads { first, count: at as usize }, ..c },
+            Cap {
+                object: Object::Threads {
+                    first: (first + at) as usize, count: (count - at) as usize,
                 },
                 ..c
             },
@@ -871,6 +902,12 @@ pub open spec fn joined(c: Cap, d: Cap) -> Option<Cap> {
             }, p) == (c, d) {
                 Some(Cap { object: Object::Memory { frame: f, pages: (p + q) as u64, live }, ..c })
             } else { None },
+        (Object::Threads { first: f, count: p }, Object::Threads { count: q, .. }) =>
+            if p + q <= usize::MAX && parts(Cap {
+                object: Object::Threads { first: f, count: (p + q) as usize }, ..c
+            }, p as u64) == (c, d) {
+                Some(Cap { object: Object::Threads { first: f, count: (p + q) as usize }, ..c })
+            } else { None },
         _ => None,
     }
 }
@@ -898,7 +935,7 @@ pub open spec fn home_in(c: Cap) -> Home {
 pub open spec fn furnish_spec(s: Abs, core: int, t: usize, slot: u64) -> Abs {
     let a = s.current[core].unwrap() as int;
     match cap_at(s.caps[a], slot) {
-        Some(c) => if is_undivided(s, c) && !c.object->Memory_live && s.homes[t as int] is None
+        Some(c) => if is_undivided(s, c) && c.object is Memory && !c.object->Memory_live && s.homes[t as int] is None
             && is_outside(s, c.object->Memory_frame as int, size(c.object)) {
             result_spec(furnished_spec(s, a, slot as int, c, t), core, OK)
         } else {
@@ -1260,7 +1297,8 @@ pub open spec fn caps_ok(caps: Seq<Option<Cap>>) -> bool {
 
 pub open spec fn cap_ok(c: Cap) -> bool {
     &&& c.object matches Object::Endpoint(e) ==> e < endpoints() && c.mapped is None
-    &&& c.object matches Object::Thread(t) ==> t < threads() && c.mapped is None
+    &&& c.object matches Object::Threads { first, count } ==>
+            0 < count && first + count <= threads() && c.mapped is None
     &&& c.object is Memory ==> (c.send ==> c.receive) && (!c.own ==> c.receive)
     &&& c.object matches Object::Memory { frame, pages, .. } ==>
             frame % 4096 == 0 && 0 < pages && frame + pages * 4096 <= 0x1_0000_0000_0000
@@ -1286,13 +1324,14 @@ pub open spec fn may_receive(caps: Seq<Option<Cap>>, e: usize) -> bool {
 
 /// Is the size of this object possible?
 pub open spec fn object_ok(o: Object) -> bool {
-    o matches Object::Memory { frame, pages, .. } ==> frame + pages * 4096 <= 0x1_0000_0000_0000
+    &&& o matches Object::Memory { frame, pages, .. } ==> frame + pages * 4096 <= 0x1_0000_0000_0000
+    &&& o matches Object::Threads { first, count } ==> first + count <= threads()
 }
 
 /// Do these capabilities allow controlling thread `t`?
 pub open spec fn may_control(caps: Seq<Option<Cap>>, t: usize) -> bool {
     exists|i: int| 0 <= i < SLOTS && (#[trigger] caps[i]) is Some
-        && caps[i].unwrap().object == Object::Thread(t) && caps[i].unwrap().own
+        && has_thread(caps[i].unwrap().object, t) && caps[i].unwrap().own
 }
 
 /// What the numbers of slots give access to, the capabilities allow.
@@ -1304,6 +1343,8 @@ proof fn lemma_rights(caps: Seq<Option<Cap>>, slot: u64)
         receive_right(caps, slot) matches Some(e) ==> e < endpoints() && may_receive(caps, e),
         thread_right(caps, slot) matches Some(t) ==> t < threads() && may_control(caps, t),
 {
+    let (place, index) = pick(slot);
+    if place < SLOTS { assert(caps[place as int] == cap_at(caps, place)); }
     if slot < SLOTS { assert(caps[slot as int] == cap_at(caps, slot)); }
 }
 
@@ -1337,8 +1378,15 @@ pub open spec fn unit_of(u: Cap, c: Cap) -> bool {
     match c.object {
         Object::Memory { .. } => u.object is Memory && covers(c.object, u.object->Memory_frame)
             && u == unit_at(c, u.object->Memory_frame),
+        Object::Threads { .. } => u.object is Threads && has_thread(c.object, u.object->Threads_first)
+            && u == thread_unit(c, u.object->Threads_first),
         _ => u == full(c),
     }
+}
+
+/// Control over just this thread.
+pub open spec fn thread_unit(c: Cap, t: usize) -> Cap {
+    Cap { object: Object::Threads { first: t, count: 1 }, ..full(c) }
 }
 
 pub open spec fn has_unit(caps: Seq<Option<Cap>>, u: Cap) -> bool {
@@ -2205,7 +2253,11 @@ proof fn lemma_gift(
         let c = s.caps[x][m.from as int].unwrap();
         lemma_share(c, pass.unwrap());
         if t == y && i == m.to && unit_of(u, m.new) {
-            let d = if u.object is Memory { unit_at(c, u.object->Memory_frame) } else { full(c) };
+            let d = match u.object {
+                Object::Memory { frame, .. } => unit_at(c, frame),
+                Object::Threads { first, .. } => thread_unit(c, first),
+                _ => full(c),
+            };
             assert(unit_of(d, c) && weaker(u, d));
             assert(may_give(s.caps[x], u));
             assert(may_be_given(s, y, u));
@@ -4088,15 +4140,17 @@ impl Kernel {
         }
     }
 
-    fn thread_right(&self, a: usize, slot: u64) -> (r: Option<usize>)
+    fn thread_right(&self, a: usize, who: u64) -> (r: Option<usize>)
         requires self.inv(), a < threads(),
         ensures
-            r == thread_right(self@.caps[a as int], slot),
+            r == thread_right(self@.caps[a as int], who),
             r matches Some(t) ==> t < threads() && may_control(self@.caps[a as int], t),
     {
-        proof { lemma_rights(self@.caps[a as int], slot); }
+        proof { lemma_rights(self@.caps[a as int], who); }
+        let (slot, index) = (who % 0x1_0000_0000, who / 0x1_0000_0000);
         match self.lookup(a, slot) {
-            Some(Cap { object: Object::Thread(t), own, .. }) => if own { Some(t) } else { None },
+            Some(Cap { object: Object::Threads { first, count }, own, .. }) =>
+                if own && index < count as u64 { Some(first + index as usize) } else { None },
             _ => None,
         }
     }
@@ -4453,8 +4507,12 @@ impl Kernel {
             self.inv(), t < threads(), i < SLOTS, self@.caps[t as int][i as int] == Some(*c),
         ensures b == is_undivided(self@, *c),
     {
-        let is_memory = matches!(c.object, Object::Memory { .. });
-        c.own && is_memory && c.send && c.receive && c.mapped.is_none() && !self.is_lent(t, i)
+        let can_be = match c.object {
+            Object::Memory { .. } => c.send && c.receive,
+            Object::Threads { .. } => true,
+            Object::Endpoint(_) => false,
+        };
+        c.own && can_be && c.mapped.is_none() && !self.is_lent(t, i)
     }
 
     fn split(&mut self, core: usize, slot: u64, at: u64, into: Option<usize>)
@@ -4470,15 +4528,22 @@ impl Kernel {
         };
         assert(self@.caps[a as int][slot as int] == Some(c));
         assert(self@.caps[a as int] == self.threads@[a as int].caps@);
-        let Object::Memory { frame, pages, live } = c.object else {
-            return self.finish(core, IN_USE);
-        };
-        if !(self.is_undivided(a, slot as usize, &c) && 0 < at && at < pages && self.threads[a].caps[i].is_none()) {
+        if !self.is_undivided(a, slot as usize, &c) || self.threads[a].caps[i].is_some() {
             return self.finish(core, IN_USE);
         }
-        let first = Cap { object: Object::Memory { frame, pages: at, live }, ..c };
-        let object = Object::Memory { frame: frame + at * 4096, pages: pages - at, live };
-        let rest = Cap { object, ..c };
+        let (one, two) = match c.object {
+            Object::Memory { frame, pages, live } if 0 < at && at < pages => (
+                Object::Memory { frame, pages: at, live },
+                Object::Memory { frame: frame + at * 4096, pages: pages - at, live },
+            ),
+            Object::Threads { first, count } if 0 < at && at < count as u64 => (
+                Object::Threads { first, count: at as usize },
+                Object::Threads { first: first + at as usize, count: count - at as usize },
+            ),
+            _ => return self.finish(core, IN_USE),
+        };
+        let (first, rest) = (Cap { object: one, ..c }, Cap { object: two, ..c });
+        assert((first, rest) == parts(c, at));
         proof {
             lemma_split_inv(self@, a as int, slot as int, c, at, i as int);
             lemma_no_overlap(self@, a as int, slot as int, c, first.object);
@@ -5083,15 +5148,19 @@ fn join(c: &Cap, d: &Cap) -> (r: Option<Cap>)
     requires cap_ok(*c), cap_ok(*d),
     ensures c.mapped is None && d.mapped is None ==> r == joined(*c, *d),
 {
-    let Object::Memory { frame: f, pages: p, live } = c.object else { return None; };
-    let Object::Memory { frame: g, pages: q, live: l } = d.object else { return None; };
-    let fits = f + p * 4096 == g && live == l && c.send == d.send && c.receive == d.receive
-        && c.grant == d.grant && c.own == d.own && c.badge == d.badge
-        && c.mapped.is_none() && d.mapped.is_none();
-    if fits {
-        Some(Cap { object: Object::Memory { frame: f, pages: p + q, live }, ..*c })
-    } else {
-        None
+    let alike = c.send == d.send && c.receive == d.receive && c.grant == d.grant
+        && c.own == d.own && c.badge == d.badge && c.mapped.is_none() && d.mapped.is_none();
+    match (c.object, d.object) {
+        (Object::Memory { frame: f, pages: p, live },
+            Object::Memory { frame: g, pages: q, live: l }) =>
+            if alike && f + p * 4096 == g && live == l {
+                Some(Cap { object: Object::Memory { frame: f, pages: p + q, live }, ..*c })
+            } else { None },
+        (Object::Threads { first: f, count: p }, Object::Threads { first: g, count: q }) =>
+            if alike && f + p == g {
+                Some(Cap { object: Object::Threads { first: f, count: p + q }, ..*c })
+            } else { None },
+        _ => None,
     }
 }
 
@@ -5102,7 +5171,8 @@ fn is_equal_object(a: Object, b: Object) -> (r: bool)
         (Object::Endpoint(e), Object::Endpoint(f)) => e == f,
         (Object::Memory { frame: f, pages: p, live: l }, Object::Memory { frame: g, pages: q, live: m })
             => f == g && p == q && l == m,
-        (Object::Thread(t), Object::Thread(u)) => t == u,
+        (Object::Threads { first: f, count: p }, Object::Threads { first: g, count: q }) =>
+            f == g && p == q,
         _ => false,
     }
 }
@@ -5117,7 +5187,8 @@ fn are_compatible(c: &Cap, d: &Cap) -> (r: bool)
             f == g && p == q && live == l && !(c.own && d.own) && !(c.send && d.send)
                 && (live || !(c.send && d.receive) && !(d.send && c.receive))
         },
-        (Object::Thread(t), Object::Thread(u)) => t != u,
+        (Object::Threads { first: f, count: p }, Object::Threads { first: g, count: q }) =>
+            f as u64 + p as u64 <= g as u64 || g as u64 + q as u64 <= f as u64,
         (Object::Endpoint(e), Object::Endpoint(f)) => e != f || !(c.own && d.own),
         _ => true,
     }
@@ -5132,7 +5203,7 @@ fn do_share(c: Cap, p: Pass) -> (r: Option<(Option<Cap>, Cap)>)
         Object::Endpoint(_) => if p.whole { None } else {
             Some((Some(c), Cap { send: c.send && p.send, receive: c.receive && p.receive, ..copy }))
         },
-        Object::Thread(_) => if p.whole { Some((None, c)) } else { None },
+        Object::Threads { .. } => if p.whole { Some((None, c)) } else { None },
         Object::Memory { live, .. } => if p.whole {
             if c.mapped.is_none() { Some((None, c)) } else { None }
         } else if p.send {
@@ -5852,7 +5923,7 @@ proof fn lemma_use_inv(s: Abs, a: int, i: int, c: Cap, new: Cap)
 
 proof fn lemma_furnished_inv(s: Abs, a: int, i: int, c: Cap, t: usize)
     requires
-        s.inv(), 0 <= a < threads(), 0 <= i < SLOTS, s.caps[a][i] == Some(c), is_undivided(s, c),
+        s.inv(), 0 <= a < threads(), 0 <= i < SLOTS, s.caps[a][i] == Some(c), is_undivided(s, c), c.object is Memory,
         !c.object->Memory_live, s.homes[t as int] is None, t < threads(),
         is_outside(s, c.object->Memory_frame as int, size(c.object)),
     ensures furnished_spec(s, a, i, c, t).inv(),
@@ -6065,8 +6136,8 @@ proof fn lemma_copy_has_same_key(s: Abs, t: int, i: int, u: int, j: int)
 /// Nobody has a capability for an object that partly overlaps this one.
 proof fn lemma_no_overlap(s: Abs, t: int, i: int, c: Cap, o: Object)
     requires
-        s.inv(), 0 <= t < threads(), 0 <= i < SLOTS, s.caps[t][i] == Some(c), c.object is Memory,
-        same_object(c.object, o), o != c.object, o->Memory_pages != c.object->Memory_pages,
+        s.inv(), 0 <= t < threads(), 0 <= i < SLOTS, s.caps[t][i] == Some(c), !(c.object is Endpoint),
+        same_object(c.object, o), o != c.object, size(o) != size(c.object),
     ensures
         forall|u: int, j: int| 0 <= u < threads() && 0 <= j < SLOTS ==>
             key_of(#[trigger] s.caps[u][j]) != Some(o),
