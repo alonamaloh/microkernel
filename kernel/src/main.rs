@@ -23,12 +23,12 @@ use kernel::ipc::{Cap, Endpoint, Event, Kernel, Object, Tables, Thread};
 use kernel::lock::Lock;
 use kernel::space::Space;
 use programs::{Role, Supplies, MOST_PROGRAMS, USED_ENDPOINTS};
-use programs::{DISK_INTERRUPT, EXCHANGE_INTERRUPT, KEYBOARD, POWER, TO_CLOCK, TO_CONSOLE, TO_FILES, TO_NETWORK};
+use programs::{DISK_INTERRUPT, EXCHANGE_INTERRUPT, KEYBOARD, POWER, REPLY_TO_SHELL, TO_CLOCK, TO_CONSOLE, TO_FILES, TO_NETWORK};
 
 const _: &[u8] = include_bytes!("../kernel.ld"); // rebuild when it changes
 
 /// How many cores take part.
-static CORES: AtomicUsize = AtomicUsize::new(0);
+pub static CORES: AtomicUsize = AtomicUsize::new(0);
 
 /// Which address spaces belong to the console server and to the clock server.
 static CONSOLE_SPACE: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -223,6 +223,9 @@ extern "C" fn kmain() -> ! {
     if let Some(t) = list.find(Role::Files) {
         assert!(k.is_only_server(t, TO_FILES), "somebody has power over the file server, or could hear what is sent to it");
     }
+    if let Some(t) = list.find(Role::Shell) {
+        assert!(k.can_give_only(t, REPLY_TO_SHELL), "the shell could give rights to programs");
+    }
     unsafe { (*KERNEL.0.get()).write(Lock::new(k)) };
     println!("kernel: starting user programs on {cores} core{}", if cores == 1 { "" } else { "s" });
     machine::find_interrupts(interrupts());
@@ -319,8 +322,12 @@ fn enter(ctx: &mut Context, mut event: Event) {
     let lock = unsafe { (*KERNEL.0.get()).assume_init_ref() };
     let this = this_core();
     let core = this.index;
-    let mut changed = false;
+    // If the last turn is over, then a new one begins when we are done: we may have to wait for the lock, and
+    // that must not take anything from it.
+    let mut changed = matches!(event, Event::TimeUp);
+    let mut news = None;
     loop {
+        let told = log::lines_told();
         this.entries.fetch_add(1, Ordering::Relaxed);
         // From here on, this core does not look at any program's page tables. So
         // they can be given back while it is still busy with something else.
@@ -329,6 +336,9 @@ fn enter(ctx: &mut Context, mut event: Event) {
         let next = lock
             .enter(&machine::Hardware, core, ctx, event)
             .expect("event without a thread");
+        if let Some(lines) = news.take() {
+            log::told(lines);
+        }
         for other in [next.interrupt, next.halt].into_iter().flatten() {
             machine::interrupt_core(other);
         }
@@ -348,7 +358,8 @@ fn enter(ctx: &mut Context, mut event: Event) {
         if let Some(space) = next.space {
             this.running.store(space, Ordering::Relaxed);
         }
-        if log::has_news() {
+        news = log::news();
+        if news.is_some() {
             // Tell the console server, as if a device had interrupted. If this
             // core has a thread now, its registers are already in `ctx`.
             event = Event::Interrupt { endpoint: TO_CONSOLE };
@@ -356,19 +367,23 @@ fn enter(ctx: &mut Context, mut event: Event) {
         }
         if let Some(space) = next.space {
             machine::show_clock(space == CLOCK_SPACE.load(Ordering::Relaxed));
-            machine::set_low_tables(next.root.map(|root| mmu::ttbr0(space, root)));
+            if let Some(root) = next.root {
+                machine::use_space(core, space, root);
+            }
             if changed {
                 machine::start_time_slice(); // whoever is next gets a full one
             }
             return;
         }
         machine::stop_time_slice();
-        // A thread can also wait for an alarm.
-        if next.finished && !is_alarm_set() {
+        // A thread can also wait for an alarm. And the console server may have something to print that
+        // another core is about to tell it.
+        if next.finished && !is_alarm_set() && log::lines() == told {
             finish("no thread can run; powering off");
         }
         machine::wait_for_interrupt();
         event = which_event();
+        changed = true;
     }
 }
 

@@ -567,9 +567,10 @@ impl Launch {
         requires is_right(*old(self), *old(hands)), t < old(self).jobs@.len(), old(self).jobs@[t as int] is Program,
         ensures is_right(*final(self), *final(hands)),
     {
-        // From the end, so that programs get small numbers.
+        // From the end, so that programs get small numbers. The first ones are only for programs: nobody can take
+        // so many that one could start no others.
         let mut h = self.jobs.len();
-        while h > 0
+        while h > self.jobs.len() / 8 + 1
             invariant h <= self.jobs@.len(), is_right(*self, *hands), t < self.jobs@.len(), self.jobs@[t as int] is Program,
             decreases h,
         {

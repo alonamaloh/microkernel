@@ -14,6 +14,9 @@ fi
 # More than 200 lines. A lost interrupt or character would make an answer wrong,
 # or make us wait until the time limit. Most of it is typed much faster than a
 # person could, so that characters pile up.
+greedy=
+[ "${CORES:-4}" -le "$(sysctl -n hw.ncpu)" ] && greedy=yes
+greedy_adds=${greedy:+1}
 typed=$'12\r7\1778\r\r999999999\r1234567890\r0\r'
 expected=$'961\n1764\n144\n64\n999999998000000001\n15241578750190521\n0\n'
 for ((i = 1; i <= 200; i++)); do
@@ -92,6 +95,17 @@ cp target/disk.img "$disk" && cp target/exchange.img "$exchange"
     printf '\032programs\rstop\rprograms\r'
     printf 'hello &\r'
     wait_for 'hello has ended'
+    # One that takes all it can get. Others have to work next to it, and all has to come back. (It keeps
+    # all cores busy. If there are more than the Mac really has, then a core can have to wait very long for
+    # the kernel's lock, because the next one in line is not running. So we do not try that.)
+    if [ -n "$greedy" ]; then
+        printf 'greedy &\r'
+        wait_for 'I took [0-9]* MB'
+        printf 'hello &\r'
+        for ((i = 0; i < 300; i++)); do [ "$(grep -c 'hello has ended' "$log")" -ge 2 ] && break; sleep 0.1; done
+        printf 'stop\rcheck welcome.txt\r'
+        for ((i = 0; i < 300; i++)); do [ "$(grep -c 'everything works' "$log")" -ge 4 ] && break; sleep 0.1; done
+    fi
     printf 'primes\r'
     sleep 0.5
     # Ctrl-C stops it. What comes after that is for the shell again.
@@ -111,7 +125,7 @@ for line in 'Welcome! This text is a file on the disk.' 'there is no such file' 
     'my arguments are "welcome.txt new/check.txt nothing"' 'all alarms came' 'check was here' \
     'there is no way out of my own folder' 'I cannot pass on any of it' \
     'I can read the file that you have named' 'I can change the file with a + before its name' ' *4  a note' 'my arguments are ""' \
-    'I can borrow memory' 'I can get random numbers' '4 helpers worked in my memory' '4 threads shared a heap' 'everything works' \
+    ${greedy:+'I took [0-9]* MB, and [1-9][0-9]* helpers'} 'I can borrow memory' 'I can get random numbers' '4 helpers worked in my memory' '4 threads shared a heap' 'everything works' \
     '9592 prime numbers below 100000, found by 3 threads in [0-9]* ms' \
     '\[1\] primes  *[0-9]* KB  *1 threads' '\[1\] primes continues in the background' \
     '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' \
@@ -125,7 +139,8 @@ done
     grep -q 'Warning\|Error\|BAD' && answers="$missing macOS finds errors on the disk"
 [ "$(mount_and_compare)" = same ] || answers="$missing macOS reads something else on the second disk"
 [ "$(get_and_compare)" = same ] || answers="$missing our program for the Mac finds something else on the disk"
-[ "$(grep -c "hello from a program" <<<"$output")" -ge 4 ] || answers="$missing a program that was copied does not run"
+[ "$(grep -c "hello from a program" <<<"$output")" -ge $((greedy_adds + 4)) ] || answers="$missing a program that was copied does not run"
+[ "$(grep -c 'everything works' <<<"$output")" -ge $((greedy_adds + 3)) ] || answers="$missing something did not come back from the greedy program"
 [ "$MEMORY" != 4G ] || grep -q 'a program used 3074 MB' <<<"$output" || answers="no 3 GB program"
 pages=$(grep -c '^\[1\] .* page' <<<"$output")
 if [ "$answers" = "${expected%$'\n'}" ] && [ "$pages" = 2 ] && grep -q 'powering off' <<<"$output"

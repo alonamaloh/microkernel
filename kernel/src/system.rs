@@ -1685,7 +1685,7 @@ proof fn lemma_step_keeps_space(s: System, s2: System, step: Step, v: int)
 
 /// Mapping and unmapping changes only the address space of the caller, or of a
 /// thread that it controls.
-proof fn lemma_other_spaces(s: Abs, core: int, r: int, luck: Luck)
+pub proof fn lemma_other_spaces(s: Abs, core: int, r: int, luck: Luck)
     requires
         s.inv(), 0 <= core < cores(), s.current[core] is Some,
         !(request(s.regs[s.current[core].unwrap() as int]) is Revoke),

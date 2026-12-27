@@ -6,7 +6,8 @@ use crate::cores::{self, this_core, Core};
 use core::arch::{asm, global_asm};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
-use kernel::ipc::{Lost, Machine, MmuChange};
+use kernel::ids;
+use kernel::ipc::{Machine, MmuChange};
 
 global_asm!(include_str!("boot.s"));
 
@@ -148,17 +149,37 @@ pub fn set_low_tables(ttbr0: Option<u64>) {
     unsafe { asm!("msr ttbr0_el1, {}", "isb", in(reg) ttbr0) };
 }
 
-/// How many address spaces the MMU can tell apart. boot.s has enabled this.
-pub fn address_space_ids() -> usize {
-    let tcr: u64;
-    unsafe { asm!("mrs {}, tcr_el1", out(reg) tcr) };
-    if tcr >> 36 & 1 == 1 { 1 << 16 } else { 1 << 8 }
+/// The MMUs of all cores. Which IDs address spaces have, and when to forget what, is verified: see ids.rs.
+struct Mmus;
+
+impl ids::Hardware for Mmus {
+    /// How many address spaces the MMU can tell apart. boot.s has enabled this.
+    fn count_ids(&self) -> usize {
+        let tcr: u64;
+        unsafe { asm!("mrs {}, tcr_el1", out(reg) tcr) };
+        if tcr >> 36 & 1 == 1 { 1 << 16 } else { 1 << 8 }
+    }
+
+    /// This is always for the core that we are on.
+    fn forget_here(&mut self, _: usize, id: u64) {
+        unsafe { asm!("dsb nshst", "tlbi aside1, {}", "dsb nsh", "isb", in(reg) id << 48) };
+    }
+
+    // "is" makes these reach all cores. We also wait for accesses that began with an old translation.
+    fn forget_everywhere(&mut self, id: u64) {
+        unsafe { asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) id << 48) };
+    }
+
+    fn forget_all(&mut self) {
+        unsafe { asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb") };
+    }
+
+    /// The top bits are the ID.
+    fn load(&mut self, _: usize, id: u64, _: usize, root: u64) { set_low_tables(Some(root | id << 48)); }
 }
 
-/// Make this core's MMU forget what it remembers of one address space.
-pub fn forget_address_space(id: u64) {
-    unsafe { asm!("dsb nshst", "tlbi aside1, {}", "dsb nsh", "isb", in(reg) id << 48) };
-}
+/// This core goes on in this address space, whose page tables are there. No others may be in use here.
+pub fn use_space(core: usize, space: usize, root: u64) { ids::use_space(&mut Mmus, core, space, root); }
 
 /// What the verified kernel asks of us.
 pub struct Hardware;
@@ -192,15 +213,7 @@ pub fn update_mmu(change: MmuChange) {
         MmuChange::Added { code: true } => unsafe {
             asm!("dsb ishst", "ic ialluis", "dsb ish", "isb")
         },
-        // "is" makes this reach all cores. We also wait for accesses that began
-        // with an old translation.
-        MmuChange::Removed(Lost { from, to }) if to - from == 1 => unsafe {
-            asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb",
-                 in(reg) crate::mmu::space_id(from) << 48)
-        },
-        MmuChange::Removed(_) => unsafe {
-            asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb")
-        },
+        MmuChange::Removed(lost) => ids::forget_lost(&mut Mmus, lost),
     }
 }
 
@@ -219,7 +232,9 @@ const TIMER: u64 = 27;
 pub const SERIAL_PORT: u64 = 33;
 /// The interrupt one core sends another (numbers 0 to 15 are for this).
 const RESCHEDULE: u64 = 0;
-const TIME_SLICE_MS: u64 = 10;
+/// How many turns there are in a second, on all cores together. Each takes the kernel's lock, of which there is
+/// only one, so with more cores each turn is longer. (On 4 cores: 2 ms.)
+const TURNS_PER_SECOND: u64 = 2000;
 
 pub fn device_write(physical: u64, value: u32) {
     unsafe { asm!("str {v:w}, [{a}]", v = in(reg) value, a = in(reg) HIGH + physical) };
@@ -327,7 +342,7 @@ fn set_timer() {
 pub fn start_time_slice() {
     let per_second: u64;
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) per_second) };
-    let end = clock() + per_second / (1000 / TIME_SLICE_MS);
+    let end = clock() + per_second * crate::CORES.load(Ordering::Relaxed) as u64 / TURNS_PER_SECOND;
     this_core().slice_end.store(end, Ordering::Relaxed);
     set_timer();
 }

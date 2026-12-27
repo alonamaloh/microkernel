@@ -516,7 +516,7 @@ proof fn lemma_others_tell(s: Abs, u: Abs, core: int, a: usize, luck: Luck)
     assert(s.states[me] is Running && u.states[me] is Running);
 }
 
-proof fn lemma_same_lent(s: Abs, u: Abs, o: Object)
+pub proof fn lemma_same_lent(s: Abs, u: Abs, o: Object)
     requires forall|t: int, j: int| 0 <= t < threads() && 0 <= j < slots() ==> #[trigger] is_copy(s.caps, t, j, o) == is_copy(u.caps, t, j, o),
     ensures is_lent(s.caps, o) == is_lent(u.caps, o),
 {

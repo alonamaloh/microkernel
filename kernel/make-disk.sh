@@ -3,7 +3,7 @@
 # with what is in the folder ../disk, and the programs in $programs. The second one is for exchanging
 # files with other computers: macOS makes it, with what is in ../exchange, as a FAT32 disk.
 cd "$(dirname "$0")"
-programs="hello primes guess check fetch serve password date filebench"
+programs="hello primes guess check fetch serve password date filebench greedy"
 image=target/disk.img exchange=target/exchange.img
 images=(); for p in $programs; do images+=("../user/target/images/$p"); done
 mkdir -p target

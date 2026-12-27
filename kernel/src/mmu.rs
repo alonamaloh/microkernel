@@ -43,27 +43,6 @@ fn new_space_in(pages: &'static mut [[u64; 512]]) -> Space {
     Space::new(pages, base)
 }
 
-/// The TTBR0 value for a user address space. The top bits are its ID, which marks its
-/// cached translations so that no other space can use them. When it gets other page
-/// tables, the kernel asks for a flush.
-///
-/// The MMU has only so many IDs. Address spaces with higher numbers share the last one,
-/// so this core has to forget what it remembers of whoever used it before. That makes
-/// switching to them slower, but not wrong. Call this right before using the value,
-/// while no user tables are in use.
-pub fn ttbr0(space: usize, root: u64) -> u64 {
-    let id = space_id(space);
-    if id as usize == machine::address_space_ids() - 1 {
-        machine::forget_address_space(id);
-    }
-    root | id << 48
-}
-
-/// The ID of an address space. The highest one is for all that are left.
-pub fn space_id(space: usize) -> u64 {
-    (space + 1).min(machine::address_space_ids() - 1) as u64
-}
-
 const CODE: Perms = Perms { user: false, write: false, exec: true, device: false };
 const CONSTANTS: Perms = Perms { user: false, write: false, exec: false, device: false };
 const DATA: Perms = Perms { user: false, write: true, exec: false, device: false };
@@ -199,7 +178,7 @@ pub fn compare_with_hardware(kernel: &Space, users: &Spaces) {
     for (i, space) in [kernel].into_iter().chain(low).enumerate() {
         let high = i == 0;
         if !high {
-            machine::set_low_tables(Some(ttbr0(0, space.base)));
+            machine::set_low_tables(Some(space.base | 1 << 48)); // with the ID 1
             machine::flush_translations();
         }
         // Every page around the kernel, the serial port and the user pages...

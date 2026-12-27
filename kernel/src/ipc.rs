@@ -697,11 +697,12 @@ pub open spec fn release_spec(s: Abs, e: int) -> Abs {
     };
     match s.states[b as int]->BlockedSending_reply {
         None => wake_spec(s, e),
-        Some(r) => if reply_busy(popped, r as int) {
-            fail_spec(wake_spec(s, e), b as int, REPLY_BUSY)
-        } else if receive_right(s.caps[b as int], s.states[b as int]->BlockedSending_reply_slot)
+        // Without the right to receive there, it learns nothing about that endpoint.
+        Some(r) => if receive_right(s.caps[b as int], s.states[b as int]->BlockedSending_reply_slot)
             != Some(r) {
             fail_spec(wake_spec(s, e), b as int, REVOKED)
+        } else if reply_busy(popped, r as int) {
+            fail_spec(wake_spec(s, e), b as int, REPLY_BUSY)
         } else {
             Abs {
                 states: s.states.update(b as int, State::BlockedReceiving {
@@ -1943,7 +1944,7 @@ pub open spec fn is_home_of(said: (usize, Option<u64>), x: int, home: Option<Hom
     }
 }
 
-proof fn lemma_moved_in_call(s: Abs, core: int, luck: Luck, x: int)
+pub proof fn lemma_moved_in_call(s: Abs, core: int, luck: Luck, x: int)
     requires
         s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= x < threads(),
         syscall_spec(s, core, luck).homes[x] != s.homes[x],
@@ -2965,7 +2966,7 @@ proof fn lemma_cut_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Lu
 }
 
 /// A slot that has not gained anything.
-proof fn lemma_same_unit(caps: Seq<Option<Cap>>, i: int, now: Option<Cap>, u: Cap)
+pub proof fn lemma_same_unit(caps: Seq<Option<Cap>>, i: int, now: Option<Cap>, u: Cap)
     requires 0 <= i < slots(),
     ensures now is Some && no_gain(caps[i], now) && unit_of(u, now.unwrap()) ==>
         has_unit(caps, u),
@@ -3799,7 +3800,7 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize, lu
         s.inv(), 0 <= core < cores(), s.current[core] is Some, e < endpoints(),
         !may_receive(s.caps[s.current[core].unwrap() as int], e),
         forall|b: u64| !may_send(s.caps[s.current[core].unwrap() as int], e, b),
-        !call_in_progress(s, s.current[core].unwrap() as int, e),
+        request(s.regs[s.current[core].unwrap() as int]) is Receive ==> !call_in_progress(s, s.current[core].unwrap() as int, e),
         !takes_back(s, core, Object::Endpoint(e)),
         !opens(s, core, e),
         // The caller controls nobody who waits there.
@@ -3843,7 +3844,6 @@ proof fn lemma_quiet_endpoints(s: Abs, core: int, e: usize, luck: Luck)
         s.inv(), 0 <= core < cores(), s.current[core] is Some, e < endpoints(),
         !may_receive(s.caps[s.current[core].unwrap() as int], e),
         forall|b: u64| !may_send(s.caps[s.current[core].unwrap() as int], e, b),
-        !call_in_progress(s, s.current[core].unwrap() as int, e),
         !takes_back(s, core, Object::Endpoint(e)),
         !opens(s, core, e),
         // The caller controls nobody who waits there.
@@ -6530,7 +6530,7 @@ impl Kernel {
             && !self.endpoints[r].waiting.is_empty(Ghost(self.threads@));
         if busy || !allowed {
             set_state(self.threads, b, State::Ready);
-            set_result(self.threads, b, if busy { REPLY_BUSY } else { REVOKED });
+            set_result(self.threads, b, if allowed { REPLY_BUSY } else { REVOKED });
             let p = self.threads[b].priority;
             assert(old(self)@.priorities[b as int] < LEVELS);
             self.ready[p].push(self.threads, b);
@@ -7857,7 +7857,7 @@ proof fn lemma_lose(s: Abs, t: int, i: int)
     assert(s.maps.contains_key(s.spaces[t] as int));
 }
 
-proof fn lemma_lose_all(s: Abs, o: Object, order: Seq<(int, int)>)
+pub proof fn lemma_lose_all(s: Abs, o: Object, order: Seq<(int, int)>)
     requires s.inv(),
     ensures ({
         let after = lose_all_spec(s, o, order);
@@ -8283,7 +8283,7 @@ pub proof fn lemma_schedule_integrity(s: Abs, core: int, v: int)
     }
 }
 
-proof fn lemma_schedule_inv(s: Abs, core: int)
+pub proof fn lemma_schedule_inv(s: Abs, core: int)
     requires s.inv(), 0 <= core < cores(),
     ensures schedule_spec(s, core).inv(),
 {
@@ -8322,7 +8322,7 @@ proof fn lemma_ended_inv(s: Abs, core: int, state: State)
         #[trigger] s2.states[i] == s.states[i] by {}
 }
 
-proof fn lemma_end_inv(s: Abs, core: int, state: State)
+pub proof fn lemma_end_inv(s: Abs, core: int, state: State)
     requires s.inv(), 0 <= core < cores(), s.current[core] is Some, is_off(state),
     ensures end_spec(s, core, state).inv(),
 {
@@ -8411,7 +8411,7 @@ proof fn lemma_pending_inv(s: Abs, e: int, pending: u64)
             && s2.endpoints[f].receivers == s.endpoints[f].receivers by {}
 }
 
-proof fn lemma_signal_inv(s: Abs, e: int, bits: u64)
+pub proof fn lemma_signal_inv(s: Abs, e: int, bits: u64)
     requires s.inv(), 0 <= e < endpoints(),
     ensures signal_spec(s, e, bits).inv(),
 {
@@ -8668,7 +8668,7 @@ proof fn lemma_join_call_inv(s: Abs, core: int, luck: Luck)
 }
 
 /// Whoever we have the right to control is a thread.
-proof fn lemma_thread_right(s: Abs, a: int, who: u64)
+pub proof fn lemma_thread_right(s: Abs, a: int, who: u64)
     requires s.inv(), 0 <= a < threads(),
     ensures thread_right(s.caps[a], who) matches Some(u) ==>
         u < threads() && s.spaces[u as int] < threads() && may_control(s.caps[a], u),
@@ -8882,7 +8882,7 @@ proof fn lemma_range_call_inv(s: Abs, core: int, luck: Luck)
     }
 }
 
-proof fn lemma_syscall_inv(s: Abs, core: int, luck: Luck)
+pub proof fn lemma_syscall_inv(s: Abs, core: int, luck: Luck)
     requires s.inv(), 0 <= core < cores(), s.current[core] is Some,
     ensures syscall_spec(s, core, luck).inv(),
 {
@@ -9012,7 +9012,7 @@ proof fn lemma_start_memory(
     assert(all_backed(s2.caps, s2.spaces, s2.maps)) by { reveal(all_backed); }
 }
 
-proof fn lemma_preempt_inv(s: Abs, core: int)
+pub proof fn lemma_preempt_inv(s: Abs, core: int)
     requires s.inv(), 0 <= core < cores(), s.current[core] is Some,
     ensures preempt_spec(s, core).inv(),
 {
@@ -9109,7 +9109,7 @@ proof fn lemma_block_inv(s: Abs, core: int, e: int, state: State)
 }
 
 /// If an endpoint's queue is empty, nobody's state says they are in it.
-proof fn lemma_nobody_waiting(s: Abs, e: int)
+pub proof fn lemma_nobody_waiting(s: Abs, e: int)
     requires s.inv(), 0 <= e < endpoints(),
     ensures s.endpoints[e].waiting.len() == 0 ==> forall|t: int| 0 <= t < threads() ==>
         !waits_on(#[trigger] s.states[t], e),

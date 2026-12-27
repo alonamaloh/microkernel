@@ -1315,4 +1315,50 @@ impl Kernel {
     }
 }
 
+/// All that thread `v` can pass on is the right to use endpoint `e`, and it controls nobody. The kernel asks
+/// this about the shell, with the endpoint where it gets answers.
+pub open spec fn gives_only(k: Abs, v: int, e: usize) -> bool {
+    &&& 0 <= v < threads()
+    &&& forall|i: int| 0 <= i < slots() ==> ((#[trigger] k.caps[v][i]) matches Some(c) ==> c.grant || c.own || c.object is Range ==> c.object == Object::Endpoint(e))
+}
+
+/// So it cannot give away anything else now: no memory, no files, no connections.
+pub proof fn theorem_gives_only(k: Abs, v: int, e: usize, u: Cap)
+    requires k.inv(), gives_only(k, v, e), may_give(k.caps[v], u),
+    ensures u.object == Object::Endpoint(e),
+{
+    assert(caps_ok(k.caps[v]));
+    let (i, d) = choose|i: int, d: Cap| 0 <= i < slots() && (#[trigger] k.caps[v][i]) is Some
+        && k.caps[v][i].unwrap().grant && #[trigger] unit_of(d, k.caps[v][i].unwrap()) && weaker(u, d);
+    assert(k.caps[v][i] is Some);
+}
+
+impl Kernel {
+    pub fn can_give_only(&self, v: usize, e: usize) -> (ok: bool)
+        requires self.inv(),
+        ensures ok ==> gives_only(self@, v as int, e),
+    {
+        if v >= self.threads.len() { return false; }
+        let m = self.table.count(v);
+        assert(caps_ok(self@.caps[v as int]));
+        let mut i: usize = 0;
+        while i < m
+            invariant
+                self.inv(), v < threads(), i <= m, m == self@.segments[v as int].count, m <= slots(),
+                forall|j: int| 0 <= j < i ==> ((#[trigger] self@.caps[v as int][j]) matches Some(c) ==> c.grant || c.own || c.object is Range ==> c.object == Object::Endpoint(e)),
+            decreases m - i,
+        {
+            if let Some(c) = self.table.get(v, i) {
+                match c.object {
+                    Object::Endpoint(f) => if f != e && (c.grant || c.own) { return false; },
+                    Object::Memory { .. } => if c.grant || c.own { return false; },
+                    Object::Range { .. } => return false,
+                }
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
 } // verus!

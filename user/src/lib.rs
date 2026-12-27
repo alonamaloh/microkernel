@@ -2071,27 +2071,32 @@ pub mod session {
             self.place + i * (STACK_PAGES + 1) + 1
         }
 
-        pub fn run<F: Fn(usize) + Sync>(&mut self, work: F) -> Result<(), Error> {
-            let job = |i: usize| job_at::<F>(self.place_of(i));
-            let mut numbers = [0; ALL_SLOTS as usize];
-            let mut started = 0;
-            let mut result = Ok(());
-            while started < self.size {
-                unsafe { Job::write(job(started), started, &work) };
-                match ask(HELPER, job(started) as u64) {
-                    Ok(number) => numbers[started] = number,
-                    Err(e) => {
-                        result = Err(e);
-                        break;
-                    }
+        /// Start them, but do not wait. Fills in their numbers, and returns how many there are.
+        fn start_all<F: Fn(usize) + Sync>(&mut self, work: &F, numbers: &mut [u64]) -> (usize, Result<(), Error>) {
+            for i in 0..self.size {
+                let job = job_at::<F>(self.place_of(i));
+                unsafe { Job::write(job, i, work) };
+                match ask(HELPER, job as u64) {
+                    Ok(number) => numbers[i] = number,
+                    Err(e) => return (i, Err(e)),
                 }
-                started += 1;
             }
+            (self.size, Ok(()))
+        }
+
+        /// The same as `run`, but they go on until our program ends. Returns how many there are.
+        pub fn start<F: Fn(usize) + Sync>(mut self, work: &'static F) -> usize {
+            self.start_all(work, &mut [0; ALL_SLOTS as usize]).0
+        }
+
+        pub fn run<F: Fn(usize) + Sync>(&mut self, work: F) -> Result<(), Error> {
+            let mut numbers = [0; ALL_SLOTS as usize];
+            let (started, result) = self.start_all(&work, &mut numbers);
             let mut failed = false;
             for i in 0..started {
                 // If the launcher does not answer, then we cannot know whether it still runs.
                 ask(WAIT, numbers[i]).expect("a helper that we cannot wait for");
-                failed |= !unsafe { Job::is_done(job(i)) };
+                failed |= !unsafe { Job::is_done(job_at::<F>(self.place_of(i))) };
             }
             assert!(!failed, "a helper has failed");
             result

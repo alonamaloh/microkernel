@@ -20,8 +20,11 @@ const FIRST: u64 = 16;
 const WORDS: u64 = 512 - FIRST;
 
 static WRITING: AtomicBool = AtomicBool::new(false);
-/// Is there something that the console server has not been told about?
-static NEWS: AtomicBool = AtomicBool::new(false);
+/// How many lines there have been, and of how many the console server has been told. While somebody is on
+/// the way to tell it, `CLAIMED` is ahead.
+static LINES: AtomicU64 = AtomicU64::new(0);
+static CLAIMED: AtomicU64 = AtomicU64::new(0);
+static TOLD: AtomicU64 = AtomicU64::new(0);
 
 pub fn physical_address() -> u64 {
     PAGE.0.get() as u64 - HIGH
@@ -49,10 +52,21 @@ pub fn write_line(line: fmt::Arguments) {
     }
     let _ = writeln!(Ring, "{line}");
     WRITING.store(false, SeqCst);
-    NEWS.store(true, SeqCst);
+    LINES.fetch_add(1, SeqCst);
 }
 
-/// Has anything been written since the last time we asked?
-pub fn has_news() -> bool {
-    NEWS.swap(false, SeqCst)
+/// Has anything been written since the last time that somebody asked? Then whoever asks now has to tell the
+/// console server, and then say so: see `told`.
+pub fn news() -> Option<u64> {
+    let lines = LINES.load(SeqCst);
+    (CLAIMED.fetch_max(lines, SeqCst) < lines).then_some(lines)
 }
+
+/// The console server knows about so many lines now.
+pub fn told(lines: u64) {
+    TOLD.fetch_max(lines, SeqCst);
+}
+
+pub fn lines_told() -> u64 { TOLD.load(SeqCst) }
+
+pub fn lines() -> u64 { LINES.load(SeqCst) }

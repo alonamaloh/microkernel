@@ -19,7 +19,7 @@ pub const MOST_PROGRAMS: usize = 16;
 pub const TO_CONSOLE: usize = 0;
 const TO_SQUARE: usize = 1;
 const REPLY_TO_SENDER: usize = 2;
-const REPLY_TO_SHELL: usize = 3;
+pub const REPLY_TO_SHELL: usize = 3;
 pub const KEYBOARD: usize = 4; // the serial port's interrupts arrive here
 const INPUT: usize = 5; // what was typed
 const NEVER: usize = 6; // nobody can send here: a place to wait forever
@@ -178,6 +178,8 @@ pub enum Role {
     NetworkDriver,
     /// It has to be the only one who hears what is sent to it: see promises.rs.
     Files,
+    /// It must not be able to give anything to programs: see promises.rs.
+    Shell,
     /// It may read the clock.
     Clock,
     /// Its arguments are the secret seed. Nobody else gets that.
@@ -369,7 +371,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
         own(REPLY_TO_SHELL),
         send(TO_SQUARE, 2),
         if demo { None } else { receive(POWER) },
-    ]));
+    ])).is = Role::Shell;
 
     if demo {
         add_demo(&mut l);

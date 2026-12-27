@@ -53,7 +53,10 @@ begin with `fat:`, as in `copy fat:readme.txt mine.txt`.
 | `ipc.rs` | Threads, endpoints, capabilities, messages, scheduling |
 | `promises.rs` | What a server can rely on: genuine badges, and buffers that nobody else sees |
 | `secrets.rs` | What a program can learn from the answers of the kernel: a short list |
+| `sides.rs` | If two groups of threads share nothing, neither learns anything about the other, ever |
+| `ids.rs` | What the MMUs of the cores may remember, and when they have to forget it |
 | `streams.rs` | Which device may use which page tables: what the IOMMU is told, and when |
+| `turns.rs` | Nobody can get in front of a thread that waits for a core |
 | `lock.rs` | The kernel lock, for which cores queue, and the one way into the kernel |
 | `captable.rs` | The slots for capabilities of all threads |
 | `context.rs` | Saved registers and system-call decoding |

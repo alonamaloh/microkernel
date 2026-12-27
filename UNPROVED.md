@@ -24,34 +24,39 @@ For the other two, we have only pieces: the theorems about the kernel, and the r
 
 ## 1. Promises that the kernel does not make
 
-- [ ] **Secrets.** Proved: who can have memory in their address space, and that the answers to a program's own
-      system calls depend only on a short list of things that it has capabilities for (`theorem_answers`
-      in `kernel/src/secrets.rs`). Not proved: that others can change the things on this list only if the policy
-      lets them, so that one could follow a secret over many steps. And programs can pass on memory without
+- [ ] **Secrets.** Proved: who can have memory in their address space; that the answers to a program's own
+      system calls depend only on a short list of things that it has capabilities for (`secrets.rs`); and
+      that if two groups of threads share nothing, then nothing that one of them does or knows makes any
+      difference for the other, after any number of steps (`theorem_secrets` in `sides.rs`). Not proved:
+      what servers tell their clients about others, except for files. And programs can pass on memory without
       clearing it. (The launcher clears what it lends. The kernel does not clear anything for programs.)
 - [ ] **Timing.** Programs can learn something by measuring how long things take. Processors do
       not promise enough for a complete proof, but one can make this harder.
-- [ ] **Availability.** A busy program with high priority keeps all below it from running.
+- [ ] **Availability.** Proved: programs cannot get a higher priority than others, and nobody can get in front of
+      a thread that waits for a core (`theorem_no_overtaking` in `turns.rs`). The launcher keeps some memory and
+      threads for starting programs. Not proved: that our servers, which have higher priorities, always finish.
+      One that does not would block everybody. And a program that makes many calls gets slow next to others
+      that only compute: after each call, it waits for a turn. Nothing limits how much of the disk a program fills.
 
 ## 2. What the theorems about the kernel rely on
 
 If something here is wrong, then they may not be true for the real machine.
 
-- [ ] **Our unverified code in the kernel**, about 1,880 lines:
+- [ ] **Our unverified code in the kernel**, about 1,950 lines:
 
   | File | Lines | If it is wrong |
   |---|---|---|
   | `boot.s` | 230 | Registers of one program could reach another, or anything else |
-  | `machine.rs`, `cores.rs` | 419 | Old translations stay in use, or two cores are in the kernel at once |
-  | `mmu.rs`, `image.rs` | 252 | Programs start with the wrong memory |
+  | `machine.rs`, `cores.rs` | 425 | Two cores are in the kernel at once, or an instruction does something else than we think. (When cores have to forget translations is proved: `ids.rs`) |
+  | `mmu.rs`, `image.rs` | 242 | Programs start with the wrong memory |
   | `iommu.rs`, `pci.rs` | 200 | A device reaches memory that it should not. (What we write into the IOMMU's tables, and when, is proved: `streams.rs`) |
-  | `device_tree.rs`, `log.rs` | 172 | We misunderstand the machine, or a message gets lost |
-  | `main.rs` | 331 | What the verified part decides is not what happens |
-  | `programs.rs` | 316 | It is the policy: somebody gets too many rights at the start. (Not over the file server: verified code checks that.) |
+  | `device_tree.rs`, `log.rs` | 180 | We misunderstand the machine, or a message gets lost |
+  | `main.rs` | 343 | What the verified part decides is not what happens |
+  | `programs.rs` | 327 | It is the policy: somebody gets too many rights at the start. (Verified code checks that nobody has power over the file server, and that the shell can give nothing to programs.) |
 
 - [ ] **Our description of the hardware**, in the verified files: what the MMU does with a table,
-      what the IOMMU reads and remembers, and what a core or a device can do between two system calls. At every boot, we compare the
-      first with the real MMU for many addresses.
+      what the MMU and the IOMMU remember, and what a core or a device can do between two system
+      calls. At every boot, we compare the first with the real MMU for many addresses.
 - [ ] **The Rust compiler**, and the linker. We prove things about the source, not about the
       machine code.
 - [ ] **Verus and Z3.** Z3 has accepted something wrong before, so we use another version, and a

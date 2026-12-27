@@ -178,6 +178,8 @@ struct Launcher {
     threads: Threads,
     spare: Spare,
     free: FreeMemory,
+    /// So many pages are only for starting programs. Nobody can borrow them.
+    reserve: usize,
     prepared: Option<Prepared>,
     /// The programs' own memory.
     loaded: [Option<Loaded>; MOST_THREADS],
@@ -434,7 +436,10 @@ impl Hands for Launcher {
 
     fn answer_with_memory(&mut self, t: usize, pages: u64) {
         let place = self.borrowed.iter().position(|b| b.is_none());
-        let memory = place.and_then(|_| self.free.take(pages as usize, &mut self.spare));
+        // No program can take so much that one could start no others.
+        let has = self.borrowed.iter().flatten().filter(|b| b.0 == t).count();
+        let is_fair = has < MOST_PIECES / 4 && pages <= (self.free.pages().saturating_sub(self.reserve)) as u64;
+        let memory = place.filter(|_| is_fair).and_then(|_| self.free.take(pages as usize, &mut self.spare));
         let (Some(place), Some(memory)) = (place, memory) else {
             return self.answer(session::FAILED);
         };
@@ -486,6 +491,7 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         threads: Threads { slot: THREADS, count: 0 },
         spare: Spare { list: [0; MOST_SPARE], count: 0 },
         free: FreeMemory { pieces: [Memory { slot: 0, pages: 0, first: 0 }; MOST_FREE], count: 1 },
+        reserve: 0,
         prepared: None,
         loaded: [const { None }; MOST_THREADS],
         pages: [0; MOST_THREADS],
@@ -501,6 +507,7 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         .min((our_slots - FIRST as usize) / 2 / FOR_EACH as usize);
     launcher.threads.count = count;
     launcher.free.pieces[0] = ours;
+    launcher.reserve = pages / 16;
     let mut supply = Slots { slot: SPARE_SLOTS, count: slots };
     let mut endpoints = Endpoints { slot: ENDPOINTS, count: endpoints };
     for t in 0..count {
