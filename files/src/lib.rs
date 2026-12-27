@@ -23,6 +23,7 @@ pub mod handles;
 pub mod disk;
 pub mod node;
 pub mod store;
+pub mod tree;
 
 verus! {
 
