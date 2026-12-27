@@ -67,6 +67,59 @@ pub open spec fn grew(a: Map<int, IMap<int, Mapping>>, b: Map<int, IMap<int, Map
         b.contains_key(r) && b[r].contains_key(n) && b[r][n] == a[r][n]
 }
 
+/// How many threads are in address space `x`, not counting thread `x`, which it was made
+/// for: its guests. `spaces` says for every thread where it is.
+pub open spec fn guests_in(spaces: Seq<usize>, x: int) -> int
+    decreases spaces.len(),
+{
+    if spaces.len() == 0 { 0 } else {
+        guests_in(spaces.drop_last(), x)
+            + if spaces.last() == x && spaces.len() - 1 != x { 1int } else { 0 }
+    }
+}
+
+/// If there are none, then nobody is there.
+pub proof fn lemma_no_guests(spaces: Seq<usize>, x: int)
+    ensures
+        0 <= guests_in(spaces, x) <= spaces.len(),
+        guests_in(spaces, x) == 0 <==>
+            forall|u: int| 0 <= u < spaces.len() && u != x ==> #[trigger] spaces[u] != x,
+    decreases spaces.len(),
+{
+    if spaces.len() > 0 {
+        let rest = spaces.drop_last();
+        lemma_no_guests(rest, x);
+        assert forall|u: int| 0 <= u < rest.len() implies #[trigger] rest[u] == spaces[u] by {}
+        if guests_in(spaces, x) != 0 && guests_in(rest, x) != 0 {
+            let u = choose|u: int| 0 <= u < rest.len() && u != x && #[trigger] rest[u] == x;
+            assert(spaces[u] == x);
+        }
+        if guests_in(spaces, x) == 0 {
+            assert forall|u: int| 0 <= u < spaces.len() && u != x implies #[trigger] spaces[u] != x by {
+                if u < rest.len() { assert(rest[u] != x); }
+            }
+        }
+    }
+}
+
+/// When thread `t` moves, one count goes down and another up.
+pub proof fn lemma_guest_moves(spaces: Seq<usize>, t: int, to: usize, x: int)
+    requires 0 <= t < spaces.len(),
+    ensures
+        guests_in(spaces.update(t, to), x) == guests_in(spaces, x)
+            - (if spaces[t] == x && t != x { 1int } else { 0 })
+            + (if to == x && t != x { 1int } else { 0 }),
+    decreases spaces.len(),
+{
+    let after = spaces.update(t, to);
+    if t == spaces.len() - 1 {
+        assert(after.drop_last() =~= spaces.drop_last());
+    } else {
+        assert(after.drop_last() =~= spaces.drop_last().update(t, to));
+        lemma_guest_moves(spaces.drop_last(), t, to, x);
+    }
+}
+
 impl Spaces {
     pub open spec fn maps(self) -> Map<int, IMap<int, Mapping>> {
         Map::new(set_int_range(0, threads()), |x: int| map_of(self.list@[x]))

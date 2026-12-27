@@ -3,6 +3,8 @@
 #![no_std]
 #![no_main]
 
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use user::{Team, STACK_PAGES};
 use user::{exit, println, Endpoints, Error, Gift, Loaded, Memory, Receiver, Sender, Slots, Thread, Threads, LAST_WORDS, NEWS, RECEIVE, SEND, SLOTS};
 
 const FROM_CHILD: Receiver = Receiver(1);
@@ -81,6 +83,67 @@ fn many_at_once(
     endpoints.close(answers).unwrap();
     println!("had {MANY} programs at the same time, with {used} MB of memory");
     memory
+}
+
+/// Several threads in our own address space.
+fn team(threads: Threads, endpoints: &mut Endpoints, slots: &mut Slots, memory: Memory) -> Memory {
+    const SIZE: usize = 8;
+    const LIMIT: usize = 400_000;
+    let (ours, rest) = threads.split(SIZE, FIRST_OF_MANY).unwrap();
+    let for_them = slots.take((SIZE + 1) * SLOTS as usize, FIRST_OF_MANY + 1).unwrap();
+    let ends = endpoints.open(ONE_MORE, 0).unwrap();
+    let (stacks, memory) = memory.split(SIZE * STACK_PAGES, FIRST_OF_MANY + 2).unwrap();
+    let mut team = Team::new(ours, for_them, stacks, FIRST_OF_MANY + 3, 1 << 20, ends, 1).unwrap();
+
+    // They all add to the same number. If they did not see the same memory, or did not
+    // really share it, then the sum would be wrong.
+    let sum = AtomicU64::new(0);
+    let mut answers = 0;
+    for _ in 0..20 {
+        team.run(|i| {
+            for _ in 0..1000 {
+                sum.fetch_add(i as u64 + 1, Relaxed);
+            }
+        })
+        .unwrap();
+        answers += 1000 * (SIZE * (SIZE + 1) / 2) as u64;
+        assert_eq!(sum.load(Relaxed), answers);
+    }
+    // They share out work: whoever is free takes the next piece.
+    let (next, primes) = (AtomicU64::new(0), AtomicU64::new(0));
+    team.run(|_| loop {
+        let start = next.fetch_add(1000, Relaxed);
+        if start >= LIMIT as u64 {
+            return;
+        }
+        let is_prime = |n: &u64| *n > 1 && (2..).take_while(|d| d * d <= *n).all(|d| n % d != 0);
+        primes.fetch_add((start..start + 1000).filter(is_prime).count() as u64, Relaxed);
+    })
+    .unwrap();
+    assert_eq!(primes.load(Relaxed), 33_860);
+
+    // An address space with a guest keeps its page tables, even if nothing is mapped there.
+    let (one, two) = (ours.get(0), ours.get(1));
+    let (tables, memory) = memory.split(8, FIRST_OF_MANY + 31).unwrap();
+    one.furnish(tables).unwrap();
+    two.join(one).unwrap();
+    assert_eq!(one.strip(tables), Err(Error::InUse));
+    two.go_back().unwrap();
+    one.strip(tables).unwrap();
+    let memory = tables.merge(memory).unwrap();
+    // Nobody can bring slots along, as something could be mapped from there.
+    let some = slots.take(SLOTS as usize, FIRST_OF_MANY + 30).unwrap();
+    one.equip(some).unwrap();
+    assert_eq!(one.join_us(), Err(Error::InUse));
+    one.unequip().unwrap();
+    slots.put_back(some).unwrap();
+
+    let stacks = team.dissolve().unwrap();
+    endpoints.close(ends).unwrap();
+    slots.put_back(for_them).unwrap();
+    ours.merge(rest).unwrap();
+    println!("a team of {SIZE} threads in my own memory found {} primes", primes.load(Relaxed));
+    stacks.merge(memory).unwrap()
 }
 
 /// What the child sends us. It must not be a signal that an earlier child has ended.
@@ -178,6 +241,8 @@ extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoin
     memory = thread.clean_up(loaded).unwrap();
     endpoints.close(requests).unwrap();
     println!("a less important server answered 100 times");
+
+    memory = team(threads, &mut endpoints, &mut slots, memory);
 
     if memory.pages > 0xd_0000 {
         let loaded = start(thread, GIANT, memory, 0);

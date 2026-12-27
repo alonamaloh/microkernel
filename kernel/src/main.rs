@@ -509,6 +509,7 @@ extern "C" fn kmain() -> ! {
         segments: free.table(threads, |_| Segment { first: 0, count: 0 }),
         closing: free.table(threads + (end_of_ram / 4096) as usize, |_| false),
         current: free.table(cores, |_| None),
+        guests: free.table(threads, |_| 0),
     };
     let list = free.table(threads, |_| None);
     let for_iommu = &free.table(1, |_| iommu::Tables::empty())[0];

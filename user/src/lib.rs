@@ -615,6 +615,22 @@ impl Thread {
         page_call_for(self.0 + 1, 7, slot, address, how)
     }
 
+    /// Let it into our address space: then it sees all our memory. It must not have any slots
+    /// yet.
+    pub fn join_us(self) -> Result<(), Error> {
+        page_call_for(0, 26, self.0, 0, 0)
+    }
+
+    /// The same, into the address space of another thread that we control.
+    pub fn join(self, other: Thread) -> Result<(), Error> {
+        page_call_for(other.0 + 1, 26, self.0, 0, 0)
+    }
+
+    /// Send it back to the address space that was made for it.
+    pub fn go_back(self) -> Result<(), Error> {
+        page_call_for(self.0 + 1, 26, self.0, 0, 0)
+    }
+
     pub fn start(self, pc: u64, argument: u64, priority: u64) -> Result<(), Error> {
         let result: u64;
         unsafe {
@@ -1328,5 +1344,178 @@ impl Clock {
     pub fn alarm(self, endpoint: Receiver, time: u64) -> Result<(), Error> {
         let gift = Gift { slot: endpoint.0, rights: SEND };
         self.server.send_with(time.min(CLOCK_NOW - 1), gift)
+    }
+}
+
+/// Other threads in our address space that work for us, each on a stack of its own.
+pub struct Team {
+    threads: Threads,
+    slots: Slots,
+    /// The first member's stack. The others are in the slots from `first_slot` on, and behind
+    /// them are two more that we use now and then.
+    stack: Memory,
+    first_slot: u64,
+    place: usize,
+    /// Members signal here when they end. It must not be used for anything else.
+    ends: Receiver,
+    priority: u64,
+}
+
+/// How much memory each member of a team has for its stack. Between them, there is always a
+/// page with nothing, so that overflowing a stack faults instead of damaging another.
+pub const STACK_PAGES: usize = 16;
+
+global_asm!(
+    // x0 points to a `Job`, which begins with these two.
+    ".global team_member_start",
+    "team_member_start:",
+    "ldp x9, x1, [x0]",
+    "mov sp, x9",
+    "blr x1",
+    "mov x7, #16", // EXIT
+    "svc #0",
+);
+
+/// What a new member finds at the top of its stack.
+#[repr(C)]
+struct Job<F> {
+    stack: u64,
+    run: unsafe extern "C" fn(*const Job<F>),
+    number: usize,
+    work: *const F,
+    is_done: AtomicU64,
+}
+
+unsafe extern "C" fn run_job<F: Fn(usize)>(job: *const Job<F>) {
+    let job = unsafe { &*job };
+    unsafe { (*job.work)(job.number) };
+    job.is_done.store(1, SeqCst);
+}
+
+/// The largest `Job`. It does not depend on `F`, which it only points to.
+const JOB_SIZE: usize = 64;
+
+impl Team {
+    /// We need `STACK_PAGES` of memory for each of the threads, more than 16 `slots` for each,
+    /// one more free slot of our own than there are threads, from `first_slot` on, and room in our address space
+    /// from `place` on, `STACK_PAGES + 1` for each.
+    pub fn new(threads: Threads, slots: Slots, stacks: Memory, first_slot: u64, place: usize,
+        ends: Receiver, priority: u64) -> Result<Team, Error>
+    {
+        let size = threads.count;
+        if size == 0 || stacks.pages != size * STACK_PAGES || slots.count <= size * SLOTS as usize {
+            return Err(Error::InUse);
+        }
+        let mut team = Team { threads, slots, stack: stacks, first_slot, place, ends, priority };
+        let mut rest = stacks;
+        for i in 0..size - 1 {
+            let (one, others) = rest.split(STACK_PAGES, first_slot + i as u64)?;
+            if i == 0 {
+                team.stack = one;
+            }
+            rest = others;
+        }
+        for i in 0..size {
+            team.stack_of(i).map(team.place_of(i), 1)?;
+        }
+        Ok(team)
+    }
+
+    pub fn size(&self) -> usize {
+        self.threads.count
+    }
+
+    fn stack_of(&self, i: usize) -> Memory {
+        match i {
+            0 => self.stack,
+            _ => Memory {
+                slot: self.first_slot + i as u64 - 1, pages: STACK_PAGES,
+                first: self.stack.first + i * STACK_PAGES,
+            },
+        }
+    }
+
+    fn place_of(&self, i: usize) -> usize {
+        self.place + i * (STACK_PAGES + 1) + 1
+    }
+
+    fn job<F>(&self, i: usize) -> *mut Job<F> {
+        const { assert!(core::mem::size_of::<Job<F>>() <= JOB_SIZE) };
+        (WINDOW + (self.place_of(i) + STACK_PAGES) * PAGE_SIZE - JOB_SIZE) as *mut Job<F>
+    }
+
+    /// Have every member do `work`, which gets the member's number, from 0. Returns when all
+    /// have finished. So they can use our variables, by the usual rules of Rust: `Sync` means
+    /// that several threads can use something at the same time.
+    ///
+    /// If a member fails, then so do we: what it was working on may be unfinished.
+    pub fn run<F: Fn(usize) + Sync>(&mut self, work: F) -> Result<(), Error> {
+        let mut started = 0;
+        let mut result = Ok(());
+        while started < self.size() && result.is_ok() {
+            result = self.start_member(started, &work);
+            started += 1;
+        }
+        // Whatever happens, nobody may still be running when `work` goes away.
+        let mut failed = false;
+        for i in 0..started {
+            let thread = self.threads.get(i);
+            // This works only when the thread has ended. When one ends, it signals, but that
+            // does not say which one: so just try again.
+            while result.is_ok() && thread.drop_slot(LAST_WORDS) == Err(Error::NoCapability) {
+                result = self.ends.receive().map(|_| ());
+            }
+            thread.stop().expect("a member of the team that we cannot stop");
+            let _ = thread.drop_slot(LAST_WORDS);
+            failed |= unsafe { (*self.job::<F>(i)).is_done.load(SeqCst) } != 1;
+            result = result.and(thread.unequip()).and(thread.go_back());
+        }
+        result?;
+        assert!(!failed, "a member of the team has failed");
+        Ok(())
+    }
+
+    fn start_member<F: Fn(usize) + Sync>(&mut self, i: usize, work: &F) -> Result<(), Error> {
+        extern "C" {
+            fn team_member_start();
+        }
+        let (thread, job) = (self.threads.get(i), self.job::<F>(i));
+        unsafe {
+            job.write(Job {
+                stack: job as u64, run: run_job::<F>, number: i, work, is_done: AtomicU64::new(0),
+            });
+        }
+        thread.join_us()?;
+        self.equip_member(i)?;
+        thread.give(Gift { slot: self.ends.0, rights: SEND }, LAST_WORDS)?;
+        thread.start(team_member_start as *const () as u64, job as u64, self.priority)
+    }
+
+    /// Give member `i` its 16 slots: from the end, those behind them are for the members
+    /// before it. The kernel only takes a whole piece, so cut it out, and join all again.
+    fn equip_member(&mut self, i: usize) -> Result<(), Error> {
+        let spare = self.first_slot + self.size() as u64 - 1;
+        let behind = if i == 0 { None } else {
+            Some(self.slots.take(i * SLOTS as usize, spare + 1)?)
+        };
+        let some = self.slots.take(SLOTS as usize, spare)?;
+        let result = self.threads.get(i).equip(some);
+        self.slots.put_back(some)?;
+        if let Some(behind) = behind {
+            self.slots.put_back(behind)?;
+        }
+        result
+    }
+
+    /// Give everything back: the memory in one piece again.
+    pub fn dissolve(self) -> Result<Memory, Error> {
+        for i in 0..self.size() {
+            page_call(8, self.stack_of(i).slot, 0, 0)?;
+        }
+        let mut all = self.stack_of(self.size() - 1);
+        for i in (0..self.size() - 1).rev() {
+            all = self.stack_of(i).merge(all)?;
+        }
+        Ok(all)
     }
 }

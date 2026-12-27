@@ -67,6 +67,9 @@ pub struct Regs {
 //     STRIP      undoes that. Nothing may be mapped any more
 //     START      at address x1, with x2 in its x0, and priority x3, which cannot
 //                be higher than ours
+//     JOIN       lets it into our address space, or, with x8, into that of another thread
+//                that we control. It may not have any slots yet. If x8 names the thread
+//                itself, then it goes back to its own address space
 //     STOP       fails with WOULD_BLOCK while another core still runs it
 //     EXIT       ends the current thread
 //     ANSWER     is TRY_SEND, and then RECEIVE with x3 for x0, exactly as if the program
@@ -101,6 +104,8 @@ pub const CLOSE: u64 = 22;   // undo that
 pub const EQUIP: u64 = 23;   // give a thread slots for capabilities
 pub const UNEQUIP: u64 = 24; // take them back
 pub const ANSWER: u64 = 25;  // reply to a client, and wait for the next request
+
+pub const JOIN: u64 = 26;    // let a thread into an address space
 
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
@@ -148,6 +153,7 @@ pub enum Request {
     Close { slot: u64 },
     Equip { thread: u64, slot: u64 },
     Unequip { thread: u64 },
+    Join { thread: u64, target: Option<u64> },
     Unknown,
 }
 
@@ -221,6 +227,7 @@ pub open spec fn request(r: Regs) -> Request {
     else if r.x[7] == CLOSE { Request::Close { slot } }
     else if r.x[7] == EQUIP { Request::Equip { thread: slot, slot: msg } }
     else if r.x[7] == UNEQUIP { Request::Unequip { thread: slot } }
+    else if r.x[7] == JOIN { Request::Join { thread: slot, target: target(r) } }
     else { Request::Unknown }
 }
 
@@ -345,6 +352,7 @@ impl Context {
         else if self.x[7] == CLOSE { Request::Close { slot } }
         else if self.x[7] == EQUIP { Request::Equip { thread: slot, slot: msg } }
         else if self.x[7] == UNEQUIP { Request::Unequip { thread: slot } }
+        else if self.x[7] == JOIN { Request::Join { thread: slot, target } }
         else { Request::Unknown }
     }
 

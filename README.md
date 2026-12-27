@@ -73,6 +73,12 @@ A program can map up to 128 TB, with pages of 4 KB, 2 MB and 1 GB.
 `theorem_code_is_constant` says that nobody can
 change a page while it can be executed.
 
+A program can also have several threads in one address space. Whoever controls a thread
+can let it into their own, and then it sees all memory there. In the policy, threads that
+may ever be together like that form a *group*. Threads of different groups stay apart in
+every run. `Team` in the library is the safe way to use this: Rust checks that no two
+threads get in each other's way.
+
 Devices follow the same rules. The disk accesses memory through an IOMMU, a page table for
 devices, and for the kernel this is the address space of a thread that never runs. Its
 driver, `user/src/bin/disk.rs`, is an ordinary program: it can only let the disk use memory

@@ -61,8 +61,8 @@ cp target/disk.img "$disk"
 } | DISK="$disk" KEEP=1 tests/limit 60 ./boot.sh "$@" >"$log" 2>&1
 output=$(<"$log")
 answers=$(sed -n 's/.*its square is \([0-9]*\).*/\1/p' <<<"$output")
-[ "$(grep -cE 'destroyed 1000 programs|crashed, and I noticed|stopped 100 programs|found 3001134 primes|answered 100 times|only access what I lend it' \
-    <<<"$output")" = 6 ] || answers="no children"
+[ "$(grep -cE 'destroyed 1000 programs|crashed, and I noticed|stopped 100 programs|found 3001134 primes|answered 100 times|only access what I lend it|a team of 8 threads .* found 33860 primes' \
+    <<<"$output")" = 7 ] || answers="no children"
 # The sender prints twice using a page that the console server lends to it.
 grep -q 'numbers came through the queue, all in order' <<<"$output" || answers="no queue"
 for line in 'Welcome! This text is a file on the disk.' 'there is no such file' \
