@@ -24,7 +24,9 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
     MEMORY=4G ./bench.sh    # and next to 8000
     CORES=8 ./scale.sh      # measure how much several cores get done together
 
-After booting, you can type numbers at a small shell. Ctrl-D ends the session;
+After booting, there is a small shell. It squares numbers, and knows the commands `list`,
+`show` and `run`, for what is on the disk: try `run programs/hello`. The disk is made from
+the folder `disk/`, so you can put files there. Ctrl-D ends the session;
 Ctrl-A followed by X stops QEMU at any time.
 
 ## What is verified
@@ -82,6 +84,9 @@ like any other. But they are never code or page tables.
 Its theorems say that every item arrives, in order, and that neither side sleeps
 through a wake-up, if both use this library. If one side does not, the other may
 receive nonsense, but it never goes out of bounds.
+
+`fat/` reads disks with the FAT32 file system. It is tested, but not verified, and it need
+not be trusted either: only the file server uses it, which is an ordinary program.
 
 Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `cores.rs`, `mmu.rs`, `iommu.rs`, `pci.rs`,
 `device_tree.rs`, `image.rs`, `log.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.

@@ -19,6 +19,11 @@ pids+=($!)
     && echo "queue test with real threads: passed" \
     || { cat target/queue_test.log; exit 1; }; } &
 pids+=($!)
+{ (cd ../fat && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
+    cargo test -q --release) >target/fat_test.log 2>&1 \
+    && echo "FAT32 test with a disk from macOS: passed" \
+    || { cat target/fat_test.log; exit 1; }; } &
+pids+=($!)
 status=0
 for p in "${pids[@]}"; do wait "$p" || status=1; done
 exit $status

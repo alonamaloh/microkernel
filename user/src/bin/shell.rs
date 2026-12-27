@@ -1,76 +1,226 @@
-//! The shell: reads a number and prints its square.
+//! The shell. It squares numbers, shows files from the disk, and runs programs from there.
 #![no_std]
 #![no_main]
 
-use user::{exit, print, println, stop, Receiver, Sender};
+use user::{exit, print, println, stop, FileError, Files, Gift, Memory, Receiver, Sender, Slots};
+use user::{Threads, LAST_WORDS, NEWS, PAGE_SIZE, SEND, SLOTS};
 
+// Our slots:
+const CONSOLE: u64 = 0;
+/// Keys arrive here, and the news that a program has ended.
 const KEYS: Receiver = Receiver(1);
 const SQUARE: Sender = Sender(2);
 const SQUARE_REPLY: Receiver = Receiver(3);
+const FILE_SERVER: Sender = Sender(4);
+const FILE_REPLY: Receiver = Receiver(5);
+/// For the programs that we start, one at a time.
+const THREADS: Threads = Threads { slot: 6, count: 1 };
+const THEIR_SLOTS: Slots = Slots { slot: 7, count: SLOTS as usize };
+const MEMORY: Memory = Memory { slot: 8, pages: 0x2000, first: 0 };
+const FILE_BUFFER: u64 = 9;
+const IMAGE: u64 = 10;
+const EMPTY_SLOTS: [u64; 9] = [16, 17, 18, 19, 20, 21, 22, 23, 24];
 
+// Where we map things, as page numbers.
+const FILE_BUFFER_AT: usize = 0;
+const IMAGE_AT: usize = 0x1_0000;
+const LOADING_AT: usize = 0x2_0000;
+
+const CTRL_C: u8 = 3;
 const CTRL_D: u8 = 4;
 const BACKSPACE: u8 = 8;
 const DELETE: u8 = 127; // what a Mac sends for backspace
 
-const MAX_DIGITS: u32 = 9; // so that the square fits in 64 bits
+const MAX_DIGITS: usize = 9; // so that the square fits in 64 bits
 
-fn read_key() -> u8 {
+/// The next key, unless some news arrives.
+fn read_key() -> Option<u8> {
     match KEYS.receive() {
-        Ok(message) => message.value as u8,
+        Ok(message) if message.badge == NEWS => None,
+        Ok(message) => Some(message.value as u8),
         Err(_) => stop(),
     }
 }
 
-enum Line {
-    Empty,
-    Number(u64),
-    EndOfInput,
+struct Line {
+    bytes: [u8; 100],
+    length: usize,
 }
 
-/// Read a line whose first key is `key`. Keys that mean nothing are ignored.
-fn read_line(mut key: u8) -> Line {
-    let mut number = 0;
-    let mut digits = 0;
+impl Line {
+    fn text(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.length]).unwrap_or("")
+    }
+
+    fn is_number(&self) -> bool {
+        self.length > 0 && self.bytes[..self.length].iter().all(u8::is_ascii_digit)
+    }
+}
+
+/// Read a line, or `None` at the end of the input. Keys that mean nothing are ignored.
+fn read_line() -> Option<Line> {
+    let mut line = Line { bytes: [0; 100], length: 0 };
     loop {
+        let Some(key) = read_key() else { continue };
         match key {
-            CTRL_D => return Line::EndOfInput,
+            CTRL_D => return None,
+            CTRL_C => {
+                println!();
+                line.length = 0;
+                return Some(line);
+            }
             b'\r' => {
                 println!();
-                return if digits == 0 { Line::Empty } else { Line::Number(number) };
+                return Some(line);
             }
-            BACKSPACE | DELETE if digits > 0 => {
-                number /= 10;
-                digits -= 1;
+            BACKSPACE | DELETE if line.length > 0 => {
+                line.length -= 1;
                 print!("\x08 \x08"); // back, overwrite, back
             }
-            b'0'..=b'9' if digits < MAX_DIGITS => {
-                number = number * 10 + (key - b'0') as u64;
-                digits += 1;
+            b'0'..=b'9' if line.is_number() && line.length == MAX_DIGITS => {}
+            b' '..=b'~' if line.length < line.bytes.len() => {
+                line.bytes[line.length] = key;
+                line.length += 1;
                 print!("{}", key as char);
             }
             _ => {}
         }
-        key = read_key();
     }
+}
+
+fn list(files: &mut Files, path: &str) -> Result<(), FileError> {
+    files.list(path, |name, size| match size {
+        // macOS puts many files there that say things about others.
+        _ if name.starts_with('.') => {}
+        Some(size) => println!("{size:>10}  {name}"),
+        None => println!("            {name}/"),
+    })
+}
+
+fn show(files: &mut Files, path: &str) -> Result<(), FileError> {
+    let mut buffer = [0; 512];
+    let mut at = 0;
+    loop {
+        let n = files.read(path, at, &mut buffer)?;
+        for part in buffer[..n].utf8_chunks() {
+            print!("{}{}", part.valid(), if part.invalid().is_empty() { "" } else { "?" });
+        }
+        at += n;
+        if n < buffer.len() {
+            return Ok(());
+        }
+    }
+}
+
+/// Load a program, and wait until it ends.
+fn run(files: &mut Files, path: &str) -> Result<(), FileError> {
+    let Some(size) = files.size(path)? else { return Err(FileError::WrongKind) };
+    let pages = size.div_ceil(PAGE_SIZE);
+    if pages == 0 || pages > MEMORY.pages / 2 {
+        println!("this cannot be a program");
+        return Ok(());
+    }
+    let (image, rest) = MEMORY.split(pages, IMAGE).unwrap();
+    let thread = THREADS.get(0);
+    let mut loaded = None;
+    let mut result = Ok(());
+    {
+        let mut view = image.write(image.good_place(IMAGE_AT)).unwrap();
+        match files.read(path, 0, &mut view[..size]) {
+            Err(e) => result = Err(e),
+            Ok(n) if n < size || !is_program(&view[..size]) => println!("this is not a program"),
+            Ok(_) => {
+                thread.equip(THEIR_SLOTS).unwrap();
+                thread.give(Gift { slot: CONSOLE, rights: SEND }, 0).unwrap();
+                thread.give(Gift { slot: KEYS.0, rights: SEND }, LAST_WORDS).unwrap();
+                match thread.load(&view[..size], rest, &EMPTY_SLOTS, LOADING_AT, 0, 1) {
+                    Ok(l) => loaded = Some(l),
+                    Err(e) => println!("cannot load it: {e:?}"),
+                }
+            }
+        }
+    }
+    if let Some(l) = loaded {
+        loop {
+            match read_key() {
+                None => break, // it has ended
+                Some(CTRL_C) => {
+                    thread.stop().unwrap();
+                    println!("\nstopped");
+                    break;
+                }
+                Some(_) => {} // it cannot read keys yet
+            }
+        }
+        thread.clean_up(l).unwrap();
+    }
+    image.merge(rest).unwrap();
+    result
+}
+
+/// Does this look like something that `Thread::load` understands? All our programs start
+/// like that: see child.ld.
+fn is_program(image: &[u8]) -> bool {
+    let word = |i: usize| {
+        image.get(8 * i..8 * i + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
+    };
+    const START: u64 = 0x4000_0000;
+    let [entry, text, rodata, data, bottom, top, file] = [0, 1, 2, 3, 4, 5, 6].map(word);
+    let limit = START + (MEMORY.pages / 2 * PAGE_SIZE) as u64;
+    let page = PAGE_SIZE as u64;
+    START <= entry && entry < text && text <= rodata && rodata <= data && data < bottom
+        && bottom < top && top < limit && START <= file && file <= data
+        && [text, rodata, data, bottom, top].iter().all(|a| a % page == 0)
+        && image.len() as u64 <= data - START
+}
+
+fn help() {
+    println!("a number        shows its square");
+    println!("list [folder]   shows what is on the disk");
+    println!("show FILE       shows a text");
+    println!("run FILE        runs a program. Ctrl-C stops it");
 }
 
 #[no_mangle]
 extern "C" fn main() -> ! {
-    // The busy program sends us a 0 when it is done. An impatient user may
-    // type something first.
-    let mut first_key = read_key();
-    println!("Type a number and press Enter to get its square. Ctrl-D ends.");
+    // The busy program sends us a 0 when it is done, so that its output comes first.
+    while read_key() != Some(0) {}
+    println!("Type a number and press Enter to get its square, or help. Ctrl-D ends.");
+    let mut files = None;
     loop {
         print!("> ");
-        match read_line(first_key) {
-            Line::Empty => {}
-            Line::Number(n) => match SQUARE.call(n, SQUARE_REPLY) {
+        let Some(line) = read_line() else { break };
+        let text = line.text().trim();
+        let (command, argument) = text.split_once(' ').unwrap_or((text, ""));
+        let argument = argument.trim();
+        if line.is_number() {
+            let n = text.parse().unwrap_or(0);
+            match SQUARE.call(n, SQUARE_REPLY) {
                 Ok(square) => println!("its square is {square}"),
                 Err(e) => println!("the square server did not answer: {e:?}"),
-            },
-            Line::EndOfInput => break,
+            }
+            continue;
         }
-        first_key = 0;
+        let what: fn(&mut Files, &str) -> Result<(), FileError> = match command {
+            "" => continue,
+            "list" => list,
+            "show" if argument != "" => show,
+            "run" if argument != "" => run,
+            _ => {
+                help();
+                continue;
+            }
+        };
+        if files.is_none() {
+            files = Files::connect(FILE_SERVER, FILE_REPLY, FILE_BUFFER, FILE_BUFFER_AT).ok();
+        }
+        let result = match &mut files {
+            Some(files) => what(files, argument),
+            None => Err(FileError::NoServer),
+        };
+        if let Err(e) = result {
+            println!("{e}");
+        }
     }
     println!("\ngoodbye");
     exit()

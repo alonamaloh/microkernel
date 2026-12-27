@@ -1,0 +1,11 @@
+# Reads disks with the FAT32 file system, which Macs, Windows and cameras can write.
+[package]
+name = "fat"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+[profile.release]
+strip = false
+overflow-checks = true  # for the tests: users of this library decide for themselves

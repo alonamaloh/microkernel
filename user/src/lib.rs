@@ -4,7 +4,7 @@
 
 use core::arch::{asm, global_asm};
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use core::sync::atomic::{AtomicU64, Ordering::{Relaxed, SeqCst}};
 
 const _: (&[u8], &[u8]) = // rebuild when they change
     (include_bytes!("../user.ld"), include_bytes!("../child.ld"));
@@ -189,11 +189,19 @@ impl Receiver {
     /// faster than two calls. If the client is not waiting for the reply, it loses it: so no
     /// client can make us wait.
     pub fn answer(self, client: Sender, value: u64, into: Sender) -> Result<Message, Error> {
+        self.answer_with(client, value, None, into)
+    }
+
+    /// The same, and pass on a capability to the client.
+    pub fn answer_with(self, client: Sender, value: u64, with: Option<Gift>, into: Sender)
+        -> Result<Message, Error>
+    {
+        let (pass, rights) = with.map_or((0, 0), |g| (g.slot + 1, g.rights));
         let (done, result, received, badge, gift): (u64, u64, u64, u64, u64);
         unsafe {
             asm!("svc #0", inout("x7") 25u64 => done, inout("x0") client.0 => result,
                  inout("x1") value => received, out("x2") badge, in("x3") self.0,
-                 inout("x4") 0u64 => gift, in("x5") 0u64, in("x6") into.0 + 1,
+                 inout("x4") pass => gift, in("x5") rights, in("x6") into.0 + 1,
                  options(nostack));
         }
         if done != 3 {
@@ -316,7 +324,7 @@ impl Memory {
     }
 }
 
-/// A live page: it can change while we look at it, so all we get is atomics. If
+/// Live memory: it can change while we look at it, so all we get is atomics. If
 /// we can only read it, then storing something is a fault.
 pub struct LiveView(Memory, usize);
 
@@ -327,9 +335,9 @@ impl Memory {
 }
 
 impl core::ops::Deref for LiveView {
-    type Target = [AtomicU64; PAGE_SIZE / 8];
+    type Target = [AtomicU64];
     fn deref(&self) -> &Self::Target {
-        unsafe { &*(self.1 as *const _) }
+        unsafe { core::slice::from_raw_parts(self.1 as *const _, self.0.pages * PAGE_SIZE / 8) }
     }
 }
 impl Drop for LiveView {
@@ -982,5 +990,246 @@ pub mod serial_port {
 
     pub fn write(register: usize, value: u32) {
         unsafe { asm!("str {v:w}, [{a}]", v = in(reg) value, a = in(reg) ADDRESS + register) };
+    }
+}
+
+/// The disk, for the one program that may use it as a whole: the file server.
+///
+/// There are two buffers, which the disk and the client see at the same time: the disk
+/// writes into one and reads from the other. So nothing has to be copied in between.
+pub struct Disk {
+    driver: Sender,
+    reply: Receiver,
+    pub sectors: u64,
+    input: LiveView,
+    output: LiveView,
+}
+
+/// What the client asks the driver. The kind is in the upper 4 bits. For transfers, the
+/// next 12 bits say how many sectors, and the others which is the first.
+pub mod disk_request {
+    pub const SIZE: u64 = 0;
+    pub const INPUT_BUFFER: u64 = 1;
+    pub const OUTPUT_BUFFER: u64 = 2;
+    pub const READ: u64 = 3;
+    pub const WRITE: u64 = 4;
+    /// Make sure that everything that was written survives when the power goes off.
+    pub const FLUSH: u64 = 5;
+    /// The answer if something went wrong. Otherwise, it is 0, or the size.
+    pub const FAILED: u64 = u64::MAX;
+}
+
+/// How large each of the two buffers is.
+pub const DISK_BUFFER_PAGES: usize = 64;
+
+impl Disk {
+    /// Meet the driver. We get the buffers in these two slots, and map them at `place` and
+    /// behind.
+    pub fn connect(driver: Sender, reply: Receiver, slots: [u64; 2], place: usize)
+        -> Result<Disk, Error>
+    {
+        let sectors = driver.call(disk_request::SIZE << 60, reply)?;
+        if sectors == disk_request::FAILED {
+            return Err(Error::NoCapability);
+        }
+        let buffer = |i: usize, kind: u64| {
+            driver.call_into(kind << 60, reply, slots[i])?;
+            let memory = Memory { slot: slots[i], pages: DISK_BUFFER_PAGES, first: 0 };
+            memory.live(place + i * DISK_BUFFER_PAGES, i == 1)
+        };
+        let input = buffer(0, disk_request::INPUT_BUFFER)?;
+        let output = buffer(1, disk_request::OUTPUT_BUFFER)?;
+        Ok(Disk { driver, reply, sectors, input, output })
+    }
+
+    fn ask(&self, kind: u64, first: u64, sectors: usize) -> bool {
+        let request = kind << 60 | (sectors as u64) << 48 | first;
+        first < 1 << 48 && self.driver.call(request, self.reply) == Ok(0)
+    }
+
+    const MOST: usize = DISK_BUFFER_PAGES * PAGE_SIZE;
+
+    /// Read whole sectors. Returns whether that worked.
+    pub fn read(&mut self, mut first: u64, buffer: &mut [u8]) -> bool {
+        for part in buffer.chunks_mut(Self::MOST) {
+            let sectors = part.len() / fat::SECTOR;
+            if !self.ask(disk_request::READ, first, sectors) {
+                return false;
+            }
+            for (bytes, word) in part.chunks_mut(8).zip(self.input.iter()) {
+                bytes.copy_from_slice(&word.load(Relaxed).to_le_bytes()[..bytes.len()]);
+            }
+            first += sectors as u64;
+        }
+        true
+    }
+
+    /// Write whole sectors.
+    pub fn write(&mut self, mut first: u64, buffer: &[u8]) -> bool {
+        for part in buffer.chunks(Self::MOST) {
+            for (bytes, word) in part.chunks_exact(8).zip(self.output.iter()) {
+                word.store(u64::from_le_bytes(bytes.try_into().unwrap()), Relaxed);
+            }
+            let sectors = part.len() / fat::SECTOR;
+            if !self.ask(disk_request::WRITE, first, sectors) {
+                return false;
+            }
+            first += sectors as u64;
+        }
+        true
+    }
+
+    pub fn flush(&mut self) -> bool {
+        self.ask(disk_request::FLUSH, 0, 0)
+    }
+}
+
+/// Files on the disk, through the file server.
+///
+/// The server lends us a buffer. We write our request there, and lose access to it when we
+/// call the server. Its answer comes with the buffer, and with what we asked for in it.
+pub struct Files {
+    server: Sender,
+    reply: Receiver,
+    buffer: Memory,
+    place: usize,
+}
+
+/// What a client writes into the buffer, in units of 8 bytes: what it wants, two numbers, the
+/// length of the path, and then the path.
+pub mod file_request {
+    /// Values of the message itself.
+    pub const CONNECT: u64 = 0;
+    pub const REQUEST: u64 = 1;
+
+    /// Is it a directory (1) or not (0)? The buffer has the size then.
+    pub const LOOK: u64 = 0;
+    /// From this offset, at most so many bytes. Answers with how many there were.
+    pub const READ: u64 = 1;
+    /// What is in a directory, from this number on. Answers with how many of them are in the
+    /// buffer. For each, there is the kind, with 1 byte, the length of its name, with 2, a
+    /// spare one, its size, with 4, and its name.
+    pub const LIST: u64 = 2;
+
+    /// Larger answers are errors: this and the numbers in `FileError`.
+    pub const FAILED: u64 = 1 << 63;
+    pub const PATH_AT: usize = 32;
+    pub const LONGEST_PATH: usize = 1024;
+}
+
+pub const FILE_BUFFER_PAGES: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileError {
+    /// The disk failed, or what is on it makes no sense.
+    Disk = 1,
+    NotFound = 2,
+    /// A directory where a file has to be, or the other way round.
+    WrongKind = 3,
+    /// We asked for something that makes no sense.
+    BadRequest = 4,
+    /// There is no file server, or no disk.
+    NoServer = 5,
+}
+
+impl fmt::Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            FileError::Disk => "the disk cannot be read",
+            FileError::NotFound => "there is no such file",
+            FileError::WrongKind => "this is not the right kind of file",
+            FileError::BadRequest => "the file server does not understand this",
+            FileError::NoServer => "there is no disk",
+        })
+    }
+}
+
+impl Files {
+    /// Meet the server. Our buffer will be in this slot, and visible at `place`.
+    pub fn connect(server: Sender, reply: Receiver, slot: u64, place: usize)
+        -> Result<Files, FileError>
+    {
+        let buffer = Memory { slot, pages: FILE_BUFFER_PAGES, first: 0 };
+        match server.call_into(file_request::CONNECT, reply, slot) {
+            Ok(m) if m.value == 0 && m.gift => Ok(Files { server, reply, buffer, place }),
+            _ => Err(FileError::NoServer),
+        }
+    }
+
+    fn ask(&mut self, what: u64, a: u64, b: u64, path: &str) -> Result<u64, FileError> {
+        use file_request::*;
+        if path.len() > LONGEST_PATH {
+            return Err(FileError::NotFound);
+        }
+        {
+            let mut view = self.buffer.write(self.place).map_err(|_| FileError::NoServer)?;
+            for (i, word) in [what, a, b, path.len() as u64].into_iter().enumerate() {
+                view[8 * i..][..8].copy_from_slice(&word.to_le_bytes());
+            }
+            view[PATH_AT..][..path.len()].copy_from_slice(path.as_bytes());
+        }
+        match self.server.call_into(REQUEST, self.reply, self.buffer.slot) {
+            Ok(m) if m.value < FAILED => Ok(m.value),
+            Ok(m) => Err(match m.value - FAILED {
+                2 => FileError::NotFound,
+                3 => FileError::WrongKind,
+                4 => FileError::BadRequest,
+                _ => FileError::Disk,
+            }),
+            Err(_) => Err(FileError::NoServer),
+        }
+    }
+
+    fn view(&self) -> Result<ReadView, FileError> {
+        self.buffer.read(self.place).map_err(|_| FileError::NoServer)
+    }
+
+    /// The size of a file, or `None` for a directory.
+    pub fn size(&mut self, path: &str) -> Result<Option<usize>, FileError> {
+        if self.ask(file_request::LOOK, 0, 0, path)? != 0 {
+            return Ok(None);
+        }
+        Ok(Some(u64::from_le_bytes(self.view()?[..8].try_into().unwrap()) as usize))
+    }
+
+    /// Read from this place in a file on. Returns how much there was, which is less than the
+    /// buffer has room for only at the end of the file.
+    pub fn read(&mut self, path: &str, offset: usize, buffer: &mut [u8]) -> Result<usize, FileError> {
+        let mut done = 0;
+        for part in buffer.chunks_mut(FILE_BUFFER_PAGES * PAGE_SIZE) {
+            let wanted = part.len();
+            let n = self.ask(file_request::READ, (offset + done) as u64, wanted as u64, path)?;
+            let n = (n as usize).min(wanted);
+            part[..n].copy_from_slice(&self.view()?[..n]);
+            done += n;
+            if n < wanted {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Call `f` with everything in a directory: its name, and its size, or `None` if it is a
+    /// directory too.
+    pub fn list(&mut self, path: &str, mut f: impl FnMut(&str, Option<usize>)) -> Result<(), FileError> {
+        let mut number = 0;
+        loop {
+            let n = self.ask(file_request::LIST, number, 0, path)?;
+            if n == 0 {
+                return Ok(());
+            }
+            let view = self.view()?;
+            let mut rest = &view[..];
+            for _ in 0..n {
+                let ([is_directory, length_low, length_high, _, a, b, c, d], after) =
+                    rest.split_first_chunk().ok_or(FileError::Disk)?;
+                let length = u16::from_le_bytes([*length_low, *length_high]) as usize;
+                let (name, after) = after.split_at_checked(length).ok_or(FileError::Disk)?;
+                let size = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+                f(core::str::from_utf8(name).unwrap_or("?"), (*is_directory == 0).then_some(size));
+                rest = after;
+            }
+            number += n;
+        }
     }
 }

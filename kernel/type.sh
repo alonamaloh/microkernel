@@ -15,19 +15,30 @@ for ((i = 1; i <= 200; i++)); do
 done
 
 log=$(mktemp)
+wait_for() { # until this has been printed, but not for ever
+    for ((i = 0; i < 300; i++)); do
+        grep -q "$1" "$log" && return
+        sleep 0.1
+    done
+}
 trap 'rm -f "$log"' EXIT
 {
     # Wait for the shell, so that the other programs are done printing.
-    for ((i = 0; i < 200; i++)); do
-        grep -q 'Ctrl-D ends' "$log" && break
-        sleep 0.1
-    done
+    wait_for 'Ctrl-D ends'
     # First slowly, like a person: every key needs its own interrupt.
     for key in 3 1 $'\r' 4 2 $'\r'; do
         printf '%s' "$key"
         sleep 0.1
     done
-    printf '%s\004' "$typed"
+    printf '%s' "$typed"
+    # Then files and programs. While one runs, the shell only understands Ctrl-C.
+    wait_for 'square is 54760000$'
+    printf 'show welcome.txt\rshow programs/none\rrun welcome.txt\rrun programs/hello\r'
+    wait_for 'was loaded from the disk'
+    sleep 0.3
+    printf 'run programs/primes\r'
+    wait_for 'prime number 1000 is 7919'
+    printf '\003list programs\r\004'
 } | tests/limit 60 ./boot.sh "$@" >"$log" 2>&1
 output=$(<"$log")
 answers=$(sed -n 's/.*its square is \([0-9]*\).*/\1/p' <<<"$output")
@@ -35,6 +46,11 @@ answers=$(sed -n 's/.*its square is \([0-9]*\).*/\1/p' <<<"$output")
     <<<"$output")" = 6 ] || answers="no children"
 # The sender prints twice using a page that the console server lends to it.
 grep -q 'numbers came through the queue, all in order' <<<"$output" || answers="no queue"
+for line in 'Welcome! This text is a file on the disk.' 'there is no such file' \
+    'this is not a program' 'hello from a program that was loaded from the disk' 'stopped' \
+    ' *[0-9]*  hello'; do
+    grep -q "^\[3\] $line\$" <<<"$output" || answers="no line: $line"
+done
 pages=$(grep -c '^\[1\] .* page' <<<"$output")
 if [ "$answers" = "${expected%$'\n'}" ] && [ "$pages" = 2 ] && grep -q 'powering off' <<<"$output"
 then echo "typing test: passed"

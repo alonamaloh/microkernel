@@ -62,8 +62,17 @@ const TO_PARENT: usize = 11;
 
 const DISK_INTERRUPT: usize = 12; // the disk has done something
 
+#[cfg(not(feature = "hostile"))]
+const TO_DISK: usize = 13;
+#[cfg(not(feature = "hostile"))]
+const REPLY_TO_FILES: usize = 14;
+#[cfg(not(feature = "hostile"))]
+const TO_FILES: usize = 15;
+#[cfg(not(feature = "hostile"))]
+const FILES_TO_SHELL: usize = 16;
+
 /// The others are spare.
-const USED_ENDPOINTS: usize = 13;
+const USED_ENDPOINTS: usize = 17;
 
 const DEVICES: &[usize] = &[KEYBOARD, DISK_INTERRUPT];
 /// Which interrupts these are, or 0 if there is no such device.
@@ -102,10 +111,10 @@ const fn memory(address: u64, pages: u64, live: bool) -> Option<Cap> {
     let object = Object::Memory { frame: address, pages, live };
     Some(Cap { object, send: true, receive: true, grant: true, own: true, ..NOTHING })
 }
-/// All the memory that nobody else uses. The last part is for the disk driver.
+/// All the memory that nobody else uses. The last part is for others: see `PAGES`.
 #[cfg(not(feature = "hostile"))]
 fn free_memory(free: Free) -> Option<Cap> {
-    memory(free.start, (free.end - free.start) / 4096 - DISK_PAGES, false)
+    memory(free.start, (free.end - free.start) / 4096 - PAGES.iter().sum::<u64>(), false)
 }
 /// Control over so many threads, which have no program at boot.
 const fn spare_threads(first: usize, count: usize) -> Option<Cap> {
@@ -148,7 +157,7 @@ const fn spare_slots(first: usize, count: usize) -> Option<Cap> {
 /// The programs that are there at boot get the first slots. The last one, which can start
 /// others, may get many.
 const fn used_slots(total_slots: usize) -> usize {
-    (PROGRAMS - 1) * BOOT_SLOTS
+    (PROGRAMS - 1) * PROGRAM_SLOTS
         + if cfg!(feature = "hostile") { BOOT_SLOTS } else { total_slots / 4 }
 }
 
@@ -165,13 +174,22 @@ struct Program {
 
 /// Every user program. Servers run ahead of their clients, so that they answer
 /// at once. The busy program gets whatever time is left.
-const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 10 };
+const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 11 };
 /// The disk has an address space like a thread, but no program will ever run there. The
 /// other threads come behind.
 const DISK_SPACE: usize = PROGRAMS;
-/// How much memory the disk driver owns.
+/// How many slots the programs have that are there at boot, except for the last one.
+const PROGRAM_SLOTS: usize = if cfg!(feature = "hostile") { BOOT_SLOTS } else { 2 * BOOT_SLOTS };
+/// How many pages some of them own, at the end of memory: the disk driver, its two buffers,
+/// the file server, and the shell, which needs them for the programs that it starts.
 #[cfg(not(feature = "hostile"))]
-const DISK_PAGES: u64 = 64;
+const PAGES: [u64; 5] = [64, 64, 64, 128, 0x2000];
+/// Where these parts begin.
+#[cfg(not(feature = "hostile"))]
+fn part(free: Free, which: usize, live: bool) -> Option<Cap> {
+    let behind: u64 = PAGES[which..].iter().sum();
+    memory(free.end - behind * 4096, PAGES[which], live)
+}
 #[allow(unused_variables)]
 fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAMS] {
     let hostile = cfg!(feature = "hostile");
@@ -192,7 +210,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
                 page(free_page!(), false),
                 kernel_log(),
             ]),
-            slots: BOOT_SLOTS,
+            slots: PROGRAM_SLOTS,
             priority: 3,
         },
         Program { // keyboard driver
@@ -205,7 +223,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
                 if hostile { None } else { send(INPUT, 1) },
                 receive(NEVER),
             ]),
-            slots: BOOT_SLOTS,
+            slots: PROGRAM_SLOTS,
             priority: 3,
         },
         Program { // square server
@@ -217,7 +235,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
             disk: false,
             // Clients say where to send the reply. That goes into slot 1.
             caps: slots([receive(TO_SQUARE)]),
-            slots: BOOT_SLOTS,
+            slots: PROGRAM_SLOTS,
             priority: 2,
         },
         Program { // shell
@@ -225,12 +243,23 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
             serial_port: false,
             disk: false,
             caps: slots([
-                send(TO_CONSOLE, 3),
-                receive(INPUT),
+                // It passes this on to the programs that it starts.
+                Some(Cap { grant: true, ..send(TO_CONSOLE, 3).unwrap() }),
+                reply(INPUT),
                 send(TO_SQUARE, 2),
                 reply(REPLY_TO_SHELL),
+                #[cfg(not(feature = "hostile"))]
+                send(TO_FILES, 1),
+                #[cfg(not(feature = "hostile"))]
+                reply(FILES_TO_SHELL),
+                #[cfg(not(feature = "hostile"))]
+                spare_threads(DISK_SPACE + 1, 1),
+                #[cfg(not(feature = "hostile"))]
+                spare_slots(used_slots(total_slots) + BOOT_SLOTS, BOOT_SLOTS),
+                #[cfg(not(feature = "hostile"))]
+                part(free, 4, false),
             ]),
-            slots: BOOT_SLOTS,
+            slots: PROGRAM_SLOTS,
             priority: 2,
         },
         Program { // sender, or a hostile program in its place
@@ -269,7 +298,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
                 #[cfg(feature = "hostile")]
                 spare_slots(used_slots(total_slots), 20),
             ]),
-            slots: BOOT_SLOTS,
+            slots: PROGRAM_SLOTS,
             priority: 1,
         },
         Program { // busy
@@ -280,7 +309,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
             caps: if hostile { slots([]) } else {
                 slots([send(TO_CONSOLE, 2), send(INPUT, 2), receive(NEVER)])
             },
-            slots: BOOT_SLOTS,
+            slots: PROGRAM_SLOTS,
             priority: 0,
         },
         #[cfg(not(feature = "hostile"))]
@@ -289,7 +318,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
             serial_port: false,
             disk: false,
             caps: slots([None, send(TO_CONSUMER, 1), reply(TO_PRODUCER)]),
-            slots: BOOT_SLOTS,
+            slots: PROGRAM_SLOTS,
             priority: 1,
         },
         #[cfg(not(feature = "hostile"))]
@@ -304,7 +333,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
                 page(free_page!(), true),
                 page(free_page!(), true),
             ]),
-            slots: BOOT_SLOTS,
+            slots: PROGRAM_SLOTS,
             priority: 1,
         },
         #[cfg(not(feature = "hostile"))]
@@ -320,11 +349,11 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
             caps: slots([
                 send(TO_CONSOLE, 4),
                 reply(TO_PARENT),
-                spare_threads(DISK_SPACE + 1, threads - DISK_SPACE - 1),
+                spare_threads(DISK_SPACE + 2, threads - DISK_SPACE - 2),
                 free_memory(free),
                 spare_endpoints(USED_ENDPOINTS, threads - USED_ENDPOINTS),
-                spare_slots(used_slots(total_slots) + BOOT_SLOTS,
-                    total_slots - used_slots(total_slots) - BOOT_SLOTS),
+                spare_slots(used_slots(total_slots) + 2 * BOOT_SLOTS,
+                    total_slots - used_slots(total_slots) - 2 * BOOT_SLOTS),
             ]),
             slots: total_slots / 4,
             priority: 1,
@@ -338,15 +367,33 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
                 send(TO_CONSOLE, 5),
                 spare_threads(DISK_SPACE, 1),
                 spare_slots(used_slots(total_slots), BOOT_SLOTS),
-                memory(free.end - DISK_PAGES * 4096, DISK_PAGES, false),
+                part(free, 0, false),
                 page(free_page!(), true),
                 page(free_page!(), true),
                 // The registers of the disk.
                 pci::disk_registers()
                     .and_then(|(start, end)| memory(start, (end - start) / 4096, true)),
                 receive(DISK_INTERRUPT),
+                receive(TO_DISK),
+                part(free, 1, true),
+                part(free, 2, true),
             ]),
-            slots: BOOT_SLOTS,
+            slots: PROGRAM_SLOTS,
+            priority: 1,
+        },
+        #[cfg(not(feature = "hostile"))]
+        Program { // file server
+            image: image!("files"),
+            serial_port: false,
+            disk: false,
+            caps: slots([
+                send(TO_CONSOLE, 5),
+                receive(TO_FILES),
+                send(TO_DISK, 1),
+                reply(REPLY_TO_FILES),
+                part(free, 3, false),
+            ]),
+            slots: PROGRAM_SLOTS,
             priority: 1,
         },
         #[cfg(feature = "hostile")]
@@ -355,7 +402,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
             serial_port: false,
             disk: false,
             caps: slots([receive(TO_VICTIM)]),
-            slots: BOOT_SLOTS,
+            slots: PROGRAM_SLOTS,
             priority: 1,
         },
     ]

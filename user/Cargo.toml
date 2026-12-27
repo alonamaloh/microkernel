@@ -6,6 +6,7 @@ edition = "2021"
 
 [dependencies]
 queue = { path = "../queue" }
+fat = { path = "../fat" }
 
 [profile.release]
 panic = "abort"

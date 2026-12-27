@@ -1,0 +1,146 @@
+//! The file server: the only client of the disk driver. It reads files from a disk with the
+//! FAT32 file system for all other programs: see `Files` in the library.
+//!
+//! Each client has a buffer, which belongs to us. We take it back before we look at a request.
+//! So no client can change it, or make it go away, while we use it.
+#![no_std]
+#![no_main]
+
+use fat::{Entry, Error, Sectors, Volume};
+use user::file_request::*;
+use user::{println, stop, Disk, FileError, Memory, Receiver, Sender, FILE_BUFFER_PAGES};
+
+// Our slots:
+const CLIENTS: Receiver = Receiver(1);
+const DRIVER: Sender = Sender(2);
+const DRIVER_REPLY: Receiver = Receiver(3);
+const MEMORY: u64 = 4;
+const DISK_BUFFERS: [u64; 2] = [5, 6];
+const CLIENT: Sender = Sender(7);
+/// From here on, a buffer for each client. Badges count from 1. (Slot 15 is special: see
+/// `LAST_WORDS`.)
+const FIRST_BUFFER: u64 = 16;
+const MAX_CLIENTS: usize = 7;
+
+struct TheDisk(Disk);
+
+impl Sectors for TheDisk {
+    fn read(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), Error> {
+        if self.0.read(first, buffer) { Ok(()) } else { Err(Error::Disk) }
+    }
+}
+
+/// The file that a client used last, since it usually goes on with the same.
+#[derive(Clone, Copy)]
+struct Last {
+    path: [u8; LONGEST_PATH],
+    length: usize,
+    entry: Option<Entry>,
+}
+
+fn number(e: Error) -> u64 {
+    FAILED + match e {
+        Error::Disk | Error::WrongFormat | Error::Damaged => FileError::Disk,
+        Error::NotFound => FileError::NotFound,
+        Error::WrongKind => FileError::WrongKind,
+    } as u64
+}
+
+/// Do what the request in this buffer says, and leave there what the client wants to know.
+fn handle(volume: &mut Volume<TheDisk>, last: &mut Last, buffer: &mut [u8]) -> Result<u64, Error> {
+    const BAD: Result<u64, Error> = Ok(FAILED + FileError::BadRequest as u64);
+    let word = |i: usize| u64::from_le_bytes(buffer[8 * i..][..8].try_into().unwrap());
+    let (what, a, b, length) = (word(0), word(1), word(2), word(3) as usize);
+    if length > LONGEST_PATH {
+        return BAD;
+    }
+    let path = &buffer[PATH_AT..][..length];
+    let entry = match last.entry {
+        Some(entry) if last.path[..last.length] == *path => entry,
+        _ => {
+            let Ok(text) = core::str::from_utf8(path) else { return BAD };
+            let entry = volume.find(text)?;
+            last.path[..length].copy_from_slice(path);
+            last.length = length;
+            last.entry = Some(entry);
+            entry
+        }
+    };
+    match what {
+        LOOK => {
+            buffer[..8].copy_from_slice(&(entry.size as u64).to_le_bytes());
+            Ok(entry.is_directory as u64)
+        }
+        READ => {
+            let wanted = b.min(buffer.len() as u64) as usize;
+            // Files are smaller than 4 GB.
+            let offset = a.min(u32::MAX as u64) as u32;
+            volume.read(entry, offset, &mut buffer[..wanted]).map(|n| n as u64)
+        }
+        LIST => {
+            let (mut index, mut count, mut used) = (0, 0, 0);
+            volume.list(entry, |name, e| {
+                index += 1;
+                if index <= a {
+                    return true;
+                }
+                let name = name.as_str().as_bytes();
+                let Some(place) = buffer[used..].get_mut(..8 + name.len()) else { return false };
+                place[0] = e.is_directory as u8;
+                place[1..3].copy_from_slice(&(name.len() as u16).to_le_bytes());
+                place[3] = 0;
+                place[4..8].copy_from_slice(&e.size.to_le_bytes());
+                place[8..].copy_from_slice(name);
+                used += place.len();
+                count += 1;
+                true
+            })?;
+            Ok(count)
+        }
+        _ => BAD,
+    }
+}
+
+#[no_mangle]
+extern "C" fn main() -> ! {
+    let mut memory = Memory { slot: MEMORY, pages: 8 * FILE_BUFFER_PAGES, first: 0 };
+    let buffers: [Memory; MAX_CLIENTS] = core::array::from_fn(|i| {
+        let (piece, rest) = memory.split(FILE_BUFFER_PAGES, FIRST_BUFFER + i as u64).unwrap();
+        memory = rest;
+        piece
+    });
+    let mut last = [const { Last { path: [0; LONGEST_PATH], length: 0, entry: None } }; MAX_CLIENTS];
+    let mut volume = match Disk::connect(DRIVER, DRIVER_REPLY, DISK_BUFFERS, 0) {
+        Ok(disk) => Volume::open(TheDisk(disk)),
+        Err(_) => Err(Error::Disk),
+    };
+    if let Err(Error::WrongFormat) = volume {
+        println!("there is no FAT32 file system on the disk");
+    }
+
+    let mut next = CLIENTS.receive_into(CLIENT);
+    loop {
+        let Ok(request) = next else { stop() };
+        let client = (request.badge as usize).wrapping_sub(1);
+        if client >= MAX_CLIENTS || !request.gift {
+            next = CLIENTS.receive_into(CLIENT);
+            continue;
+        }
+        let ours = buffers[client];
+        ours.take_back(true).unwrap();
+        let answer = {
+            let mut view = ours.write(1000).unwrap();
+            if request.value == REQUEST {
+                match &mut volume {
+                    Ok(v) => handle(v, &mut last[client], &mut view).unwrap_or_else(number),
+                    Err(e) => number(*e),
+                }
+            } else {
+                // A new client must not see what an older one left there.
+                view.fill(0);
+                0
+            }
+        };
+        next = CLIENTS.answer_with(CLIENT, answer, Some(ours.lend_to_write()), CLIENT);
+    }
+}
