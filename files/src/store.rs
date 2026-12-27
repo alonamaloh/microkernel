@@ -279,6 +279,14 @@ pub enum Problem {
     Format,
 }
 
+/// What has happened to a block since the last commit. It is either new, or nobody needs it any
+/// more once there is a new root.
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub block: u64,
+    pub is_new: bool,
+}
+
 pub struct Store<D: Device> {
     pub disk: D,
     pub root: Root,
@@ -286,20 +294,145 @@ pub struct Store<D: Device> {
     pub place: u64,
     /// These blocks are in use, or will be free after the next commit.
     pub used: Bits,
-    /// Those that will be free.
-    pub released: Vec<u64>,
+    /// Everything since the last commit. So we can undo it, step by step.
+    pub log: Vec<Event>,
     /// We look for free blocks from here on.
     pub hint: u64,
     pub failed: bool,
     /// What is there after a power failure.
     pub saved: Ghost<Saved>,
-    /// What there is now, for whoever uses this.
-    pub live: Ghost<Map<int, Block>>,
 }
 
 /// What this block has is safe.
 pub open spec fn is_safe(d: Disk, b: int, c: Block) -> bool {
     0 <= b < d.now.len() && d.now[b] == c && d.maybe[b] == set![c]
+}
+
+/// Which blocks belong to somebody after all this?
+pub open spec fn replay(start: Set<int>, log: Seq<Event>) -> Set<int>
+    decreases log.len(),
+{
+    if log.len() == 0 { start } else {
+        let (before, e) = (replay(start, log.drop_last()), log.last());
+        if e.is_new { before.insert(e.block as int) } else { before.remove(e.block as int) }
+    }
+}
+
+pub open spec fn is_released(log: Seq<Event>, b: int) -> bool {
+    exists|i: int| 0 <= i < log.len() && !(#[trigger] log[i]).is_new && log[i].block == b
+}
+
+/// We must not write to these blocks.
+pub open spec fn in_use(start: Set<int>, log: Seq<Event>, b: int) -> bool {
+    b == 0 || b == 1 || start.contains(b) || replay(start, log).contains(b) || is_released(log, b)
+}
+
+/// Only free blocks become new, and only those that belong to somebody can be released.
+pub open spec fn log_ok(start: Set<int>, log: Seq<Event>) -> bool
+    decreases log.len(),
+{
+    log.len() == 0 || log_ok(start, log.drop_last()) && {
+        let (before, e) = (log.drop_last(), log.last());
+        if e.is_new { !in_use(start, before, e.block as int) } else { replay(start, before).contains(e.block as int) }
+    }
+}
+
+proof fn lemma_released_push(log: Seq<Event>, e: Event)
+    ensures forall|b: int| #[trigger] is_released(log.push(e), b) <==> is_released(log, b) || !e.is_new && e.block == b,
+{
+    let new = log.push(e);
+    assert forall|b: int| #[trigger] is_released(new, b) <==> is_released(log, b) || !e.is_new && e.block == b by {
+        if is_released(log, b) {
+            let i = choose|i: int| 0 <= i < log.len() && !(#[trigger] log[i]).is_new && log[i].block == b;
+            assert(new[i] == log[i]);
+        }
+        if !e.is_new && e.block == b { assert(new[log.len() as int] == e); }
+        if is_released(new, b) {
+            let i = choose|i: int| 0 <= i < new.len() && !(#[trigger] new[i]).is_new && new[i].block == b;
+            if i < log.len() { assert(log[i] == new[i]); }
+        }
+    }
+}
+
+/// What has been released belongs to nobody, and it was somebody's or new before.
+proof fn lemma_log(start: Set<int>, log: Seq<Event>)
+    requires log_ok(start, log),
+    ensures
+        forall|b: int| #[trigger] is_released(log, b) ==> !replay(start, log).contains(b),
+        forall|b: int| #[trigger] start.contains(b) ==> replay(start, log).contains(b) || is_released(log, b),
+    decreases log.len(),
+{
+    if log.len() > 0 {
+        let before = log.drop_last();
+        lemma_log(start, before);
+        assert(before.push(log.last()) =~= log);
+        lemma_released_push(before, log.last());
+    }
+}
+
+/// Everything that a longer log has in use, a shorter one that it begins with has too.
+pub proof fn lemma_in_use_grows(start: Set<int>, log: Seq<Event>, n: int, b: int)
+    requires 0 <= n <= log.len(), log_ok(start, log), in_use(start, log.take(n), b),
+    ensures in_use(start, log, b), log_ok(start, log.take(n)),
+    decreases log.len() - n,
+{
+    if n < log.len() {
+        let before = log.drop_last();
+        assert(before.take(n) =~= log.take(n));
+        lemma_in_use_grows(start, before, n, b);
+        assert(before.push(log.last()) =~= log);
+        lemma_released_push(before, log.last());
+    } else {
+        assert(log.take(n) =~= log);
+    }
+}
+
+/// The two places for roots never belong to anybody.
+proof fn lemma_not_a_root(start: Set<int>, log: Seq<Event>, b: int)
+    requires log_ok(start, log), !start.contains(0), !start.contains(1), replay(start, log).contains(b),
+    ensures b != 0, b != 1,
+    decreases log.len(),
+{
+    if log.len() > 0 && replay(start, log.drop_last()).contains(b) { lemma_not_a_root(start, log.drop_last(), b); }
+}
+
+/// Everything that is released was somebody's just before, so nothing is released twice.
+proof fn lemma_released_once(start: Set<int>, log: Seq<Event>)
+    requires log_ok(start, log),
+    ensures
+        forall|j: int, k: int| 0 <= j < k < log.len() && !(#[trigger] log[j]).is_new
+            && !(#[trigger] log[k]).is_new ==> log[j].block != log[k].block,
+        forall|b: int| #[trigger] is_released(log, b) && !start.contains(0) && !start.contains(1) ==> b != 0 && b != 1,
+    decreases log.len(),
+{
+    if log.len() > 0 {
+        let (before, e) = (log.drop_last(), log.last());
+        lemma_released_once(start, before);
+        lemma_log(start, before);
+        assert(before.push(e) =~= log);
+        lemma_released_push(before, e);
+        assert forall|j: int, k: int| 0 <= j < k < log.len() && !(#[trigger] log[j]).is_new
+            && !(#[trigger] log[k]).is_new implies log[j].block != log[k].block
+        by {
+            assert(before[j] == log[j]);
+            if k == before.len() { assert(is_released(before, log[j].block as int)); } else { assert(before[k] == log[k]); }
+        }
+        if !e.is_new && !start.contains(0) && !start.contains(1) { lemma_not_a_root(start, before, e.block as int); }
+    }
+}
+
+proof fn lemma_push(start: Set<int>, log: Seq<Event>, e: Event)
+    requires
+        log_ok(start, log),
+        if e.is_new { !in_use(start, log, e.block as int) } else { replay(start, log).contains(e.block as int) },
+    ensures
+        log_ok(start, log.push(e)),
+        replay(start, log.push(e)) == if e.is_new { replay(start, log).insert(e.block as int) }
+            else { replay(start, log).remove(e.block as int) },
+        forall|b: int| #[trigger] in_use(start, log.push(e), b) <==> in_use(start, log, b) || e.is_new && b == e.block,
+{
+    assert(log.push(e).drop_last() =~= log);
+    lemma_released_push(log, e);
 }
 
 /// The block for a root.
@@ -380,7 +513,84 @@ pub fn format<D: Device>(disk: &mut D, root: Root) -> (r: Result<(), Problem>)
     Ok(())
 }
 
+/// Nothing in here has been lost or changed. (After a failure, nothing changes on the disk any
+/// more, but we may not know what is there.)
+pub open spec fn is_later<D: Device>(new: Store<D>, old: Store<D>) -> bool {
+    &&& new.root == old.root && new.saved == old.saved
+    &&& old.failed ==> new.failed && new.disk.history() == old.disk.history()
+    &&& old.disk.history().len() <= new.disk.history().len()
+    &&& new.disk.history().take(old.disk.history().len() as int) == old.disk.history()
+    &&& !old.failed ==> always_survives(new.disk.history(), old.disk.history().len() as int, old.saved@, old.saved@)
+    &&& !new.failed ==> {
+        &&& old.log@.len() <= new.log@.len() && new.log@.take(old.log@.len() as int) == old.log@
+        &&& new.now().now.len() == old.now().now.len()
+        &&& forall|b: int| #[trigger] old.uses(b) ==> new.now().now[b] == old.now().now[b]
+    }
+}
+
+pub proof fn lemma_later<D: Device>(c: Store<D>, b: Store<D>, a: Store<D>)
+    requires is_later(c, b), is_later(b, a), a.ok(), b.ok(), c.ok(),
+    ensures is_later(c, a),
+{
+    let (ha, hb, hc) = (a.disk.history(), b.disk.history(), c.disk.history());
+    assert(hc.take(ha.len() as int) =~= hb.take(ha.len() as int)) by {
+        assert forall|i: int| 0 <= i < ha.len() implies hc[i] == hb[i] by {
+            assert(hc.take(hb.len() as int)[i] == hb[i]);
+        }
+    }
+    if !a.failed {
+        assert forall|i: int| ha.len() <= i < hc.len() implies survives(#[trigger] hc[i], a.saved@, a.saved@) by {
+            if i < hb.len() { assert(hc.take(hb.len() as int)[i] == hb[i]); }
+        }
+    }
+    if !c.failed {
+        let n = a.log@.len() as int;
+        assert(c.log@.take(n) =~= b.log@.take(n)) by {
+            assert forall|i: int| 0 <= i < n implies c.log@[i] == b.log@[i] by {
+                assert(c.log@.take(b.log@.len() as int)[i] == b.log@[i]);
+            }
+        }
+        assert forall|x: int| #[trigger] a.uses(x) implies c.now().now[x] == a.now().now[x] by {
+            lemma_in_use_grows(a.saved@.blocks.dom(), b.log@, n, x);
+            assert(b.uses(x));
+        }
+    }
+}
+
 impl<D: Device> Store<D> {
+    pub open spec fn now(self) -> Disk { self.disk.history().last() }
+
+    pub open spec fn uses(self, b: int) -> bool { in_use(self.saved@.blocks.dom(), self.log@, b) }
+
+    /// All blocks that belong to somebody, with what they have.
+    pub open spec fn live(self) -> Map<int, Block> {
+        Map::new(replay(self.saved@.blocks.dom(), self.log@), |b: int| self.now().now[b])
+    }
+
+    /// What is on the disk is what we think.
+    pub open spec fn disk_ok(self) -> bool {
+        let (d, saved) = (self.now(), self.saved@);
+        &&& self.disk.ok() && d.now.len() >= 2 && self.place < 2
+        &&& saved.root == self.root
+        &&& is_safe(d, self.place as int, d.now[self.place as int])
+        &&& root_in(d.now[self.place as int]) == Some(self.root)
+        &&& is_safe(d, 1 - self.place, d.now[1 - self.place])
+        &&& root_in(d.now[1 - self.place]) matches Some(r) ==> r.number < self.root.number
+        &&& forall|b: int| #[trigger] saved.blocks.contains_key(b) ==> b >= 2 && is_safe(d, b, saved.blocks[b])
+    }
+
+    /// We know what is free.
+    pub open spec fn free_ok(self) -> bool {
+        &&& self.used.ok() && self.used.size == self.now().now.len()
+        &&& log_ok(self.saved@.blocks.dom(), self.log@)
+        &&& forall|b: int| #[trigger] self.used.has(b) <==> self.uses(b)
+    }
+
+    pub open spec fn ok(self) -> bool {
+        &&& self.disk.ok()
+        &&& !self.failed ==> self.disk_ok() && self.free_ok()
+    }
+
     /// Go on with what is on the disk. Whoever calls this has found out which blocks the root
     /// leads to: these are `blocks`, and `used` has them and the two for the roots.
     pub fn start(disk: D, root: Root, place: u64, used: Bits, blocks: Ghost<Map<int, Block>>) -> (s: Store<D>)
@@ -395,12 +605,12 @@ impl<D: Device> Store<D> {
                 &&& forall|b: int| #[trigger] blocks@.contains_key(b) ==> 2 <= b < d.now.len() && d.now[b] == blocks@[b]
             }),
         ensures
-            s.ok(), !s.failed, s.root == root, s.live == blocks, s.saved@ == (Saved { root, blocks: blocks@ }),
+            s.ok(), !s.failed, s.root == root, s.live() == blocks@, s.log@.len() == 0, s.saved@ == (Saved { root, blocks: blocks@ }),
             s.disk == disk, survives(s.now(), s.saved@, s.saved@),
     {
         let s = Store {
-            disk, root, place, used, released: Vec::new(), hint: 2, failed: false,
-            saved: Ghost(Saved { root, blocks: blocks@ }), live: blocks,
+            disk, root, place, used, log: Vec::new(), hint: 2, failed: false,
+            saved: Ghost(Saved { root, blocks: blocks@ }),
         };
         proof {
             s.disk.is_ok();
@@ -409,52 +619,29 @@ impl<D: Device> Store<D> {
                 assert(d.flush().maybe[b] == set![d.now[b]]);
             }
             lemma_survives(d, place as int, s.saved@);
+            assert(s.live() =~= blocks@);
         }
         s
     }
 
-    pub open spec fn now(self) -> Disk { self.disk.history().last() }
-
-    /// What is on the disk is what we think.
-    pub open spec fn disk_ok(self) -> bool {
-        let (d, saved) = (self.now(), self.saved@);
-        &&& self.disk.ok() && d.now.len() >= 2 && self.place < 2
-        &&& saved.root == self.root
-        &&& is_safe(d, self.place as int, d.now[self.place as int])
-        &&& root_in(d.now[self.place as int]) == Some(self.root)
-        &&& is_safe(d, 1 - self.place, d.now[1 - self.place])
-        &&& root_in(d.now[1 - self.place]) matches Some(r) ==> r.number < self.root.number
-        &&& forall|b: int| #[trigger] saved.blocks.contains_key(b) ==> b >= 2 && is_safe(d, b, saved.blocks[b])
-        &&& forall|b: int| #[trigger] self.live@.contains_key(b) ==> 2 <= b < d.now.len() && d.now[b] == self.live@[b]
-    }
-
-    /// We know what is free.
-    pub open spec fn free_ok(self) -> bool {
-        &&& self.used.ok() && self.used.size == self.now().now.len()
-        &&& forall|b: int| #[trigger] self.used.has(b) <==> b == 0 || b == 1 || self.live@.contains_key(b)
-                || self.released@.contains(b as u64) && 0 <= b < self.used.size
-        &&& forall|b: int| #[trigger] self.saved@.blocks.contains_key(b) ==> self.used.has(b)
-        &&& self.released@.no_duplicates()
-        &&& forall|i: int| 0 <= i < self.released@.len() ==>
-                2 <= #[trigger] self.released@[i] < self.used.size && !self.live@.contains_key(self.released@[i] as int)
-    }
-
-    pub open spec fn ok(self) -> bool {
-        &&& self.disk.ok()
-        &&& !self.failed ==> self.disk_ok() && self.free_ok()
-    }
-
-    /// Read a block that is in use.
+    /// Read a block that belongs to somebody.
     pub fn read(&mut self, b: u64, to: &mut [u8; BLOCK]) -> (r: Result<(), Problem>)
-        requires old(self).ok(), old(self).live@.contains_key(b as int),
+        requires old(self).ok(), !old(self).failed ==> old(self).live().contains_key(b as int),
         ensures
-            final(self).ok(), final(self).live == old(self).live, final(self).saved == old(self).saved,
-            final(self).disk.history() == old(self).disk.history(), final(self).root == old(self).root,
-            r is Ok ==> !old(self).failed && final(to)@ == old(self).live@[b as int],
-            !old(self).failed && final(self).failed ==> r is Err,
+            final(self).ok(), is_later(*final(self), *old(self)), final(self).live() == old(self).live(),
+            r is Ok ==> !final(self).failed && final(self).log == old(self).log && final(to)@ == old(self).live()[b as int],
+            r is Err ==> final(self).failed && r == Err::<(), _>(Problem::Disk),
     {
+        proof {
+            assert(!self.failed ==> self.uses(b as int));
+            assert(!self.failed ==> self.used.has(b as int));
+            assert(self.log@.take(self.log@.len() as int) =~= self.log@);
+            assert(self.disk.history().take(self.disk.history().len() as int) =~= self.disk.history());
+        }
         if self.failed { return Err(Problem::Disk); }
-        if self.disk.read(b, to) { Ok(()) } else { Err(Problem::Disk) }
+        if self.disk.read(b, to) { return Ok(()); }
+        self.failed = true;
+        Err(Problem::Disk)
     }
 
     /// Find a block that nobody uses.
@@ -512,56 +699,110 @@ impl<D: Device> Store<D> {
     pub fn add(&mut self, data: &[u8; BLOCK]) -> (r: Result<u64, Problem>)
         requires old(self).ok(),
         ensures
-            final(self).ok(), final(self).saved == old(self).saved, final(self).root == old(self).root,
-            r is Err ==> final(self).live == old(self).live,
-            r matches Ok(b) ==> !old(self).failed && !final(self).failed && b >= 2 && !old(self).live@.contains_key(b as int)
-                && final(self).live@ == old(self).live@.insert(b as int, data@),
-            r == Err::<u64, _>(Problem::Full) ==> final(self).failed == old(self).failed,
-            old(self).disk.history().len() <= final(self).disk.history().len(),
-            !old(self).failed ==> always_survives(final(self).disk.history(), old(self).disk.history().len() as int,
-                old(self).saved@, old(self).saved@),
-            old(self).failed ==> final(self).disk.history() == old(self).disk.history(),
+            final(self).ok(), is_later(*final(self), *old(self)),
+            r matches Ok(b) ==> !final(self).failed && !old(self).uses(b as int)
+                && final(self).live() == old(self).live().insert(b as int, data@),
+            r matches Err(e) ==> (final(self).failed <==> e == Problem::Disk) && e != Problem::Format,
+            r == Err::<u64, _>(Problem::Full) ==> *final(self) == *old(self),
     {
+        proof {
+            assert(self.log@.take(self.log@.len() as int) =~= self.log@);
+            assert(self.disk.history().take(self.disk.history().len() as int) =~= self.disk.history());
+        }
         if self.failed { return Err(Problem::Disk); }
         let Some(b) = self.find_free() else { return Err(Problem::Full) };
-        let ghost before = self.now();
         proof { self.disk.is_ok(); }
         let done = self.disk.write(b, data);
         proof {
             self.disk.is_ok();
+            assert(!old(self).uses(b as int));
             assert(!old(self).saved@.blocks.contains_key(b as int));
             lemma_survives(self.now(), self.place as int, self.saved@);
+            let (h, h2) = (old(self).disk.history(), self.disk.history());
+            assert(h2.take(h.len() as int) =~= h) by { assert(h2.drop_last() =~= h2.take(h.len() as int)); }
         }
         if !done {
             self.failed = true;
             return Err(Problem::Disk);
         }
+        let e = Event { block: b, is_new: true };
+        proof { lemma_push(self.saved@.blocks.dom(), self.log@, e); }
+        self.log.push(e);
         self.used.set(b, true);
         self.hint = b + 1;
-        self.live = Ghost(self.live@.insert(b as int, data@));
+        proof {
+            assert(self.log@.take(old(self).log@.len() as int) =~= old(self).log@);
+            assert(self.live() =~= old(self).live().insert(b as int, data@));
+        }
         Ok(b)
     }
 
     /// Nobody needs this block any more, once the next root is there.
     pub fn release(&mut self, b: u64)
-        requires old(self).ok(), old(self).live@.contains_key(b as int),
+        requires old(self).ok(), !old(self).failed, old(self).live().contains_key(b as int),
         ensures
-            final(self).ok(), final(self).saved == old(self).saved, final(self).failed == old(self).failed,
-            final(self).live@ == old(self).live@.remove(b as int), final(self).root == old(self).root,
+            final(self).ok(), is_later(*final(self), *old(self)), !final(self).failed,
+            final(self).live() == old(self).live().remove(b as int),
             final(self).disk == old(self).disk,
     {
-        self.live = Ghost(self.live@.remove(b as int));
-        self.released.push(b);
+        let e = Event { block: b, is_new: false };
+        proof { lemma_push(self.saved@.blocks.dom(), self.log@, e); }
+        self.log.push(e);
         proof {
-            let (o, n) = (old(self).released@, self.released@);
-            assert(n.last() == b && n.len() > 0);
-            assert(n.contains(b)) by { assert(n[n.len() - 1] == b); }
-            assert forall|x: u64| #[trigger] n.contains(x) <==> o.contains(x) || x == b by {
-                if o.contains(x) {
-                    let i = choose|i: int| 0 <= i < o.len() && o[i] == x;
-                    assert(n[i] == x);
+            assert(self.log@.take(old(self).log@.len() as int) =~= old(self).log@);
+            assert(self.disk.history().take(self.disk.history().len() as int) =~= self.disk.history());
+            assert(self.live() =~= old(self).live().remove(b as int));
+        }
+    }
+
+    /// Go back to the state `before`, when the log had `n` entries. This works because nothing has
+    /// been overwritten since then.
+    pub fn undo(&mut self, n: usize, before: Ghost<Store<D>>)
+        requires
+            old(self).ok(), before@.ok(), is_later(*old(self), before@), !old(self).failed,
+            n == before@.log@.len(), !before@.failed,
+        ensures
+            final(self).ok(), is_later(*final(self), before@), !final(self).failed,
+            final(self).live() == before@.live(), final(self).log@ == before@.log@,
+            final(self).disk == old(self).disk,
+    {
+        let ghost start = self.saved@.blocks.dom();
+        while self.log.len() > n
+            invariant
+                self.ok(), !self.failed, n <= self.log@.len() <= old(self).log@.len(), n == before@.log@.len(),
+                self.log@ == old(self).log@.take(self.log@.len() as int),
+                self.disk == old(self).disk, self.saved == old(self).saved, self.root == old(self).root,
+                self.place == old(self).place, start == self.saved@.blocks.dom(),
+                is_later(*old(self), before@),
+            decreases self.log@.len(),
+        {
+            let ghost (all, last) = (self.log@, *self);
+            let e = self.log.pop().unwrap();
+            proof {
+                let rest = self.log@;
+                assert(rest =~= all.drop_last() && all.last() == e);
+                assert(rest =~= old(self).log@.take(rest.len() as int));
+                assert(rest.push(e) =~= all);
+                lemma_push(start, rest, e);
+                lemma_log(start, all);
+            }
+            if e.is_new {
+                proof {
+                    assert(last.uses(e.block as int));
+                    assert(last.used.has(e.block as int));
+                }
+                self.used.set(e.block, false);
+                if e.block < self.hint { self.hint = e.block; }
+            }
+        }
+        proof {
+            assert(self.log@ =~= before@.log@);
+            assert(self.live() =~= before@.live()) by {
+                assert forall|b: int| before@.live().contains_key(b) implies self.now().now[b] == before@.now().now[b] by {
+                    assert(before@.uses(b));
                 }
             }
+            assert(self.log@.take(n as int) =~= self.log@);
         }
     }
 
@@ -569,12 +810,13 @@ impl<D: Device> Store<D> {
     pub fn commit(&mut self, top: u64, height: u64, next: u64) -> (r: Result<(), Problem>)
         requires old(self).ok(), old(self).root.number < u64::MAX,
         ensures
-            final(self).ok(), final(self).live == old(self).live,
+            final(self).ok(),
+            r is Ok ==> final(self).live() == old(self).live() && final(self).log@.len() == 0,
             old(self).failed ==> r is Err && final(self).disk.history() == old(self).disk.history(),
             old(self).disk.history().len() <= final(self).disk.history().len(),
             ({
                 let number = (old(self).root.number + 1) as u64;
-                let new = Saved { root: Root { number, top, height, next }, blocks: old(self).live@ };
+                let new = Saved { root: Root { number, top, height, next }, blocks: old(self).live() };
                 &&& !old(self).failed ==> always_survives(final(self).disk.history(),
                         old(self).disk.history().len() as int, old(self).saved@, new)
                 &&& r is Ok ==> !final(self).failed && final(self).saved@ == new && final(self).root == new.root
@@ -584,7 +826,14 @@ impl<D: Device> Store<D> {
     {
         if self.failed { return Err(Problem::Disk); }
         let root = Root { number: self.root.number + 1, top, height, next };
-        let ghost new = Saved { root, blocks: self.live@ };
+        let ghost new = Saved { root, blocks: self.live() };
+        proof {
+            // All of these are still as they were written.
+            assert forall|b: int| #[trigger] new.blocks.contains_key(b) implies b >= 2 && b < self.now().now.len() by {
+                assert(self.used.has(b));
+                lemma_not_a_root(self.saved@.blocks.dom(), self.log@, b);
+            }
+        }
         let ghost (h0, saved, place) = (self.disk.history(), self.saved@, self.place as int);
         proof { self.disk.is_ok(); }
         // First all that the new root leads to.
@@ -625,42 +874,65 @@ impl<D: Device> Store<D> {
             lemma_survives(self.now(), self.place as int, new);
         }
         // Now the old ones are free.
-        let ghost (used, released) = (self.used, self.released@);
-        while self.released.len() > 0
-            invariant
-                self.disk_ok(), !self.failed, self.saved@ == new, self.live@ == new.blocks, self.root == new.root,
-                self.disk.history() == h2.push(h2.last().flush()), self.free_ok(),
-                survives(self.now(), new, new),
-            decreases self.released@.len(),
-        {
-            let ghost all = self.released@;
-            let b = self.released.pop().unwrap();
-            let ghost rest = self.released@;
-            assert(all == rest.push(b));
-            assert(all[all.len() - 1] == b);
-            self.used.set(b, false);
-            proof {
-                assert forall|x: u64| #[trigger] all.contains(x) <==> rest.contains(x) || x == b by {
-                    if all.contains(x) && x != b {
-                        let i = choose|i: int| 0 <= i < all.len() && all[i] == x;
-                        assert(rest[i] == x);
-                    }
-                    if rest.contains(x) {
-                        let i = choose|i: int| 0 <= i < rest.len() && rest[i] == x;
-                        assert(all[i] == x);
-                    }
-                }
-                assert(!rest.contains(b)) by {
-                    if rest.contains(b) {
-                        let i = choose|i: int| 0 <= i < rest.len() && rest[i] == b;
-                        assert(all[i] == b);
-                    }
-                }
-                assert forall|i: int| 0 <= i < rest.len() implies
-                    2 <= #[trigger] rest[i] < self.used.size && !self.live@.contains_key(rest[i] as int)
-                by { assert(rest[i] == all[i]); }
+        let ghost start = saved.blocks.dom();
+        let ghost log = self.log@;
+        proof {
+            lemma_log(start, log);
+            lemma_released_once(start, log);
+            assert(new.blocks.dom() =~= replay(start, log));
+            assert(log.skip(0) =~= log);
+            assert(!saved.blocks.contains_key(0) && !saved.blocks.contains_key(1));
+            assert forall|b: int| #[trigger] is_released(log, b) implies
+                !new.blocks.contains_key(b) && 2 <= b < self.used.size
+            by { assert(old(self).used.has(b) <==> old(self).uses(b)); }
+            assert forall|b: int| #[trigger] self.used.has(b) <==> b == 0 || b == 1 || new.blocks.contains_key(b)
+                || is_released(log, b)
+            by {
+                assert(old(self).used.has(b) <==> old(self).uses(b));
+                assert(start.contains(b) ==> replay(start, log).contains(b) || is_released(log, b));
             }
-            if b < self.hint { self.hint = b; }
+        }
+        let mut i: usize = 0;
+        while i < self.log.len()
+            invariant
+                self.disk_ok(), !self.failed, self.saved@ == new, self.root == new.root, self.log@ == log,
+                self.disk.history() == h2.push(h2.last().flush()), survives(self.now(), new, new),
+                i <= log.len(), new.blocks.dom() == replay(start, log), self.used.ok(),
+                self.used.size == self.now().now.len(),
+                forall|b: int| #[trigger] is_released(log, b) ==> !new.blocks.contains_key(b) && 2 <= b < self.used.size,
+                forall|j: int, k: int| 0 <= j < k < log.len() && !(#[trigger] log[j]).is_new
+                    && !(#[trigger] log[k]).is_new ==> log[j].block != log[k].block,
+                forall|b: int| #[trigger] self.used.has(b) <==> b == 0 || b == 1 || new.blocks.contains_key(b)
+                    || is_released(log.skip(i as int), b),
+            decreases log.len() - i,
+        {
+            let e = self.log[i];
+            let ghost (rest, all) = (log.skip(i as int + 1), log.skip(i as int));
+            assert(all[0] == e);
+            if !e.is_new {
+                assert(is_released(log, e.block as int));
+                self.used.set(e.block, false);
+                if e.block < self.hint { self.hint = e.block; }
+            }
+            proof {
+                assert forall|b: int| #[trigger] is_released(rest, b) <==> is_released(all, b) && (e.is_new || b != e.block) by {
+                    if is_released(rest, b) {
+                        let k = choose|k: int| 0 <= k < rest.len() && !(#[trigger] rest[k]).is_new && rest[k].block == b;
+                        assert(all[k + 1] == rest[k]);
+                        assert(log[i as int] == e && log[i + 1 + k] == rest[k]);
+                    }
+                    if is_released(all, b) && (e.is_new || b != e.block) {
+                        let k = choose|k: int| 0 <= k < all.len() && !(#[trigger] all[k]).is_new && all[k].block == b;
+                        assert(rest[k - 1] == all[k]);
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.log = Vec::new();
+        proof {
+            assert(!exists|b: int| is_released(log.skip(i as int), b));
+            assert(self.live() =~= new.blocks);
         }
         Ok(())
     }
