@@ -493,6 +493,7 @@ pub fn format<D: Device>(disk: &mut D, root: Root) -> (r: Result<(), Problem>)
             let d = final(disk).history().last();
             &&& d.now.len() == old(disk).history().last().now.len() >= 2 && d == d.flush()
             &&& root_in(d.now[0]) == Some(root) && root_in(d.now[1]) is None
+            &&& forall|b: int| 2 <= b < d.now.len() ==> #[trigger] d.now[b] == old(disk).history().last().now[b]
         },
 {
     if disk.size() < 2 { return Err(Problem::Full); }

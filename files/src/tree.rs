@@ -1740,4 +1740,384 @@ proof fn lemma_changed_above<D: Device>(s4: Store<D>, s3: Store<D>, s2: Store<D>
     }
 }
 
+// ---------------------------------------------------------------- Finding
+
+/// The first entry whose key is `key` or comes after it.
+pub open spec fn is_first(r: Option<Pair>, e: Seq<Pair>, kids: Seq<Tree>, h: nat, key: Key) -> bool {
+    match r {
+        Some((k, v)) => !less(k, key) && look(e, kids, h, k) == Some(v)
+            && forall|x: Key| !less(x, key) && less(x, k) ==> #[trigger] look(e, kids, h, x) is None,
+        None => forall|x: Key| !less(x, key) ==> #[trigger] look(e, kids, h, x) is None,
+    }
+}
+
+pub open spec fn pair_of(r: Option<Entry>) -> Option<Pair> { match r { Some(x) => Some(x.pair()), None => None } }
+
+proof fn lemma_first_at_bottom(e: Seq<Pair>, kids: Seq<Tree>, lo: Key, hi: Option<Key>, key: Key, p: int)
+    requires ordered(e, 0, lo, hi), is_place(e, key, p),
+    ensures is_first(if p < e.len() { Some(e[p]) } else { None }, e, kids, 0, key),
+{
+    if p < e.len() { lemma_look_at(e, kids, lo, hi, p); }
+    assert forall|x: Key| !less(x, key) && (p < e.len() ==> less(x, e[p].0)) implies #[trigger] look(e, kids, 0, x) is None by {
+        assert forall|i: int| 0 <= i < e.len() implies (#[trigger] e[i]).0 != x by {
+            if i >= p {
+                lemma_not_less_itself(x);
+                if i > p { assert(less(e[p].0, e[i].0)); lemma_less(x, e[p].0, e[i].0); }
+            }
+        }
+        lemma_look_nothing(e, kids, x);
+    }
+}
+
+/// The tree where this key would be has nothing, and neither do those up to `j`.
+proof fn lemma_first_above(e: Seq<Pair>, kids: Seq<Tree>, h: nat, lo: Key, hi: Option<Key>, key: Key, i: int, j: int, r: Option<Pair>)
+    requires
+        h > 0, in_order(e, kids, h, lo, hi), i == route(e, key, e.len()), i <= j < e.len(),
+        forall|q: int, x: Key| i <= q < j && !less(x, key) ==> #[trigger] find(kids[q], (h - 1) as nat, x) is None,
+        is_first(r, kids[j].entries, kids[j].kids, (h - 1) as nat, key),
+        r is Some || j == e.len() - 1,
+    ensures is_first(r, e, kids, h, key),
+{
+    let g = (h - 1) as nat;
+    let t = kids[j];
+    lemma_route(e, key, e.len());
+    assert(shape(t, g, low(e, j, lo), high(e, j, hi)));
+    if let Some((k, v)) = r {
+        lemma_found_inside(t.entries, t.kids, g, low(e, j, lo), high(e, j, hi), k);
+        lemma_kid_bounds(e, j, lo, hi, k);
+    }
+    assert forall|x: Key| !less(x, key) && (r matches Some((k, _)) ==> less(x, k)) implies #[trigger] look(e, kids, h, x) is None by {
+        lemma_route(e, x, e.len());
+        let q = route(e, x, e.len());
+        if q < i {
+            // x < e[i] <= key
+            assert(less(x, e[i].0));
+            lemma_less_or_same(x, e[i].0, key);
+        }
+        if q > j {
+            // k < e[j + 1] <= x
+            let (k, _) = r->0;
+            assert(less(k, e[j + 1].0));
+            if q > j + 1 { assert(less(e[j + 1].0, e[q].0)); lemma_less(k, e[j + 1].0, e[q].0); }
+            lemma_less_or_same(k, e[q].0, x);
+            lemma_not_less_twice(k, x);
+        }
+        if q < j { assert(find(kids[q], g, x) is None); } else { assert(look(t.entries, t.kids, g, x) is None); }
+    }
+}
+
+fn first_from<D: Device>(store: &mut Store<D>, b: u64, h: u64, key: &Vec<u8>, t: Ghost<Tree>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
+    -> (r: Result<Option<Entry>, Problem>)
+    requires
+        old(store).ok(), !old(store).failed, t@.block == b, shape(t@, h as nat, lo@, hi@),
+        is_on(old(store).live(), t@, h as nat),
+    ensures
+        final(store).ok(), is_later(*final(store), *old(store)), final(store).live() == old(store).live(),
+        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Ok(x) ==> !final(store).failed && final(store).log == old(store).log
+            && is_first(pair_of(x), t@.entries, t@.kids, h as nat, key@),
+    decreases h,
+{
+    let ghost (e, kids, g) = (t@.entries, t@.kids, (h - 1) as nat);
+    let mut v = load(store, b, Ghost(e))?;
+    if h == 0 {
+        let p = place_of(&v, key, lo, hi);
+        proof { lemma_first_at_bottom(e, kids, lo@, hi@, key@, p as int); }
+        if p == v.len() { return Ok(None); }
+        assert(pairs(v@)[p as int] == v@[p as int].pair());
+        return Ok(Some(v.swap_remove(p)));
+    }
+    let i = route_to(&v, key);
+    let mut j = i;
+    let ghost s1 = *store;
+    loop
+        invariant
+            h > 0, g == h - 1, store.ok(), !store.failed, is_later(*store, *old(store)), old(store).ok(), !old(store).failed,
+            store.live() == old(store).live(), store.log == old(store).log,
+            i == route(e, key@, e.len()), i <= j < v@.len(), pairs(v@) == e, e == t@.entries, kids == t@.kids,
+            shape(t@, h as nat, lo@, hi@), is_on(old(store).live(), t@, h as nat),
+            forall|q: int, x: Key| i <= q < j && !less(x, key@) ==> #[trigger] find(kids[q], g, x) is None,
+        decreases v@.len() - j,
+    {
+        proof {
+            assert(shape(kids[j as int], g, low(e, j as int, lo@), high(e, j as int, hi@)));
+            assert(points_to(e[j as int].1, kids[j as int]));
+            assert(pairs(v@)[j as int] == v@[j as int].pair());
+            assert(is_on(old(store).live(), kids[j as int], g));
+        }
+        let ghost before = *store;
+        let kid = read_pointer(&v[j].value);
+        let r = match first_from(store, kid, h - 1, key, Ghost(kids[j as int]), Ghost(low(e, j as int, lo@)), Ghost(high(e, j as int, hi@))) {
+            Ok(r) => r,
+            Err(p) => {
+                proof { lemma_later(*store, before, *old(store)); }
+                return Err(p);
+            }
+        };
+        proof { lemma_later(*store, before, *old(store)); }
+        if r.is_some() || j == v.len() - 1 {
+            proof { lemma_first_above(e, kids, h as nat, lo@, hi@, key@, i as int, j as int, pair_of(r)); }
+            return Ok(r);
+        }
+        assert forall|q: int, x: Key| i <= q < j + 1 && !less(x, key@) implies #[trigger] find(kids[q], g, x) is None by {
+            if q == j { assert(look(kids[q].entries, kids[q].kids, g, x) is None); }
+        }
+        j += 1;
+    }
+}
+
+// --------------------------------------------------------------- The table
+
+pub struct Table<D: Device> {
+    pub store: Store<D>,
+    pub top: u64,
+    pub height: u64,
+    pub tree: Ghost<Tree>,
+}
+
+/// Trees are never as high as this.
+pub const HIGHEST: u64 = 60;
+
+pub open spec fn whole(t: Tree, h: nat) -> bool { shape(t, h, seq![], None) }
+
+impl<D: Device> Table<D> {
+    pub open spec fn ok(self) -> bool {
+        &&& self.store.ok()
+        &&& !self.store.failed ==> {
+            &&& self.height <= HIGHEST && self.tree@.block == self.top && whole(self.tree@, self.height as nat)
+            &&& is_on(self.store.live(), self.tree@, self.height as nat)
+        }
+    }
+
+    /// What is in the table.
+    pub open spec fn at(self, k: Key) -> Option<Value> { find(self.tree@, self.height as nat, k) }
+
+    /// The blocks of the table itself.
+    pub open spec fn owns(self, x: int) -> bool { has_block(self.tree@, self.height as nat, x) }
+
+    /// Is all the same as before?
+    pub open spec fn same(self, old: Table<D>) -> bool {
+        &&& self.tree == old.tree && self.height == old.height && self.top == old.top
+        &&& self.store.live() == old.store.live() && self.store.log@ == old.store.log@
+    }
+
+    /// The first entry whose key is this one or comes after it.
+    pub fn first(&mut self, key: &Vec<u8>) -> (r: Result<Option<Entry>, Problem>)
+        requires old(self).ok(),
+        ensures
+            final(self).ok(), is_later(final(self).store, old(self).store),
+            r matches Err(p) ==> error_ok(p, final(self).store),
+            r matches Ok(x) ==> !old(self).store.failed && !final(self).store.failed && final(self).same(*old(self)) && match x {
+                Some(x) => !less(x.key@, key@) && old(self).at(x.key@) == Some(x.value@)
+                    && forall|k: Key| !less(k, key@) && less(k, x.key@) ==> #[trigger] old(self).at(k) is None,
+                None => forall|k: Key| !less(k, key@) ==> #[trigger] old(self).at(k) is None,
+            },
+    {
+        if self.store.failed {
+            proof { lemma_same_store(self.store); }
+            return Err(Problem::Disk);
+        }
+        first_from(&mut self.store, self.top, self.height, key, self.tree, Ghost(Seq::empty()), Ghost(None))
+    }
+
+    pub fn get(&mut self, key: &Vec<u8>) -> (r: Result<Option<Vec<u8>>, Problem>)
+        requires old(self).ok(),
+        ensures
+            final(self).ok(), is_later(final(self).store, old(self).store),
+            r matches Err(p) ==> error_ok(p, final(self).store),
+            r matches Ok(x) ==> !old(self).store.failed && !final(self).store.failed && final(self).same(*old(self))
+                && wanted(&x) == old(self).at(key@),
+    {
+        let r = self.first(key)?;
+        proof { lemma_not_less_itself(key@); }
+        match r {
+            Some(e) => {
+                if is_same(&e.key, key) { return Ok(Some(e.value)); }
+                proof { lemma_one_is_less(e.key@, key@); }
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Give this key a value, or remove it with `None`. If the disk is full, then nothing happens.
+    pub fn set(&mut self, key: &Vec<u8>, value: &Option<Vec<u8>>) -> (r: Result<(), Problem>)
+        requires old(self).ok(), key@.len() <= LONGEST_KEY, value matches Some(v) ==> v@.len() <= LONGEST_VALUE,
+        ensures
+            final(self).ok(), is_later(final(self).store, old(self).store),
+            r matches Err(p) ==> error_ok(p, final(self).store) && (p == Problem::Full ==> final(self).same(*old(self))),
+            r is Ok ==> {
+                &&& !old(self).store.failed && !final(self).store.failed
+                &&& forall|k: Key| #[trigger] final(self).at(k) == if k == key@ { wanted(value) } else { old(self).at(k) }
+                &&& forall|x: int| #[trigger] final(self).owns(x) ==> old(self).owns(x) || !old(self).store.uses(x)
+                &&& forall|x: int| #[trigger] final(self).store.live().contains_key(x) <==>
+                        old(self).store.live().contains_key(x) && !old(self).owns(x) || final(self).owns(x)
+            },
+    {
+        if self.store.failed {
+            proof { lemma_same_store(self.store); }
+            return Err(Problem::Disk);
+        }
+        let ghost s0 = self.store;
+        let n = self.store.log.len();
+        match change_top(&mut self.store, self.top, self.height, key, value, self.tree) {
+            Ok((top, height, tree)) => {
+                self.top = top;
+                self.height = height;
+                self.tree = tree;
+                Ok(())
+            }
+            Err(Problem::Full) => {
+                self.store.undo(n, Ghost(s0));
+                Err(Problem::Full)
+            }
+            Err(p) => Err(p),
+        }
+    }
+}
+
+proof fn lemma_same_store<D: Device>(s: Store<D>)
+    ensures is_later(s, s),
+{
+    assert(s.log@.take(s.log@.len() as int) =~= s.log@);
+    assert(s.disk.history().take(s.disk.history().len() as int) =~= s.disk.history());
+}
+
+proof fn lemma_all_inside(k: Key)
+    ensures inside(k, seq![], None),
+{
+}
+
+/// Two trees below a new top.
+proof fn lemma_new_top(e: Seq<Pair>, ts: Seq<Tree>, second: Key, h: nat)
+    requires
+        out_ok(ts, second, h, seq![], None), ts.len() == 2, e.len() == 2, e[0].0.len() == 0, e[1].0 == second,
+        points_to(e[0].1, ts[0]), points_to(e[1].1, ts[1]),
+    ensures
+        in_order(e, ts, h + 1, seq![], None), fits(e),
+        forall|k: Key| #[trigger] look(e, ts, h + 1, k) == find_in(ts, second, h, k),
+{
+    reveal_with_fuel(total, 3);
+    assert(e.drop_last().drop_last() =~= seq![]);
+    assert(e.drop_last().last() == e[0]);
+    assert forall|i: int| 0 <= i < ts.len() implies
+        shape(#[trigger] ts[i], ((h + 1) - 1) as nat, low(e, i, seq![]), high(e, i, None))
+    by {}
+    assert forall|k: Key| #[trigger] look(e, ts, h + 1, k) == find_in(ts, second, h, k) by {
+        reveal_with_fuel(route, 3);
+        assert(route(e, k, 2) == if less(k, second) { 0int } else { 1 });
+    }
+}
+
+/// Change the tree, and give it a new top if that is necessary.
+fn change_top<D: Device>(store: &mut Store<D>, top: u64, height: u64, key: &Vec<u8>, value: &Option<Vec<u8>>, t: Ghost<Tree>)
+    -> (r: Result<(u64, u64, Ghost<Tree>), Problem>)
+    requires
+        old(store).ok(), !old(store).failed, t@.block == top, whole(t@, height as nat), height <= HIGHEST,
+        is_on(old(store).live(), t@, height as nat),
+        key@.len() <= LONGEST_KEY, value matches Some(v) ==> v@.len() <= LONGEST_VALUE,
+    ensures
+        final(store).ok(), is_later(*final(store), *old(store)),
+        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Ok((top2, height2, u)) ==> {
+            let (h, g) = (height as nat, height2 as nat);
+            &&& !final(store).failed && height2 <= HIGHEST && u@.block == top2 && whole(u@, g) && is_on(final(store).live(), u@, g)
+            &&& forall|k: Key| #[trigger] find(u@, g, k) == if k == key@ { wanted(value) } else { find(t@, h, k) }
+            &&& forall|x: int| #[trigger] has_block(u@, g, x) ==> has_block(t@, h, x) || !old(store).uses(x)
+            &&& forall|x: int| #[trigger] final(store).live().contains_key(x) <==>
+                    old(store).live().contains_key(x) && !has_block(t@, h, x) || has_block(u@, g, x)
+        },
+{
+    let ghost (s0, h) = (*store, height as nat);
+    let (out, ts) = change(store, top, height, key, value, t, Ghost(Seq::empty()), Ghost(None))?;
+    let ghost s1 = *store;
+    proof {
+        assert forall|k: Key| #[trigger] find_in(ts@, out.second(), h, k)
+            == if k == key@ { wanted(value) } else { find(t@, h, k) } by { lemma_all_inside(k); }
+    }
+    match out {
+        Out::One(b) => {
+            let ghost u = ts@[0];
+            proof {
+                assert forall|x: int| #[trigger] any_has(ts@, h, x) <==> has_block(u, h, x) by {
+                    if has_block(u, h, x) { assert(has_block(ts@[0], h, x)); }
+                }
+                assert forall|x: int| #[trigger] has_block(u, h, x) implies any_has(ts@, h, x) by {}
+                assert forall|k: Key| #[trigger] find(u, h, k) == if k == key@ { wanted(value) } else { find(t@, h, k) } by {
+                    assert(find_in(ts@, out.second(), h, k) == find(u, h, k));
+                }
+            }
+            Ok((b, height, Ghost(u)))
+        }
+        Out::Nothing => {
+            let v: Vec<Entry> = Vec::new();
+            let ghost none: Seq<Tree> = seq![];
+            assert(pairs(v@).subrange(0, 0) =~= seq![]);
+            let (b, u) = match add_node(store, &v, 0, 0, Ghost(none), Ghost(0), Ghost(Seq::empty()), Ghost(None)) {
+                Ok(x) => x,
+                Err(p) => {
+                    proof { lemma_later(*store, s1, s0); }
+                    return Err(p);
+                }
+            };
+            proof {
+                lemma_later(*store, s1, s0);
+                lemma_new_blocks(*store, s1, s0, b as int);
+                assert forall|k: Key| #[trigger] find(u@, 0, k) == if k == key@ { wanted(value) } else { find(t@, h, k) } by {
+                    lemma_look_nothing(u@.entries, u@.kids, k);
+                    assert(find_in(ts@, out.second(), h, k) is None);
+                }
+                assert(forall|x: int| !#[trigger] any_has(ts@, h, x));
+            }
+            Ok((b, 0, u))
+        }
+        Out::Two(b, k2, c) => {
+            if height == HIGHEST { return Err(Problem::Full); }
+            let mut v: Vec<Entry> = Vec::new();
+            v.push(Entry { key: Vec::new(), value: pointer(b) });
+            let k = copy_of(k2.as_slice(), 0, k2.len());
+            assert(k@ =~= k2@);
+            v.push(Entry { key: k, value: pointer(c) });
+            proof {
+                assert(pairs(v@).subrange(0, 2) =~= pairs(v@));
+                lemma_new_top(pairs(v@), ts@, out.second(), h);
+            }
+            let (d, u) = match add_node(store, &v, 0, 2, ts, Ghost(h + 1), Ghost(Seq::empty()), Ghost(None)) {
+                Ok(x) => x,
+                Err(p) => {
+                    proof { lemma_later(*store, s1, s0); }
+                    return Err(p);
+                }
+            };
+            proof {
+                lemma_later(*store, s1, s0);
+                lemma_new_blocks(*store, s1, s0, d as int);
+                assert forall|x: int| #[trigger] has_block(u@, h + 1, x) <==> x == d || any_has(ts@, h, x) by {}
+                assert forall|x: int| #[trigger] any_has(ts@, h, x) implies s1.live().contains_key(x) by {
+                    lemma_all_have(s1.live(), ts@, h, x);
+                }
+                assert forall|k: Key| #[trigger] find(u@, h + 1, k) == if k == key@ { wanted(value) } else { find(t@, h, k) } by {
+                    assert(look(u@.entries, u@.kids, h + 1, k) == find_in(ts@, out.second(), h, k));
+                }
+            }
+            Ok((d, height + 1, u))
+        }
+    }
+}
+
+proof fn lemma_new_blocks<D: Device>(s2: Store<D>, s1: Store<D>, s0: Store<D>, b: int)
+    requires
+        s0.ok(), s1.ok(), !s0.failed, !s1.failed, is_later(s1, s0), !s1.uses(b),
+        s2.live().dom() == s1.live().dom().insert(b),
+    ensures
+        !s0.uses(b),
+        forall|x: int| #[trigger] s2.live().contains_key(x) <==> s1.live().contains_key(x) || x == b,
+{
+    if s0.uses(b) { lemma_in_use_grows(s1.saved@.blocks.dom(), s1.log@, s0.log@.len() as int, b); }
+    assert forall|x: int| #[trigger] s2.live().contains_key(x) <==> s1.live().contains_key(x) || x == b by {
+        assert(s2.live().contains_key(x) <==> s2.live().dom().contains(x));
+        assert(s1.live().contains_key(x) <==> s1.live().dom().contains(x));
+    }
+}
+
 } // verus!
