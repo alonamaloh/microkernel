@@ -41,8 +41,9 @@ const CLOCK_TO_NETWORK: usize = 19;
 const NETWORK_TO_SHELL: usize = 20;
 /// Whoever may receive here can switch the machine off, by acknowledging a "device".
 pub const POWER: usize = 21;
+const TO_RANDOMNESS: usize = 22;
 /// The others are spare.
-pub const USED_ENDPOINTS: usize = 22;
+pub const USED_ENDPOINTS: usize = 23;
 
 // ------------------------------------------------------------- Capabilities
 
@@ -170,6 +171,8 @@ pub enum Role {
     NetworkDriver,
     /// It may read the clock.
     Clock,
+    /// Its arguments are the secret seed. Nobody else gets that.
+    Randomness,
     Other,
 }
 
@@ -272,6 +275,8 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List 
     let clock_slots = l.supplies.slots.len() / 32;
     l.add(image!("clock"), 3, clock_slots, slots([receive(TO_CLOCK)])).is = Role::Clock;
 
+    l.add(image!("randomness"), 2, few, slots([receive(TO_RANDOMNESS)])).is = Role::Randomness;
+
     // The tests with the demo need no network. With it, the system would never end by itself,
     // as they expect.
     if !demo {
@@ -290,6 +295,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List 
             own(CLOCK_TO_NETWORK),
             l.supplies.memory(64, true),
             l.supplies.memory(64, true),
+            send(TO_RANDOMNESS, 2),
         ]);
         l.add(image!("net"), 2, 16 * BOOT_SLOTS, caps).is = Role::NetworkDriver;
     }
@@ -323,6 +329,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List 
         if demo { None } else { Some(Cap { grant: true, ..send(TO_NETWORK, 1).unwrap() }) },
         own(NETWORK_TO_SHELL),
         if demo { None } else { receive(POWER) },
+        own_to_send(TO_RANDOMNESS, 1),
     ]);
     l.add(image!("shell"), 2, own_slots, caps);
 

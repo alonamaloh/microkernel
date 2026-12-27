@@ -77,6 +77,23 @@ fn for_each(node: &str, property: &str, mut f: impl FnMut(Value)) {
     }
 }
 
+/// The boot loader leaves 32 random bytes for us, new ones each time. Whoever knows them can
+/// compute all our random numbers, so this erases them: it works only once, and only before
+/// this memory becomes read-only.
+pub fn take_seed() -> Option<[u64; 4]> {
+    let mut seed = None;
+    for_each("chosen", "rng-seed\0", |v| {
+        if v.words >= 8 {
+            seed = Some(core::array::from_fn(|i| v.word(2 * i as u64) << 32 | v.word(2 * i as u64 + 1)));
+        }
+        for i in 0..v.words {
+            unsafe { ((HIGH + v.address + 4 * i) as *mut u32).write_volatile(0) };
+        }
+    });
+    // Zeros mean that somebody was here before.
+    seed.filter(|s| *s != [0; 4])
+}
+
 /// Where RAM ends.
 pub fn end_of_ram() -> u64 {
     let mut end = None;

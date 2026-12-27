@@ -21,6 +21,13 @@ pids+=($!)
 pids+=($!)
 { $verus --crate-type=lib ../handles/src/lib.rs --no-cheating $solver; } &
 pids+=($!)
+{ $verus --crate-type=lib ../random/src/lib.rs --no-cheating $solver; } &
+pids+=($!)
+{ (cd ../random && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
+    cargo test -q --release) >target/random_test.log 2>&1 \
+    && echo "ChaCha20 test with the examples of RFC 8439: passed" \
+    || { cat target/random_test.log; exit 1; }; } &
+pids+=($!)
 { (cd ../fat && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
     cargo test -q --release) >target/fat_test.log 2>&1 \
     && echo "FAT32 test with a disk from macOS: passed" \

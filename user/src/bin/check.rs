@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use user::network::NetError;
-use user::session::{self, Helpers, CLOCK, OWN};
+use user::session::{self, Helpers, CLOCK, OWN, RANDOMNESS};
 use user::{exit, println, FileError, Files, Sender, NEWS};
 
 const MS: u64 = 1_000_000;
@@ -144,6 +144,25 @@ fn check_memory() {
     println!("I can borrow memory");
 }
 
+fn check_randomness() {
+    // Each bit should be 1 half of the time, and no number should come twice. A good generator
+    // fails this less than once in a million years of tries.
+    const N: usize = 2000;
+    let mut numbers = [0; N];
+    let mut ours = RANDOMNESS.generator().unwrap();
+    for (i, n) in numbers.iter_mut().enumerate() {
+        *n = if i % 2 == 0 { RANDOMNESS.next().unwrap() }
+            else { ours.next() as u64 | (ours.next() as u64) << 32 };
+    }
+    for bit in 0..64 {
+        let ones = numbers.iter().filter(|n| **n >> bit & 1 == 1).count();
+        assert!((N / 2 - 250..N / 2 + 250).contains(&ones), "bit {bit} was 1 {ones} times");
+    }
+    numbers.sort_unstable();
+    assert!(numbers.windows(2).all(|n| n[0] != n[1]), "a number came twice");
+    println!("I can get random numbers");
+}
+
 fn check_helpers() {
     let mut helpers = Helpers::new(4, 20, 1 << 22).unwrap();
     let sum = AtomicU64::new(0);
@@ -173,6 +192,7 @@ extern "C" fn main() -> ! {
         check_network(word);
     }
     check_memory();
+    check_randomness();
     check_helpers();
     println!("everything works");
     exit()

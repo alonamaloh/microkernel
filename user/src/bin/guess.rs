@@ -2,12 +2,16 @@
 #![no_std]
 #![no_main]
 
-use user::session::{self, CLOCK};
+use user::session::{self, RANDOMNESS};
 use user::{exit, print, println};
 
 #[no_mangle]
 extern "C" fn main() -> ! {
-    let secret = CLOCK.now().unwrap() / 1000 % 100 + 1;
+    let Ok(number) = RANDOMNESS.next() else {
+        println!("this machine has no source of random numbers");
+        exit()
+    };
+    let secret = number % 100 + 1;
     println!("I am thinking of a number from 1 to 100.");
     let mut buffer = [0; 20];
     for tries in 1.. {

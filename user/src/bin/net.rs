@@ -21,7 +21,7 @@ use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{DnsQueryType, EthernetAddress, IpAddress, IpCidr, Ipv4Address};
 use user::network::{NetError, ACCEPT, ADDRESS, CLOSE, CONNECT, DATA_AT, FAILED, LISTEN};
 use user::network::{BUFFER_PAGES, COLLECT, MEET, NARROW, RECEIVE_DATA, REQUEST, SEND_DATA, WITHDRAW};
-use user::{give_up, stop, table_of_handles, Gift, GRANT, SEND, TABLE_PAGES, Clock, LiveView, Memory, Receiver, Registers, Sender, Slots};
+use user::{give_up, println, stop, Randomness, table_of_handles, Gift, GRANT, SEND, TABLE_PAGES, Clock, LiveView, Memory, Receiver, Registers, Sender, Slots};
 use user::{Thread, Threads, NEWS, PAGE_SIZE, SLOTS};
 
 // Our slots:
@@ -35,7 +35,9 @@ const EVENTS: Receiver = Receiver(7);
 const CLOCK: Clock = Clock { server: Sender(8), reply: Receiver(9) };
 const FROM_CARD: Memory = Memory { slot: 10, pages: 64, first: 0 };
 const TO_CARD: Memory = Memory { slot: 11, pages: 64, first: 0 };
-const AFTER_TABLES: u64 = 12;
+/// While we get ready, nothing else arrives where the clock's answers do.
+const RANDOMNESS: Randomness = Randomness { server: Sender(12), reply: Receiver(9) };
+const AFTER_TABLES: u64 = 13;
 /// From here on, a buffer for each client, and then the memory that is left.
 const FIRST_BUFFER: u64 = 16;
 /// From here on, slots for the capabilities to answer clients, and one more.
@@ -680,9 +682,13 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
 
     let time = || Instant::from_micros(CLOCK.now().unwrap_or(0) as i64 / 1000);
     let mut config = Config::new(EthernetAddress(address).into());
-    // Others should not be able to guess the numbers of our connections. This is weak: the
-    // machine offers nothing better so far.
-    config.random_seed = CLOCK.now().unwrap_or(1);
+    // Others should not be able to guess the numbers of our connections. That makes it harder
+    // to interfere, but it does not replace encryption.
+    let random = || RANDOMNESS.next().unwrap_or_else(|_| {
+        println!("no source of random numbers: others may guess the numbers of our connections");
+        CLOCK.now().unwrap_or(1)
+    });
+    config.random_seed = random();
     let mut iface = Interface::new(config, card, time());
 
     let mut sockets = SocketSet::new(unsafe { &mut *(&raw mut STORAGE) }.as_mut_slice());
@@ -700,7 +706,7 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
     let net = unsafe {
         (*(&raw mut NETWORK)).insert(Network {
             table, sockets, handles, uses: [Use::Free; CONNECTIONS], dns, dhcp, clients,
-            next_port: 49152 + (CLOCK.now().unwrap_or(0) / 1000 % 10000) as u16,
+            next_port: 49152 + (random() % 10000) as u16,
         })
     };
 

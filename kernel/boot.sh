@@ -20,7 +20,7 @@ case "$accel" in
 esac
 [ -f "$kernel" ] || { echo "no kernel built yet: use ./run.sh" >&2; exit 1; }
 if [ "$kernel" = "$default" ] &&
-    [ -n "$(find src kernel.ld Cargo.toml .cargo ../user/src ../user/user.ld ../queue/src -newer "$kernel" -type f)" ]; then
+    [ -n "$(find src kernel.ld Cargo.toml .cargo ../user/src ../user/user.ld ../queue/src ../handles/src ../random/src ../fat/src -newer "$kernel" -type f)" ]; then
     echo "note: sources have changed since this kernel was built" >&2
 fi
 # A disk, behind an IOMMU. Normally, what is written to it is lost at the end.

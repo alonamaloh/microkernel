@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run everything there is: proofs, builds and all tests, with several numbers of cores. This
-# works on a copy of the project, so one can go on editing. It takes about 10 minutes, or
+# works on a copy of the project, so one can go on editing. It takes some minutes, or
 # longer with solver seeds. Look for "FAILED" and for "exit" other than 0.
 #   ./test-all.sh [SEEDS]     also check the proofs under so many random seeds
 #   COPY=folder ./test-all.sh where to put the copy. It stays there, for the next time
@@ -31,9 +31,22 @@ one() { # accelerator, cores
     echo "hostile tests, $1, $2 cores: exit $?, $(grep -c '^ok' "target/attack_$1_$2.log") ok"
     CORES=$2 ./type.sh "$1" | last "$1, $2 cores"
 }
-one hvf 4; one hvf 1; one hvf 8; one tcg 4
+# Build everything first, so that nothing changes while the tests run. Those with emulated
+# cores can run next to those with real ones: the Mac has enough cores for both.
+bin=$(rustup run 1.100.1 rustc --print sysroot)/bin
+../user/build.sh && ./make-disk.sh || { echo "FAILED: build"; exit 1; }
+for feature in demo hostile; do
+    PATH="$bin:$PATH" cargo build -q --features $feature --target-dir target/$feature ||
+        { echo "FAILED: build of $feature"; exit 1; }
+done
+PATH="$bin:$PATH" cargo build -q --target-dir target/normal || { echo "FAILED: build"; exit 1; }
+{ one tcg 4; ./net.sh tcg 2>/dev/null | last tcg; ./random.sh tcg | last tcg; } &
+one hvf 4; one hvf 1; one hvf 8
+./net.sh hvf 2>/dev/null | last hvf
+./random.sh hvf | last hvf
+wait
+# These need a lot of memory, or cores.
 MEMORY=4G ./type.sh | last '4 GB'
 CORES=20 ./type.sh tcg | last '20 cores'
-for accel in hvf tcg; do ./net.sh $accel 2>/dev/null | last $accel; done
 ./check.sh 2>&1 | grep 'passed\|results\|^error\|FAILED'
 [ -z "$1" ] || ./stability.sh "$1" | sort

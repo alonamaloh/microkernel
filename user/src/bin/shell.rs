@@ -36,6 +36,7 @@ const NETWORK: Sender = Sender(12);
 const NETWORK_REPLY: Receiver = Receiver(13);
 /// Acknowledging this "device" switches the machine off.
 const POWER: Receiver = Receiver(14);
+const RANDOMNESS: u64 = 15;
 /// From here on, `FOR_EACH` for every thread: see `Shell::slot`. The others come after that.
 const NETWORK_BUFFER: u64 = 16;
 const FIRST: u64 = 17;
@@ -365,6 +366,7 @@ impl Shell {
         let to_send = |slot| Gift { slot, rights: SEND };
         thread.give_with_badge(to_send(CONSOLE), badge, 0).unwrap();
         thread.give_with_badge(to_send(CLOCK), badge, 1).unwrap();
+        thread.give_with_badge(to_send(RANDOMNESS), badge, 6).unwrap();
         let everything = SEND | RECEIVE | GRANT;
         thread.give(Gift { slot: Self::slot(t, Self::ITS_ENDPOINT), rights: everything }, 2).unwrap();
         let connections = self.give_network(thread, arguments);

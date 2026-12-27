@@ -1,0 +1,12 @@
+# Random numbers from a seed: a verified ChaCha20.
+[package]
+name = "random"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Must match the Verus release in ../tools/verus.
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false }
+
+[profile.release]
+strip = false

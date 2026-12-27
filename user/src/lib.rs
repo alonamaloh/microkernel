@@ -1472,6 +1472,34 @@ impl Clock {
     }
 }
 
+/// Random numbers that nobody can guess, through the server for them.
+#[derive(Clone, Copy)]
+pub struct Randomness {
+    pub server: Sender,
+    pub reply: Receiver,
+}
+
+impl Randomness {
+    /// This fails if the machine has no source of randomness.
+    pub fn next(self) -> Result<u64, Error> {
+        let answer = system_call(Call {
+            number: 5, slot: self.server.0, reply: self.reply.0,
+            gift: Some(Gift { slot: self.reply.0, rights: SEND }), ..Default::default()
+        })?;
+        if answer.badge == NEWS { Err(Error::NoCapability) } else { Ok(answer.value) }
+    }
+
+    /// As many of them as one likes, without asking again.
+    pub fn generator(self) -> Result<random::Random, Error> {
+        let mut seed = [0; 8];
+        for pair in seed.chunks_exact_mut(2) {
+            let n = self.next()?;
+            (pair[0], pair[1]) = (n as u32, (n >> 32) as u32);
+        }
+        Ok(random::Random::new(seed))
+    }
+}
+
 /// Other threads in our address space that work for us, each on a stack of its own.
 pub struct Team {
     threads: Threads,
@@ -1677,8 +1705,9 @@ pub mod session {
     pub const FILE_SERVER: Sender = Sender(3);
     pub const SHELL: Sender = Sender(4);
     pub const FILE_BUFFER: u64 = 5;
+    pub const RANDOMNESS: Randomness = Randomness { server: Sender(6), reply: OWN };
     /// These are empty, for whatever the program likes: up to 10, and from 16 on.
-    pub const FIRST_FREE: u64 = 6;
+    pub const FIRST_FREE: u64 = 7;
     /// How many slots it has.
     pub const ALL_SLOTS: u64 = 48;
     /// If one of the first arguments names a file, a folder, or something in the network, then

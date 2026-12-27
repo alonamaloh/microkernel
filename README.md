@@ -18,6 +18,7 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
     CORES=8 ./boot.sh       # with more cores: normally there are 4
     ./type.sh               # boot a demo with many tests, type at the shell, check answers
     ./net.sh                # test the network, between the system and this Mac
+    ./random.sh             # test that random numbers differ after each start
     ./attack.sh             # run hostile user programs
     ./attack.sh tcg         # the same, emulated: this notices more kinds of bugs
     ./stability.sh          # check the proofs under several solver seeds
@@ -106,6 +107,13 @@ the files and folders that you name after it: only for reading, unless there is 
 the name. The network server works in the same way: a program can only connect to what you
 name, as in `fetch http://example.com/`. Another shell could have users instead, or anything else.
 
+`random/` is verified too: it makes random numbers with ChaCha20. The proof says that it computes
+exactly what the first half of the file describes, which one can compare with RFC 8439, that it
+gives out each part of the stream once, and that it keeps nothing it has given out. (That
+nobody can guess the numbers is what cryptographers believe about ChaCha20. Nobody can prove it.)
+The secret seed comes from the boot loader, here QEMU. The kernel passes it to one server and
+erases its own copy. Without a seed, that server refuses to answer. See `Randomness` in the library.
+
 `fat/` reads and writes disks with the FAT32 file system. It is tested, but not verified, and it need
 not be trusted either: only the file server uses it, which is an ordinary program. The same is true of the library
 [smoltcp](https://github.com/smoltcp-rs/smoltcp), which `net.rs` uses for TCP/IP.
@@ -127,7 +135,7 @@ A program that others start is made in another way: add its name to `children` i
 `user/build.sh`. See `parent.rs` and `child.rs`.
 
 To put a program on the disk, add it to `programs` in `kernel/make-disk.sh` too. It can
-print, read what the user types, ask the clock server, read files, use the network, and
+print, read what the user types, ask the clock server, get random numbers, read files, use the network, and
 borrow memory and more threads from the shell: see `session` in the library, and `primes.rs`.
 
 `trial/` is the first experiment with Verus, kept for reference.

@@ -5,6 +5,7 @@ user/build.sh builds for it. macOS makes it, so it is an ordinary FAT32 disk.
 
 Some things to try:
     guess                   a game
+    password                make a password that nobody can guess
     primes 3000000 4        count prime numbers with 4 threads
     primes &                the same without end, in the background
     programs                see what is running
@@ -13,5 +14,5 @@ Some things to try:
     serve / :80             show this disk to a browser: see README.md
 
 A program can only read the files and folders that you name after it, and change them only
-if you put a + before the name. It also has a folder of its own in data/. In the network, it can only connect to
-what you name.
+if you put a + before the name. It also has a folder of its own in data/. In the
+network, it can only connect to what you name.

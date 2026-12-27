@@ -95,6 +95,7 @@ extern "C" fn kmain() -> ! {
     // Which hostile program to run: attack.sh has QEMU put the number here.
     #[cfg(feature = "hostile")]
     let test = unsafe { ((machine::HIGH + 0x4900_0000) as *const u64).read_volatile() };
+    let mut seed = device_tree::take_seed();
     let end_of_ram = device_tree::end_of_ram();
     let mut cores = 0;
     device_tree::for_each_core(|_| cores += 1);
@@ -200,6 +201,11 @@ extern "C" fn kmain() -> ! {
             } else {
                 ctx.x[0] = 0;
             }
+        }
+        if p.is == Role::Randomness {
+            ctx.x[4] = seed.is_some() as u64;
+            ctx.x[..4].copy_from_slice(&seed.unwrap_or([0; 4]));
+            unsafe { (&raw mut seed).write_volatile(None) };
         }
         let ok = k.give_slots(t, p.segment);
         assert!(ok, "program {t} cannot have its slots");
