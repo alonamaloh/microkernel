@@ -41,10 +41,10 @@ wait_for() { # until this has been printed, but not for ever
         sleep 0.1
     done
 }
-trap 'rm -f "$log" "$disk" "$exchange" "$log.got"' EXIT
+trap 'rm -f "$log" "$disk" "$exchange" "$log.got" "$log.errors"' EXIT
 # The system may change these, and we look at them afterwards.
 ./make-disk.sh || exit 1
-disk=$log.img exchange=$log.exchange
+disk=$log.img exchange=$log.exchange.img
 cp target/disk.img "$disk" && cp target/exchange.img "$exchange"
 {
     # Wait for the shell, so that the other programs are done printing.
@@ -65,8 +65,8 @@ cp target/disk.img "$disk" && cp target/exchange.img "$exchange"
     printf 'copy programs/hello new/A long name.program\rremove new\rremove new/note.txt\rlist new\r'
     wait_for 'A long name.program$'
     # From one disk to the other, and back.
-    printf 'folder fat:new\rcopy new/A long name.program fat:new/A long name.program\rshow fat:readme.txt\r'
-    printf 'copy fat:new/A long name.program back\rback\rremove fat:new\rlist fat:\r'
+    printf 'folder fat:new\rcopy programs/hello fat:new/A long name.program\rcopy programs/hello fat:new/short\rshow fat:readme.txt\r'
+    printf 'copy fat:new/short back\rback\rremove fat:new\rlist fat:\r'
     wait_for 'readme.txt$'
     # This one has arguments, and tests what programs can do.
     printf 'check welcome.txt +new/check.txt nothing\r'
@@ -96,11 +96,13 @@ cp target/disk.img "$disk" && cp target/exchange.img "$exchange"
     sleep 0.5
     # Ctrl-C stops it. What comes after that is for the shell again.
     printf '\003list programs\rrun hello\r\004'
-} | DISK="$disk" EXCHANGE="$exchange" KEEP=1 tests/limit 60 ./boot.sh "${1:-hvf}" "$kernel" >"$log" 2>&1
+} | DISK="$disk" EXCHANGE="$exchange" KEEP=1 tests/limit 60 ./boot.sh "${1:-hvf}" "$kernel" >"$log" 2>"$log.errors"
+# QEMU complains when our drivers test on purpose what the disks may not do.
+grep -v "zero sized buffers" "$log.errors" >>"$log"
 output=$(<"$log")
 answers=$(sed -n 's/.*its square is \([0-9]*\).*/\1/p' <<<"$output")
 [ "$(grep -cE 'destroyed 1000 programs|crashed, and I noticed|stopped 100 programs|found 3001134 primes|answered 100 times|only access what I lend it|a team of 8 threads .* found 33860 primes' \
-    <<<"$output")" = 7 ] || answers="no children"
+    <<<"$output")" = 8 ] || answers="no children"
 # The sender prints twice using a page that the console server lends to it.
 grep -q 'numbers came through the queue, all in order' <<<"$output" || answers="no queue"
 missing=

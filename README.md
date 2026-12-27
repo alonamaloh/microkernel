@@ -20,6 +20,7 @@ need OpenSSL (`brew install openssl`).
     ./type.sh               # boot a demo with many tests, type at the shell, check answers
     ./net.sh                # test the network, between the system and this Mac
     ./random.sh             # test that random numbers differ after each start
+    ./crash.sh              # stop the machine at random moments, and check the disk
     ./attack.sh             # run hostile user programs
     ./attack.sh tcg         # the same, emulated: this notices more kinds of bugs
     ./stability.sh          # check the proofs under several solver seeds
@@ -36,6 +37,11 @@ http://localhost:8080. The disk is made from the folder `disk/`, so you can put 
 Changes are lost at the end, except with `KEEP=1 ./boot.sh`. (Then they last until something
 in that folder or our programs changes, as the disk is made anew.) Ctrl-D ends the session;
 Ctrl-A followed by X stops QEMU at any time.
+
+There are two disks. The first one is the system's own. `tools/disk/target/release/disk` reads and
+writes it on the Mac: call it without arguments to see how. The second one is an ordinary FAT32
+disk, made from the folder `exchange/`, which every other computer can read. In the shell, its files
+begin with `fat:`, as in `copy fat:readme.txt mine.txt`.
 
 ## What is verified
 
@@ -115,13 +121,22 @@ nobody can guess the numbers is what cryptographers believe about ChaCha20. Nobo
 The secret seed comes from the boot loader, here QEMU. The kernel passes it to one server and
 erases its own copy. Without a seed, that server refuses to answer. See `Randomness` in the library.
 
-`files/` is the beginning of a verified file system. So far, it says what a file system is, and
-proves that by a handle, one can neither learn anything about other files nor change them. It also has
-a sorted table on a disk, of any size, with a proof that it holds what was put there, also if the
-power fails at any moment. Nothing uses it yet. The plan is in [files/DESIGN.md](files/DESIGN.md).
+`files/` is a verified file system, with a format of our own. Its theorems say:
 
-`fat/` reads and writes disks with the FAT32 file system. It is tested, but not verified, and it need
-not be trusted either: only the file server uses it, which is an ordinary program. The same is true of the library
+- By a handle, nobody learns anything about other files, or changes them.
+- Whatever a program asks for, and however often, it only changes what the user has named with a `+`,
+  and what is in its own folder (`theorem_program_changes`), and only learns about what the user has
+  named (`theorem_program_learns`).
+- Every request does exactly what the specification says. If the power fails at any moment, then
+  either the old files are there, or the new ones.
+- No space is lost.
+
+The file server and the shell use this code. [files/DESIGN.md](files/DESIGN.md) explains how it works, and
+what the chain of proofs does not cover yet.
+
+`fat/` reads and writes disks with the FAT32 file system, for exchanging files with other computers. It
+is tested, but not verified, and it need not be trusted with anything else: only the server for the
+second disk uses it. The same is true of the library
 [smoltcp](https://github.com/smoltcp-rs/smoltcp), which `net.rs` uses for TCP/IP.
 
 `tls/` makes encrypted connections for `https`, with the libraries

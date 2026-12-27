@@ -238,16 +238,8 @@ pub open spec fn is_in_run(slots: Seq<Slot>, at: int, b: u64, data: Seq<u8>, j: 
 fn push_block(v: &mut Vec<u8>, c: &[u8; BLOCK])
     ensures final(v)@ == old(v)@ + c@,
 {
-    let mut i: usize = 0;
-    while i < BLOCK
-        invariant i <= BLOCK, v@ == old(v)@ + c@.take(i as int),
-        decreases BLOCK - i,
-    {
-        v.push(c[i]);
-        i += 1;
-        assert(v@ =~= old(v)@ + c@.take(i as int));
-    }
-    assert(c@.take(i as int) =~= c@);
+    v.extend_from_slice(c.as_slice());
+    assert(v@ =~= old(v)@ + c@);
 }
 
 proof fn lemma_place(b: int, n: nat)

@@ -12,11 +12,24 @@ The aim is one complete chain of proofs, from what the user types down to the di
 |---|---|---|---|
 | 1 | What a file system is (`src/lib.rs`) | By a handle, one learns nothing about other files, and changes nothing else | done |
 | 2 | A model of the disk (`src/disk.rs`) | Nothing: this is what we rely on, see below | done |
-| 3 | A tree of blocks on the disk, which works like a large sorted table | It holds what was put there, also after a power failure | done (`src/store.rs`, `node.rs`, `tree.rs`), and tested with simulated power failures |
-| 4 | Folders and files in that table | They behave exactly as layer 1 says | |
-| 5 | The file server: requests, buffers, badges | Every answer is the one from layer 1, for the handle that belongs to the badge | |
-| 6 | The part of the shell that decides who gets which handle | It gives out what the user has named, and nothing else | |
-| 7 | All of it together, with the theorems about the kernel | The sentence at the top | |
+| 3 | A tree of blocks on the disk, which works like a large sorted table (`src/store.rs`, `node.rs`, `tree.rs`), and a cache (`src/cache.rs`) | It holds what was put there, also after a power failure. The cache changes nothing about that | done |
+| 4 | Folders and files in that table (`src/volume.rs`) | They behave exactly as layer 1 says, and no space is lost | done |
+| 5 | The file server (`src/server.rs`) | Every answer is the one from layer 1, for the handle that belongs to the badge | done |
+| 6 | Which rights a command gives (`src/whole.rs`) | What the user has named, and nothing else | done |
+| 7 | All of it together (`src/whole.rs`) | The sentence at the top, for a program with these rights | done, except for the connections below |
+
+## What the chain does not cover yet
+
+The theorems are about the library. These steps from there to the running system are not proved:
+
+- **`user/src/bin/files.rs`** calls the library with the badge and the contents of a message, and sends the
+  answer. It has to use the right badge, and must not look at a buffer that somebody can still change.
+- **`user/src/bin/shell.rs`** asks for the rights that the library lists, and gives them to the program that
+  it starts, and to nobody else. It may give fewer: words that mean something in the network are no files.
+- **The kernel** guarantees that badges are genuine, and that programs only have what they have been
+  given: these are theorems too. But nobody has proved yet that they fit together with these here.
+- **The disk driver** has to be right, and the disk as in our model.
+- **`Volume::open`** relies on this: if a disk looks like one of ours, then only our code has written to it.
 
 Layer 1 also says what remains visible: whether the folder that a named file belongs in exists,
 and whether the disk is full. (And time: how long an answer takes. No theorem here is about that.)
@@ -28,7 +41,7 @@ and whether the disk is full. (And time: how long an answer takes. No theorem he
   this in any combination. What was there before the flush is safe.
 - Each sector of 512 bytes is written completely, or not at all. Only the root needs this.
 
-The driver is in between, so it has to be proved later as well. It stays on the list until then.
+The driver is in between, so it has to be proved later as well.
 
 ## Never overwrite what is in use
 
@@ -60,14 +73,13 @@ cover a power failure at any moment, also in the middle of a function.
 
 ## Folders and files in the table
 
-This is the plan for layer 4.
+This is layer 4.
 
 - Every folder and file has a number that is never used again. The keys are "folder, name" for an entry,
   with the number and the length as its value, and "file, position" for 1 KB of contents.
 - The contents are in the table itself, not in blocks of their own. So the proof of this layer is only
   about a table, and needs to know nothing about blocks. The price is speed, as every piece goes
-  through the tree. A cache for blocks that are not on the disk yet should make up for most of that,
-  and it belongs in layer 3, where it changes nothing for the others.
+  through the tree. The cache makes up for most of that: 1 MB is read in about 20 ms, and written in 100.
 - A new file is written under a number that no folder mentions, with a note that it is unfinished. One
   last change gives it a name, and takes that from the old file, if there is one.
 - What nobody needs any more gets such a note too, and is removed afterwards, bit by bit. If the power
@@ -80,5 +92,5 @@ Its proof would be much harder: it changes things in place, in an order that mat
 long has two names; and large and small letters are the same in some places. After a power
 failure, blocks can be lost. Files end at 4 GB, and finding a file means reading its whole folder.
 
-`fat/` could stay for exchanging files with other computers, as a server of its own that nobody
-needs to trust with anything else.
+So `fat/` stays for exchanging files with other computers, on a second disk, with a server of its own that
+nobody needs to trust with anything else.

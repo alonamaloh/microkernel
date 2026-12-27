@@ -251,8 +251,9 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
     let registers = |kind| {
         pci::registers(kind).and_then(|(start, end)| memory(start, (end - start) / 4096, true))
     };
-    let driver = |l: &mut List, space, kind, interrupt, requests| slots([
-        send(TO_CONSOLE, 5),
+    let driver = |l: &mut List, badge, space, kind, interrupt, requests| slots([
+        // Each server prints lines of its own.
+        send(TO_CONSOLE, badge),
         Supplies::range(Kind::Threads, space..space + 1),
         l.supplies.slots(BOOT_SLOTS),
         l.supplies.memory(64, false),
@@ -264,7 +265,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
         l.supplies.memory(64, true),
         l.supplies.memory(64, true),
     ]);
-    let caps = driver(&mut l, disk_space, pci::Kind::Disk, DISK_INTERRUPT, TO_DISK);
+    let caps = driver(&mut l, 10, disk_space, pci::Kind::Disk, DISK_INTERRUPT, TO_DISK);
     l.add(image!("disk"), 2, few, caps).is = Role::DiskDriver;
 
     // The file server has a buffer of 64 KB for each client, and uses the rest for what it has to
@@ -272,7 +273,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
     // for each handle.
     let for_files = if demo { 1152 } else { l.supplies.pages() / 32 + 65 * 16 };
     let caps = slots([
-        send(TO_CONSOLE, 5),
+        send(TO_CONSOLE, 11),
         own(TO_FILES),
         send(TO_DISK, 1),
         l.supplies.memory(for_files, false),
@@ -281,10 +282,10 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
     l.add(image!("files"), 2, 8 * BOOT_SLOTS, caps);
 
     // The same for the second disk, which has another file system. It has a table of handles.
-    let caps = driver(&mut l, exchange_space, pci::Kind::Exchange, EXCHANGE_INTERRUPT, TO_EXCHANGE_DISK);
+    let caps = driver(&mut l, 12, exchange_space, pci::Kind::Exchange, EXCHANGE_INTERRUPT, TO_EXCHANGE_DISK);
     l.add(image!("disk"), 2, few, caps).is = Role::ExchangeDriver;
     let caps = slots([
-        send(TO_CONSOLE, 5),
+        send(TO_CONSOLE, 13),
         own(TO_EXCHANGE),
         send(TO_EXCHANGE_DISK, 1),
         own(REPLY_TO_EXCHANGE),
@@ -303,7 +304,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
     // as they expect.
     if !demo {
         let caps = slots([
-            send(TO_CONSOLE, 5),
+            send(TO_CONSOLE, 14),
             Supplies::range(Kind::Threads, network_space..network_space + 1),
             l.supplies.slots(BOOT_SLOTS),
             // Its own memory, the pages for requests and answers, and buffers for packets.

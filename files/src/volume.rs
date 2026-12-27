@@ -189,6 +189,12 @@ pub open spec fn entry_ok(t: Look, ids: Items, p: Place) -> bool {
     &&& t(entry_key(ids[up].id, p.last())) matches Some(v) && item_in(v) == Some(ids[p])
 }
 
+pub open spec fn no_piece_lost(t: Look, ids: Items) -> bool {
+    forall|id: u64, i: u64| (#[trigger] t(piece_key(id, i))) is Some ==> t(note_key(id)) is Some || is_file(ids, id)
+}
+
+pub open spec fn is_file(ids: Items, id: u64) -> bool { exists|p: Place| #[trigger] ids.contains_key(p) && !ids[p].is_folder && ids[p].id == id }
+
 /// Is everything in order? All numbers so far are less than `next`.
 pub open spec fn good(t: Look, ids: Items, next: u64) -> bool {
     &&& ids.contains_key(seq![]) && ids[seq![]] == (Item { is_folder: true, id: 0, size: 0 })
@@ -197,6 +203,9 @@ pub open spec fn good(t: Look, ids: Items, next: u64) -> bool {
     &&& forall|p: Place, q: Place| #[trigger] ids.contains_key(p) && #[trigger] ids.contains_key(q) && ids[p].id == ids[q].id ==> p == q
     // Only what has no name is to be removed.
     &&& forall|id: u64| (#[trigger] t(note_key(id))) is Some ==> id < next && is_unused(ids, id)
+    // NO SPACE IS LOST: every piece belongs to something that has a name, or a note says that it
+    // has to go. (New files have such a note until they get their name.)
+    &&& no_piece_lost(t, ids)
     // No entry that we do not know about.
     &&& forall|f: u64, n: Name| (#[trigger] t(entry_key(f, n))) is Some ==>
             exists|p: Place| #[trigger] ids.contains_key(p) && ids[p].is_folder && ids[p].id == f && ids.contains_key(p.push(n))
@@ -263,7 +272,7 @@ proof fn lemma_unnoticed(t: Look, u: Look, ids: Items, next: u64, more: u64)
         good(t, ids, next), next <= more,
         forall|f: u64, n: Name| #[trigger] u(entry_key(f, n)) == t(entry_key(f, n)),
         forall|f: u64, i: u64| !is_unused(ids, f) ==> #[trigger] u(piece_key(f, i)) == t(piece_key(f, i)),
-        forall|id: u64| (#[trigger] u(note_key(id))) is Some ==> id < more && is_unused(ids, id),
+        forall|id: u64| (#[trigger] u(note_key(id))) is Some ==> id < more && is_unused(ids, id), no_piece_lost(u, ids),
     ensures good(u, ids, more), files_of(u, ids) == files_of(t, ids),
 {
     assert forall|p: Place| #[trigger] ids.contains_key(p) implies ids[p].id < more && (p.len() > 0 ==> entry_ok(u, ids, p))
@@ -296,6 +305,7 @@ proof fn lemma_named(t: Look, u: Look, ids: Items, next: u64, more: u64, p: Plac
         forall|f: u64, n: Name| !(f == ids[p.drop_last()].id && n == p.last()) ==> #[trigger] u(entry_key(f, n)) == t(entry_key(f, n)),
         forall|f: u64, i: u64| !is_unused(ids, f) ==> #[trigger] u(piece_key(f, i)) == t(piece_key(f, i)),
         forall|id: u64| (#[trigger] u(note_key(id))) is Some ==> id < more && is_unused(ids.insert(p, item), id),
+        no_piece_lost(u, ids.insert(p, item)),
     ensures
         good(u, ids.insert(p, item), more),
         files_of(u, ids.insert(p, item)) == files_of(t, ids).insert(p,
@@ -368,7 +378,7 @@ proof fn lemma_unnamed(t: Look, u: Look, ids: Items, next: u64, p: Place)
         u(entry_key(ids[p.drop_last()].id, p.last())) is None,
         forall|f: u64, n: Name| !(f == ids[p.drop_last()].id && n == p.last()) ==> #[trigger] u(entry_key(f, n)) == t(entry_key(f, n)),
         forall|f: u64, i: u64| #[trigger] u(piece_key(f, i)) == t(piece_key(f, i)),
-        forall|id: u64| (#[trigger] u(note_key(id))) is Some ==> id < next && is_unused(ids.remove(p), id),
+        forall|id: u64| (#[trigger] u(note_key(id))) is Some ==> id < next && is_unused(ids.remove(p), id), no_piece_lost(u, ids.remove(p)),
     ensures good(u, ids.remove(p), next), files_of(u, ids.remove(p)) == files_of(t, ids).remove(p),
 {
     let new = ids.remove(p);
@@ -559,16 +569,7 @@ fn prefix_of(kind: u8, id: u64) -> (v: Vec<u8>)
 fn push_all(v: &mut Vec<u8>, s: &[u8])
     ensures final(v)@ == old(v)@ + s@,
 {
-    let mut i: usize = 0;
-    while i < s.len()
-        invariant i <= s@.len(), v@ == old(v)@ + s@.take(i as int),
-        decreases s@.len() - i,
-    {
-        v.push(s[i]);
-        i += 1;
-        assert(v@ =~= old(v)@ + s@.take(i as int));
-    }
-    assert(s@.take(i as int) =~= s@);
+    v.extend_from_slice(s);
     assert(v@ =~= old(v)@ + s@);
 }
 
@@ -754,7 +755,7 @@ impl<D: Device> Volume<D> {
     }
 
     pub open spec fn has_new(self, n: NewFile) -> bool {
-        &&& n.id < self.next && is_unused(self.ids@, n.id)
+        &&& n.id < self.next && is_unused(self.ids@, n.id) && self.look()(note_key(n.id)) is Some
         &&& has_pieces(self.look(), n.id, n.size) && contents(self.look(), n.id, n.size) == n.data@
     }
 
@@ -1020,24 +1021,15 @@ impl<D: Device> Volume<D> {
                 assert(piece@.len() == piece_len(file.size as int, i as int));
             }
             let stop = if ((piece.len() - skip) as u64) < end - at { piece.len() } else { skip + (end - at) as usize };
-            let mut j = skip;
             let ghost first = at;
-            while j < stop
-                invariant
-                    skip <= j <= stop <= piece@.len(), piece@.len() <= 1024, at == first + (j - skip), first % 1024 == skip, first / 1024 == i,
-                    start <= first, at <= end <= file.size, first + (stop - skip) <= end,
-                    data == contents(v0.look(), file.id, file.size), v0.look()(piece_key(file.id, i)) == Some(piece@),
-                    out@ == data.subrange(start as int, at as int), data.len() == file.size,
-                decreases stop - j,
-            {
-                proof {
-                    assert(at as int / 1024 == i && at as int % 1024 == j);
-                    assert(data[at as int] == piece@[j as int]);
+            push_all(&mut out, vstd::slice::slice_subrange(piece.as_slice(), skip, stop));
+            at += (stop - skip) as u64;
+            proof {
+                assert(out@ =~= data.subrange(start as int, at as int)) by {
+                    assert forall|x: int| first <= x < at implies data[x] == piece@[skip + (x - first)] by {
+                        assert(x / 1024 == i && x % 1024 == skip + (x - first));
+                    }
                 }
-                out.push(piece[j]);
-                at += 1;
-                j += 1;
-                assert(out@ =~= data.subrange(start as int, at as int));
             }
         }
         Ok(out)
@@ -1129,6 +1121,27 @@ proof fn lemma_folder_prefix(id: u64, k: Key)
     assert(k =~= folder_prefix(id) + k.skip(9)) by { assert(forall|i: int| 0 <= i < 9 ==> k.take(9)[i] == k[i]); }
 }
 
+/// If the first key from here on is no piece of this file, then there are none.
+proof fn lemma_no_more_pieces(t: Look, id: u64, x: Option<Key>)
+    requires
+        match x {
+            Some(x) => !less(x, file_prefix(id)) && !starts_with(x, file_prefix(id))
+                && forall|k: Key| !less(k, file_prefix(id)) && less(k, x) ==> (#[trigger] t(k)) is None,
+            None => forall|k: Key| !less(k, file_prefix(id)) ==> (#[trigger] t(k)) is None,
+        },
+    ensures forall|i: u64| (#[trigger] t(piece_key(id, i))) is None,
+{
+    reveal(piece_key);
+    let p = file_prefix(id);
+    assert(p + seq![] =~= p);
+    assert forall|i: u64| (#[trigger] t(piece_key(id, i))) is None by {
+        lemma_same_start(p, le(i), seq![]);
+        if let Some(x) = x {
+            if !less(p + le(i), x) { lemma_between(p, seq![], le(i), x); }
+        }
+    }
+}
+
 /// If the first key from here on is no entry of this folder, then there are none.
 proof fn lemma_no_more_entries(t: Look, id: u64, from: Name, x: Option<Key>)
     requires
@@ -1166,6 +1179,7 @@ proof fn lemma_keeps<D: Device>(new: Volume<D>, old: Volume<D>, id: u64)
         old.next <= new.next,
         forall|f: u64| f != id && f < old.next && is_unused(old.ids@, f) ==> #[trigger] is_unused(new.ids@, f),
         forall|f: u64, i: u64| f != id && f < old.next && is_unused(old.ids@, f) ==> #[trigger] new.look()(piece_key(f, i)) == old.look()(piece_key(f, i)),
+        forall|f: u64| f != id && (#[trigger] old.look()(note_key(f))) is Some ==> new.look()(note_key(f)) is Some,
     ensures new.keeps(old, id),
 {
     assert forall|n: NewFile| #[trigger] old.has_new(n) && n.id != id implies new.has_new(n) by {
@@ -1406,14 +1420,17 @@ impl<D: Device> Volume<D> {
             }
             let r = r?;
             let ghost v2 = *self;
-            let (key, is_last) = match r {
-                Some(e) => if begins_with(&e.key, &prefix) { (e.key, false) } else { (note_key_of(id), true) },
+            let (key, is_last) = match &r {
+                Some(e) => if begins_with(&e.key, &prefix) { (copy_of(e.key.as_slice(), 0, e.key.len()), false) } else { (note_key_of(id), true) },
                 None => (note_key_of(id), true),
             };
             if key.len() > LONGEST_KEY { return Ok(false); }
             proof {
+                if r is Some { assert(r->0.key@.subrange(0, r->0.key@.len() as int) =~= r->0.key@); }
                 lemma_keys();
-                if !is_last { lemma_file_prefix(id, key@); }
+                if !is_last { lemma_file_prefix(id, key@); } else {
+                    lemma_no_more_pieces(v2.look(), id, if r is Some { Some(r->0.key@) } else { None });
+                }
                 lemma_unnoticed(v2.look(), put(v2.look(), key@, None), v2.ids@, next, next);
             }
             let r = self.step(key, None, next);
@@ -1429,6 +1446,24 @@ impl<D: Device> Volume<D> {
             }
         }
         Ok(false)
+    }
+}
+
+/// Whatever loses its name gets a note.
+proof fn lemma_nothing_lost(t: Look, u: Look, ids: Items, next: u64, new: Items, p: Place)
+    requires
+        good(t, ids, next), forall|f: u64, i: u64| #[trigger] u(piece_key(f, i)) == t(piece_key(f, i)),
+        forall|q: Place| q != p && #[trigger] ids.contains_key(q) ==> new.contains_key(q) && new[q] == ids[q],
+        ids.contains_key(p) && !ids[p].is_folder ==> u(note_key(ids[p].id)) is Some,
+        forall|f: u64| (#[trigger] t(note_key(f))) is Some ==> u(note_key(f)) is Some || is_file(new, f),
+    ensures no_piece_lost(u, new),
+{
+    assert forall|f: u64, i: u64| (#[trigger] u(piece_key(f, i))) is Some implies u(note_key(f)) is Some || is_file(new, f) by {
+        assert(t(piece_key(f, i)) is Some);
+        if t(note_key(f)) is None {
+            let q = choose|q: Place| #[trigger] ids.contains_key(q) && !ids[q].is_folder && ids[q].id == f;
+            if q != p { assert(new.contains_key(q) && new[q] == ids[q]); }
+        }
     }
 }
 
@@ -1668,6 +1703,8 @@ impl<D: Device> Volume<D> {
                     assert(t(note_key(x)) is Some);
                 }
             }
+            assert(ids.contains_key(p) && ids[p] == item);
+            lemma_nothing_lost(t, u, v0.ids@, v0.next, ids, p);
             lemma_named(t, u, v0.ids@, v0.next, v0.next, p, item);
         }
         let next = self.next;
@@ -1757,6 +1794,7 @@ impl<D: Device> Volume<D> {
             assert forall|x: u64| (#[trigger] u(note_key(x))) is Some implies x < id + 1 && is_unused(ids, x) by {
                 assert(t(note_key(x)) is Some);
             }
+            lemma_nothing_lost(t, u, v0.ids@, v0.next, ids, p);
             lemma_named(t, u, v0.ids@, id, (id + 1) as u64, p, item);
         }
         let r = self.change(&cs, id + 1, Ghost(ids));
@@ -1943,6 +1981,7 @@ impl<D: Device> Volume<D> {
                     assert(!v0.files().contains_key(p.push(n)));
                 }
             }
+            lemma_nothing_lost(t, u, v0.ids@, v0.next, ids, p);
             lemma_unnamed(t, u, v0.ids@, v0.next, p);
         }
         let next = self.next;

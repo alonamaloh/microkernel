@@ -37,7 +37,7 @@ pids+=($!)
 pids+=($!)
 { (cd ../files && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
     cargo test -q --release) >target/files_test.log 2>&1 \
-    && echo "table on a disk, with 1500 power failures: passed" \
+    && echo "file system on a simulated disk, with 2100 power failures: passed" \
     || { cat target/files_test.log; exit 1; }; } &
 pids+=($!)
 { (cd ../fat && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \

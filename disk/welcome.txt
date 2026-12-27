@@ -1,7 +1,7 @@
 Welcome! This text is a file on the disk.
 
 The disk is made from the folder disk/ of the project, with the programs that
-user/build.sh builds for it. macOS makes it, so it is an ordinary FAT32 disk.
+user/build.sh builds for it. It has our own file system.
 
 Some things to try:
     guess                   a game
@@ -12,6 +12,8 @@ Some things to try:
     stop                    stop it
     date                    what day is it?
     fetch https://www.debian.org/   show a web page
+    list fat:               a second disk, which other computers can read too
+    copy fat:readme.txt x   copy a file from there
     serve / :80             show this disk to a browser: see README.md
 
 A program can only read the files and folders that you name after it, and change them only

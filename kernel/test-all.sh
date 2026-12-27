@@ -44,6 +44,7 @@ PATH="$bin:$PATH" cargo build -q --target-dir target/normal || { echo "FAILED: b
 one hvf 4; one hvf 1; one hvf 8
 ./net.sh hvf 2>/dev/null | last hvf
 ./random.sh hvf | last hvf
+./crash.sh 2>/dev/null | last hvf
 wait
 # These need a lot of memory, or cores.
 MEMORY=4G ./type.sh | last '4 GB'

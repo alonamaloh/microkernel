@@ -134,16 +134,9 @@ pub fn copy_of(s: &[u8], from: usize, to: usize) -> (r: Vec<u8>)
     requires from <= to <= s@.len(),
     ensures r@ == s@.subrange(from as int, to as int),
 {
-    let mut r = Vec::with_capacity(to - from);
-    let mut i = from;
-    while i < to
-        invariant from <= i <= to <= s@.len(), r@ == s@.subrange(from as int, i as int),
-        decreases to - i,
-    {
-        r.push(s[i]);
-        i += 1;
-        assert(r@ =~= s@.subrange(from as int, i as int));
-    }
+    let mut r: Vec<u8> = Vec::with_capacity(to - from);
+    r.extend_from_slice(vstd::slice::slice_subrange(s, from, to));
+    assert(r@ =~= s@.subrange(from as int, to as int));
     r
 }
 
@@ -193,6 +186,66 @@ pub fn read_node(s: &[u8; BLOCK]) -> (r: Option<Vec<Entry>>)
         i += 1;
     }
     assert(pairs(v@) + Seq::<Pair>::empty() =~= pairs(v@));
+    Some(v)
+}
+
+/// Where an entry is in a block: the key begins at `key`, the value at `value`, and ends at `end`.
+pub struct Span {
+    pub key: usize,
+    pub value: usize,
+    pub end: usize,
+}
+
+impl Span {
+    pub open spec fn ok(self) -> bool { self.key <= self.value <= self.end <= BLOCK }
+
+    pub open spec fn pair(self, s: Seq<u8>) -> Pair {
+        (s.subrange(self.key as int, self.value as int), s.subrange(self.value as int, self.end as int))
+    }
+}
+
+pub open spec fn span_pairs(s: Seq<u8>, v: Seq<Span>) -> Seq<Pair> { Seq::new(v.len(), |i: int| v[i].pair(s)) }
+
+pub open spec fn spans_ok(v: Seq<Span>) -> bool { forall|i: int| 0 <= i < v.len() ==> (#[trigger] v[i]).ok() }
+
+/// The same as `read_node`, but this only says where everything is. It is much faster.
+pub fn find_entries(s: &[u8; BLOCK]) -> (r: Option<Vec<Span>>)
+    ensures match r {
+        Some(v) => parse(s@) == Some(span_pairs(s@, v@)) && spans_ok(v@),
+        None => parse(s@) is None,
+    },
+{
+    let count = get_short(s, 0);
+    let mut v: Vec<Span> = Vec::with_capacity(count);
+    let mut at: usize = 2;
+    let mut i: usize = 0;
+    assert(parse_from(s@, 2, count as nat) matches Some(x) ==> span_pairs(s@, v@) + x =~= x);
+    while i < count
+        invariant
+            i <= count, count == short(s@, 0), 2 <= at <= BLOCK, s@.len() == BLOCK, spans_ok(v@),
+            match (parse(s@), parse_from(s@, at as int, (count - i) as nat)) {
+                (Some(all), Some(rest)) => all == span_pairs(s@, v@) + rest,
+                (None, None) => true,
+                _ => false,
+            },
+        decreases count - i,
+    {
+        if at + 4 > BLOCK { return None; }
+        let (k, l) = (get_short(s, at), get_short(s, at + 2));
+        if k > LONGEST_KEY || l > LONGEST_VALUE || at + 4 + k + l > BLOCK { return None; }
+        let e = Span { key: at + 4, value: at + 4 + k, end: at + 4 + k + l };
+        let ghost before = v@;
+        v.push(e);
+        proof {
+            assert(span_pairs(s@, v@) =~= span_pairs(s@, before).push(e.pair(s@)));
+            if let Some(rest) = parse_from(s@, at + 4 + k + l, (count - i - 1) as nat) {
+                assert(span_pairs(s@, before) + (seq![e.pair(s@)] + rest) =~= span_pairs(s@, v@) + rest);
+            }
+        }
+        at = at + 4 + k + l;
+        i += 1;
+    }
+    assert(span_pairs(s@, v@) + Seq::<Pair>::empty() =~= span_pairs(s@, v@));
     Some(v)
 }
 

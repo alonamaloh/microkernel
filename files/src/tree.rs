@@ -1915,6 +1915,73 @@ proof fn lemma_first_above(e: Seq<Pair>, kids: Seq<Tree>, h: nat, lo: Key, hi: O
     }
 }
 
+/// Read a node of a tree, to search in it.
+fn load_spans<D: Device>(store: &mut Store<D>, p: Ptr, e: Ghost<Seq<Pair>>) -> (r: Result<([u8; BLOCK], Vec<Span>), Problem>)
+    requires
+        old(store).ok(), !old(store).failed, old(store).live().contains_key(p.block as int),
+        parse(old(store).live()[p.block as int]) == Some(e@), sum_of(old(store).live()[p.block as int]) == p.sum,
+    ensures
+        final(store).ok(), is_later(*final(store), *old(store)), final(store).live() == old(store).live(),
+        r matches Ok((s, v)) ==> !final(store).failed && span_pairs(s@, v@) == e@ && spans_ok(v@) && final(store).log == old(store).log,
+        r matches Err(p) ==> p == Problem::Disk && final(store).failed,
+{
+    let mut block = [0u8; BLOCK];
+    store.read(p.block, &mut block)?;
+    if checksum(&block) == p.sum {
+        if let Some(v) = find_entries(&block) { return Ok((block, v)); }
+    }
+    // See `load`.
+    assert(false);
+    store.failed = true;
+    Err(Problem::Disk)
+}
+
+fn route_in(s: &[u8; BLOCK], v: &Vec<Span>, key: &Vec<u8>) -> (i: usize)
+    requires v@.len() > 0, spans_ok(v@),
+    ensures i == route(span_pairs(s@, v@), key@, v@.len()), i < v@.len(),
+{
+    let ghost e = span_pairs(s@, v@);
+    let mut n = v.len();
+    while n > 1
+        invariant 1 <= n <= v@.len(), spans_ok(v@), e == span_pairs(s@, v@), route(e, key@, v@.len()) == route(e, key@, n as nat),
+        decreases n,
+    {
+        let x = &v[n - 1];
+        assert(e[n - 1] == x.pair(s@) && v@[n - 1].ok());
+        if !is_less(key.as_slice(), vstd::slice::slice_subrange(s, x.key, x.value)) { return n - 1; }
+        n -= 1;
+    }
+    0
+}
+
+fn place_in(s: &[u8; BLOCK], v: &Vec<Span>, key: &Vec<u8>, lo: Ghost<Key>, hi: Ghost<Option<Key>>) -> (p: usize)
+    requires ordered(span_pairs(s@, v@), 0, lo@, hi@), spans_ok(v@),
+    ensures is_place(span_pairs(s@, v@), key@, p as int),
+{
+    let ghost e = span_pairs(s@, v@);
+    let mut p: usize = 0;
+    while p < v.len()
+        invariant
+            p <= v@.len(), e == span_pairs(s@, v@), ordered(e, 0, lo@, hi@), spans_ok(v@),
+            forall|i: int| 0 <= i < p ==> less((#[trigger] e[i]).0, key@),
+        decreases v@.len() - p,
+    {
+        let x = &v[p];
+        assert(e[p as int] == x.pair(s@) && v@[p as int].ok());
+        if !is_less(vstd::slice::slice_subrange(s, x.key, x.value), key.as_slice()) {
+            assert forall|i: int| p <= i < e.len() implies !less((#[trigger] e[i]).0, key@) by {
+                if i > p {
+                    assert(less(e[p as int].0, e[i].0));
+                    if less(e[i].0, key@) { lemma_less(e[p as int].0, e[i].0, key@); }
+                }
+            }
+            return p;
+        }
+        p += 1;
+    }
+    p
+}
+
 fn first_from<D: Device>(store: &mut Store<D>, ptr: Ptr, h: u64, key: &Vec<u8>, t: Ghost<Tree>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
     -> (r: Result<Option<Entry>, Problem>)
     requires
@@ -1928,22 +1995,24 @@ fn first_from<D: Device>(store: &mut Store<D>, ptr: Ptr, h: u64, key: &Vec<u8>, 
     decreases h,
 {
     let ghost (e, kids, g) = (t@.entries, t@.kids, (h - 1) as nat);
-    let mut v = load(store, ptr, Ghost(e))?;
+    let (block, v) = load_spans(store, ptr, Ghost(e))?;
+    let ghost b = block@;
     if h == 0 {
-        let p = place_of(&v, key, lo, hi);
+        let p = place_in(&block, &v, key, lo, hi);
         proof { lemma_first_at_bottom(e, kids, lo@, hi@, key@, p as int); }
         if p == v.len() { return Ok(None); }
-        assert(pairs(v@)[p as int] == v@[p as int].pair());
-        return Ok(Some(v.swap_remove(p)));
+        let x = &v[p];
+        assert(x.ok() && span_pairs(b, v@)[p as int] == x.pair(b));
+        return Ok(Some(Entry { key: copy_of(&block, x.key, x.value), value: copy_of(&block, x.value, x.end) }));
     }
-    let i = route_to(&v, key);
+    let i = route_in(&block, &v, key);
     let mut j = i;
     let ghost s1 = *store;
     loop
         invariant
             h > 0, g == h - 1, store.ok(), !store.failed, is_later(*store, *old(store)), old(store).ok(), !old(store).failed,
             store.live() == old(store).live(), store.log == old(store).log,
-            i == route(e, key@, e.len()), i <= j < v@.len(), pairs(v@) == e, e == t@.entries, kids == t@.kids,
+            i == route(e, key@, e.len()), i <= j < v@.len(), span_pairs(b, v@) == e, spans_ok(v@), b == block@, e == t@.entries, kids == t@.kids,
             shape(t@, h as nat, lo@, hi@), is_on(old(store).live(), t@, h as nat),
             forall|q: int, x: Key| i <= q < j && !less(x, key@) ==> #[trigger] find(kids[q], g, x) is None,
         decreases v@.len() - j,
@@ -1951,11 +2020,12 @@ fn first_from<D: Device>(store: &mut Store<D>, ptr: Ptr, h: u64, key: &Vec<u8>, 
         proof {
             assert(shape(kids[j as int], g, low(e, j as int, lo@), high(e, j as int, hi@)));
             assert(points_to(e[j as int].1, kids[j as int]));
-            assert(pairs(v@)[j as int] == v@[j as int].pair());
+            assert(span_pairs(b, v@)[j as int] == v@[j as int].pair(b) && v@[j as int].ok());
             assert(is_on(old(store).live(), kids[j as int], g));
         }
         let ghost before = *store;
-        let kid = read_pointer(&v[j].value);
+        let x = &v[j];
+        let kid = read_pointer(&copy_of(&block, x.value, x.end));
         let r = match first_from(store, kid, h - 1, key, Ghost(kids[j as int]), Ghost(low(e, j as int, lo@)), Ghost(high(e, j as int, hi@))) {
             Ok(r) => r,
             Err(p) => {

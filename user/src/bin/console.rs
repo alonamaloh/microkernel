@@ -17,7 +17,9 @@ const CLIENTS: Receiver = Receiver(0);
 const REPLY: Sender = Sender(1); // to whoever wants to use its page
 /// The clients from the boot table can print pages.
 const PAGE_CLIENTS: usize = 5;
-/// Others have badges from here on: the shell chooses them. See `session` in the library.
+/// Up to here, badges are for servers. They all look like client 5, but each has its own lines.
+const SERVERS: usize = 99;
+/// The shell chooses all others, for the programs that it starts. See `session` in the library.
 const MAX_BADGE: usize = 400;
 const SHELL: usize = 3;
 
@@ -65,7 +67,7 @@ impl Screen {
             if self.at_line_start {
                 if client != KERNEL && self.shows_clients {
                     // Programs that the shell has started look like the shell.
-                    let shown = if client > PAGE_CLIENTS { SHELL } else { client };
+                    let shown = if client > SERVERS { SHELL } else { client.min(PAGE_CLIENTS) };
                     for b in [b'[', b'0' + shown as u8, b']', b' '] {
                         put(b);
                     }
