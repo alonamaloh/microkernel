@@ -60,6 +60,16 @@ fn many_at_once(
         sum += answers.receive().unwrap().value;
     }
     assert_eq!(sum, (2..MANY as u64 + 2).map(|n| n * n).sum::<u64>());
+    // Take the endpoint back from all of them. In between, nobody can pass it on.
+    let first = threads.get(0);
+    first.stop().unwrap();
+    assert_eq!(user::revoke_some(answers.0), Err(Error::Unfinished));
+    let gift = Gift { slot: answers.0, rights: SEND };
+    assert_eq!(first.give(gift, 5), Err(Error::InUse));
+    assert_eq!(endpoints.close(answers), Err(Error::InUse));
+    user::revoke(answers.0).unwrap();
+    first.give(gift, 5).unwrap();
+    user::revoke(answers.0).unwrap();
     for (n, place) in programs.iter_mut().enumerate().rev() {
         let thread = threads.get(n);
         let (loaded, some) = place.take().unwrap();
@@ -170,6 +180,27 @@ extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoin
     large.write(place).unwrap()[5] = 6;
     assert_eq!(large.read(place + 512).unwrap()[5], 6);
     memory = large.merge(rest).unwrap();
+
+    // Memory with very many copies. While we take it back, we cannot divide it either.
+    // That is also true if the copies go away in another way, until we have finished.
+    let (shared, rest) = memory.split(2, EMPTY_SLOTS[0]).unwrap();
+    let many = slots.take(100, EMPTY_SLOTS[1]).unwrap();
+    let holder = threads.get(1);
+    holder.equip(many).unwrap();
+    for slot in 0..100 {
+        holder.give(shared.lend_to_read(), slot).unwrap();
+    }
+    assert_eq!(user::revoke_some(shared.slot), Err(Error::Unfinished));
+    assert_eq!(holder.give(shared.lend_to_read(), 0), Err(Error::InUse));
+    for slot in 0..100 {
+        let _ = holder.drop_slot(slot);
+    }
+    assert_eq!(shared.split(1, EMPTY_SLOTS[2]).err(), Some(Error::InUse));
+    shared.take_back(true).unwrap();
+    let (one, two) = shared.split(1, EMPTY_SLOTS[2]).unwrap();
+    memory = one.merge(two).unwrap().merge(rest).unwrap();
+    holder.unequip().unwrap();
+    slots.put_back(many).unwrap();
 
     // One can also give away a part of the threads. The numbers in it start from 0.
     let (few, rest) = threads.split(3, EMPTY_SLOTS[0]).unwrap();

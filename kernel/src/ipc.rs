@@ -158,6 +158,8 @@ pub struct Tables {
     pub next: &'static mut [usize],
     pub prev: &'static mut [usize],
     pub segments: &'static mut [Segment],  // one for each thread
+    /// One for each endpoint and then for each page of memory, from address 0.
+    pub closing: &'static mut [bool],
 }
 
 impl Tables {
@@ -166,7 +168,7 @@ impl Tables {
         &&& self.threads@.len() == threads() && self.endpoints@.len() == endpoints()
         &&& self.cells@.len() == slots() && self.holders@.len() == slots()
         &&& self.next@.len() == slots() && self.prev@.len() == slots()
-        &&& self.segments@.len() == threads()
+        &&& self.segments@.len() == threads() && self.closing@.len() >= endpoints()
     }
 }
 
@@ -179,6 +181,7 @@ pub struct Kernel {
     pub devices: &'static [usize],
     pub spaces: Spaces,
     pub table: CapTable,  // the slots of all threads
+    pub closing: &'static mut [bool],  // for every endpoint, and every page of memory
 }
 
 /// What the kernel needs from the unverified code.
@@ -218,7 +221,7 @@ struct Effects {
     rearm: Option<usize>,
     mmu: MmuChange,
     kick: Option<usize>,
-    room: Ghost<bool>,
+    luck: Ghost<Luck>,
 }
 
 /// What a core must do after leaving the kernel's state.
@@ -230,7 +233,7 @@ pub struct Next {
     pub stopped: Option<usize>,    // a thread that was stopped for a fault
     pub rearm: Option<usize>,      // allow this endpoint's device to interrupt again
     pub mmu: MmuChange,            // what all cores' MMUs have to notice
-    pub room: Ghost<bool>,         // proof-only: if page tables had to grow, could they?
+    pub luck: Ghost<Luck>,         // proof-only: see `Luck`
     pub finished: bool,            // nothing runs, and no device can change that
 }
 
@@ -251,6 +254,8 @@ pub struct Abs {
     pub endpoints: Seq<AbsEndpoint>,
     pub devices: Seq<usize>,  // the endpoints that devices use
     pub current: Seq<Option<usize>>,
+    /// Which objects are being taken back: see `is_closing`.
+    pub closing: Seq<bool>,
     /// Every address space: page number -> what is mapped there.
     pub maps: Map<int, IMap<int, Mapping>>,
     /// Where each address space has its page tables, if it has any.
@@ -429,21 +434,60 @@ pub open spec fn check_pass(caps: Seq<Option<Cap>>, pass: Option<Pass>) -> u64 {
     }
 }
 
+/// What our specification does not decide about a system call, because it depends on how
+/// the kernel stores things.
+pub ghost struct Luck {
+    /// If page tables had to grow, could they?
+    pub room: bool,
+    /// Which copies were taken back in this call, one after the other.
+    pub order: Seq<(int, int)>,
+}
+
+/// For calls that this does not matter for.
+fn no_luck() -> (r: Ghost<Luck>)
+    ensures r@ == (Luck { room: true, order: Seq::empty() }),
+{
+    Ghost(Luck { room: true, order: Seq::empty() })
+}
+
+/// The place of an object in `closing`.
+pub open spec fn mark_of(o: Object) -> int {
+    match o {
+        Object::Endpoint(e) => e as int,
+        Object::Memory { frame, .. } => endpoints() + frame as int / 4096,
+        Object::Range { .. } => 0,
+    }
+}
+
+/// Is somebody taking this back, in several steps? In the meantime, nobody can pass it on.
+/// So it has fewer and fewer copies: see `theorem_closing`.
+pub open spec fn is_closing(s: Abs, o: Object) -> bool {
+    !(o is Range) && (mark_of(o) < s.closing.len() ==> s.closing[mark_of(o)])
+}
+
+pub open spec fn marked(s: Abs, o: Object, closing: bool) -> Abs {
+    if !(o is Range) && mark_of(o) < s.closing.len() {
+        Abs { closing: s.closing.update(mark_of(o), closing), ..s }
+    } else { s }
+}
+
 /// What moves when a message from `a` reaches `b`. Nothing, unless `a` passes on
 /// something that it (still) can, and `b` has a slot for it. That must not hold
 /// a page or a thread, which would be lost.
 pub open spec fn moved(
-    caps: Seq<Seq<Option<Cap>>>, a: int, pass: Option<Pass>, b: int, into: Option<usize>)
+    s: Abs, a: int, pass: Option<Pass>, b: int, into: Option<usize>)
     -> Option<Move> {
     match (pass, into) {
-        (Some(p), Some(i)) => match cap_at(caps[a], p.slot) {
-            Some(c) => match share(c, p) {
+        (Some(p), Some(i)) => match cap_at(s.caps[a], p.slot) {
+            // Even the owner cannot make copies while it takes them back.
+            Some(c) => if is_closing(s, c.object) && !(p.whole && c.own) { None }
+            else { match share(c, p) {
                 Some((left, new)) =>
-                    if caps[b][i as int] is Some
-                        && !(caps[b][i as int].unwrap().object is Endpoint) { None }
+                    if s.caps[b][i as int] is Some
+                        && !(s.caps[b][i as int].unwrap().object is Endpoint) { None }
                     else { Some(Move { from: p.slot as usize, to: i, left, new }) },
                 None => None,
-            },
+            } },
             None => None,
         },
         _ => None,
@@ -593,7 +637,7 @@ pub open spec fn transfer_spec(s: Abs, a: int, b: int, m: Option<Move>) -> Abs {
 pub open spec fn arrive_spec(
     s: Abs, e: int, msg: u64, badge: u64, a: int, pass: Option<Pass>) -> Abs {
     let b = s.endpoints[e].waiting[0];
-    let m = moved(s.caps, a, pass, b as int, s.states[b as int]->BlockedReceiving_into);
+    let m = moved(s, a, pass, b as int, s.states[b as int]->BlockedReceiving_into);
     transfer_spec(wake_spec(message_spec(s, b, msg, badge, m is Some), e), a, b as int, m)
 }
 
@@ -640,7 +684,7 @@ pub open spec fn receive_spec(s: Abs, core: int, e: usize, into: Option<usize>) 
         pending_spec(s, e as int, 0)
     } else if ep.waiting.len() > 0 && !ep.receivers {
         let b = ep.waiting[0] as int;
-        let m = moved(s.caps, b, s.states[b]->BlockedSending_pass, a as int, into);
+        let m = moved(s, b, s.states[b]->BlockedSending_pass, a as int, into);
         let received = message_spec(result_spec(s, core, OK), a,
             message(s.regs[b]), s.states[b]->BlockedSending_badge, m is Some);
         release_spec(transfer_spec(received, b, a as int, m), e as int)
@@ -703,7 +747,7 @@ pub open spec fn is_good_place(frame: int, pages: int, n: int) -> bool {
 /// The caller has to know how the page is shared. So nobody can take a page that
 /// changes under their feet for one that cannot. Code must never change.
 pub open spec fn map_spec(
-    s: Abs, core: int, t: int, slot: u64, address: u64, write: bool, live: bool, exec: bool, room: bool) -> Abs
+    s: Abs, core: int, t: int, slot: u64, address: u64, write: bool, live: bool, exec: bool, luck: Luck) -> Abs
 {
     let space = s.spaces[t] as int;
     let n = address as int / 4096;
@@ -719,7 +763,7 @@ pub open spec fn map_spec(
                     && is_outside(s, frame as int, pages as int)
                     && is_free(s.maps[space], range_for(c, n - WINDOW, exec))
                     // If they have to grow, is there room in the page tables?
-                    && s.homes[space] is Some && room {
+                    && s.homes[space] is Some && luck.room {
                     result_spec(place_spec(s, t, slot as int, c, n - WINDOW, exec), core, OK)
                 } else {
                     result_spec(s, core, CANNOT_MAP)
@@ -754,7 +798,7 @@ pub open spec fn drop_spec(s: Abs, core: int, t: int, slot: u64) -> Abs {
 /// caller, and one that it controls.
 pub open spec fn hand_over_spec(
     s: Abs, core: int, x: int, pass: Option<Pass>, y: int, into: Option<usize>) -> Abs {
-    let m = moved(s.caps, x, pass, y, into);
+    let m = moved(s, x, pass, y, into);
     if check_pass(s.caps[x], pass) != OK { result_spec(s, core, check_pass(s.caps[x], pass)) }
     else if m is None { result_spec(s, core, IN_USE) }
     else { transfer_spec(result_spec(s, core, OK), x, y, m) }
@@ -835,16 +879,6 @@ pub open spec fn end_spec(s: Abs, core: int, state: State) -> Abs {
     }
 }
 
-/// Everyone waiting on endpoint `e` wakes up, and learns why.
-pub open spec fn drain_spec(s: Abs, e: int) -> Abs
-    decreases s.endpoints[e].waiting.len(),
-{
-    if s.endpoints[e].waiting.len() == 0 || !(0 <= e < s.endpoints.len()) { s } else {
-        let b = s.endpoints[e].waiting[0] as int;
-        drain_spec(fail_spec(wake_spec(s, e), b, REVOKED), e)
-    }
-}
-
 pub open spec fn same_object(a: Object, b: Object) -> bool {
     match (a, b) {
         (Object::Endpoint(e), Object::Endpoint(f)) => e == f,
@@ -866,33 +900,49 @@ pub open spec fn is_lent(caps: Seq<Seq<Option<Cap>>>, o: Object) -> bool {
     exists|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() && #[trigger] is_copy(caps, t, i, o)
 }
 
-/// All slots lose their copies.
-pub open spec fn sweep_spec(s: Abs, o: Object) -> Abs {
-    swept_spec(s, o, |t: int, i: int| true)
-}
-
-/// All copies in the slots that `done` says are gone, and what they showed too.
-pub open spec fn swept_spec(s: Abs, o: Object, done: spec_fn(int, int) -> bool) -> Abs {
+/// Thread `t` waits somewhere, and has lost the right to. It continues with an error.
+pub open spec fn interrupt_spec(s: Abs, t: usize) -> Abs {
+    let out = unqueue_spec(s, t);
     Abs {
-        caps: Seq::new(s.caps.len(), |t: int| Seq::new(s.caps[t].len(), |i: int|
-            if is_copy(s.caps, t, i, o) && done(t, i) { None } else { s.caps[t][i] })),
-        maps: Map::new(s.maps.dom(), |x: int| IMap::new(
-            |p: int| s.maps[x].contains_key(p) && !is_swept(s, o, done, x, p),
-            |p: int| s.maps[x][p])),
-        ..s
+        states: out.states.update(t as int, State::Ready),
+        ready: enqueue(out, t),
+        regs: out.regs.update(t as int, with_result(out.regs[t as int], REVOKED)),
+        ..out
     }
 }
 
-/// Did one of those copies show page `p` in address space `x`?
-pub open spec fn is_swept(s: Abs, o: Object, done: spec_fn(int, int) -> bool, x: int, p: int) -> bool {
-    exists|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() && #[trigger] is_copy(s.caps, t, i, o)
-        && done(t, i) && s.spaces[t] == x && place(s.caps[t][i].unwrap()) is Some
-        && in_range(range_of(s.caps[t][i].unwrap()), p)
+/// Thread `t` loses what is in its slot `i`. If it waits at that endpoint, that ends.
+pub open spec fn lose_spec(s: Abs, t: int, i: int) -> Abs {
+    replace_spec(if is_wait_with(s, t, i) { interrupt_spec(s, t as usize) } else { s }, t, i, None)
+}
+
+/// These copies of `o` are gone. (Other slots in the list do not matter.)
+pub open spec fn lose_all_spec(s: Abs, o: Object, order: Seq<(int, int)>) -> Abs
+    decreases order.len(),
+{
+    if order.len() == 0 { s } else {
+        let before = lose_all_spec(s, o, order.drop_last());
+        let (t, i) = order.last();
+        if is_copy_at(before, t, i, o) { lose_spec(before, t, i) } else { before }
+    }
+}
+
+pub open spec fn is_copy_at(s: Abs, t: int, i: int, o: Object) -> bool {
+    0 <= t < threads() && 0 <= i < slots() && is_copy(s.caps, t, i, o)
+}
+
+/// Which copies go first is up to the kernel. But if there are any, at least one goes.
+pub open spec fn some_copies(s: Abs, o: Object, order: Seq<(int, int)>) -> Seq<(int, int)> {
+    if !is_lent(s.caps, o) || order.len() > 0 && is_copy_at(s, order[0].0, order[0].1, o) {
+        order
+    } else {
+        seq![choose|x: (int, int)| #[trigger] is_copy_at(s, x.0, x.1, o)]
+    }
 }
 /// Does its holder own this memory, without having lent or mapped it?
 pub open spec fn is_undivided(s: Abs, c: Cap) -> bool {
     c.own && !(c.object is Endpoint) && (c.object is Memory ==> c.send && c.receive)
-        && c.mapped is None && !is_lent(s.caps, c.object)
+        && c.mapped is None && !is_lent(s.caps, c.object) && !is_closing(s, c.object)
 }
 
 pub open spec fn set_spec(s: Abs, t: int, i: int, new: Option<Cap>) -> Abs {
@@ -1019,6 +1069,9 @@ pub open spec fn strip_spec(s: Abs, core: int, t: usize, slot: u64) -> Abs {
 /// So many slots at most are given or taken in one call, so that no call takes long.
 pub const SLOTS_AT_ONCE: usize = 4096;
 
+/// Taking back a copy counts as 1, or as 16 if it is mapped. One call does so much.
+pub const WORK_AT_ONCE: usize = 64;
+
 pub open spec fn at_most(n: int, limit: usize) -> usize {
     if n <= limit { n as usize } else { limit }
 }
@@ -1078,12 +1131,16 @@ pub open spec fn is_spare(o: Object) -> bool {
     o matches Object::Range { of: Kind::Endpoints, count, .. } && count == 1
 }
 
-/// Nothing that was signalled there before is left.
+/// Nothing is left from before: no signals, and no mark (see `is_closing`).
+pub open spec fn renewed(s: Abs, e: usize) -> Abs {
+    marked(pending_spec(s, e as int, 0), Object::Endpoint(e), false)
+}
+
 pub open spec fn open_spec(s: Abs, core: int, slot: u64, badge: u64) -> Abs {
     let a = s.current[core].unwrap() as int;
     match cap_at(s.caps[a], slot) {
         Some(c) => if is_spare(c.object) && badge != NEWS_BADGE {
-            result_spec(set_spec(pending_spec(s, c.object->Range_first as int, 0),
+            result_spec(set_spec(renewed(s, c.object->Range_first),
                 a, slot as int, Some(opened(c, badge))), core, OK)
         } else {
             result_spec(s, core, IN_USE)
@@ -1120,9 +1177,9 @@ pub open spec fn restored(c: Cap) -> Cap {
     if c.object is Memory { Cap { send: true, receive: true, ..c } } else { c }
 }
 
-/// Take back all copies of a capability. Without `force`, only see to it that
-/// there are none.
-pub open spec fn revoke_spec(s: Abs, core: int, slot: u64, force: bool) -> Abs {
+/// Take back all copies of what is in this slot. If there are many, this call only takes
+/// some: then the result is `UNFINISHED`, and the same call continues.
+pub open spec fn revoke_spec(s: Abs, core: int, slot: u64, force: bool, luck: Luck) -> Abs {
     let a = s.current[core].unwrap() as int;
     match cap_at(s.caps[a], slot) {
         Some(c) => if !c.own {
@@ -1130,22 +1187,19 @@ pub open spec fn revoke_spec(s: Abs, core: int, slot: u64, force: bool) -> Abs {
         } else if c.mapped is Some && !c.send || !force && is_lent(s.caps, c.object) {
             result_spec(s, core, IN_USE)
         } else {
-            let drained = match c.object {
-                Object::Endpoint(e) => drain_spec(s, e as int),
-                _ => s,
-            };
-            let swept = sweep_spec(drained, c.object);
-            result_spec(Abs {
-                caps: swept.caps.update(a, swept.caps[a].update(slot as int, Some(restored(c)))),
-                ..swept
-            }, core, OK)
+            let after = lose_all_spec(s, c.object, some_copies(s, c.object, luck.order));
+            if is_lent(after.caps, c.object) {
+                result_spec(marked(after, c.object, true), core, UNFINISHED)
+            } else {
+                result_spec(marked(restore_spec(after, a, slot as int, c), c.object, false), core, OK)
+            }
         },
         None => result_spec(s, core, NO_CAPABILITY),
     }
 }
 
 /// What `svc` does, whatever the thread put in its registers.
-pub open spec fn syscall_spec(s: Abs, core: int, room: bool) -> Abs {
+pub open spec fn syscall_spec(s: Abs, core: int, luck: Luck) -> Abs {
     let a = s.current[core].unwrap() as int;
     match request(s.regs[a]) {
         Request::Send { slot, msg, wait, pass } => match send_right(s.caps[a], slot) {
@@ -1182,7 +1236,7 @@ pub open spec fn syscall_spec(s: Abs, core: int, room: bool) -> Abs {
             None => result_spec(s, core, NO_CAPABILITY),
         },
         Request::Map { target, slot, address, write, live, exec } => match whom(s, a, target) {
-            Some(t) => map_spec(s, core, t as int, slot, address, write, live, exec, room),
+            Some(t) => map_spec(s, core, t as int, slot, address, write, live, exec, luck),
             None => result_spec(s, core, NO_CAPABILITY),
         },
         Request::Unmap { target, slot } => match whom(s, a, target) {
@@ -1235,7 +1289,7 @@ pub open spec fn syscall_spec(s: Abs, core: int, room: bool) -> Abs {
         },
         Request::Open { slot, badge } => open_spec(s, core, slot, badge),
         Request::Close { slot } => close_spec(s, core, slot),
-        Request::Revoke { slot, force } => revoke_spec(s, core, slot, force),
+        Request::Revoke { slot, force } => revoke_spec(s, core, slot, force, luck),
         Request::Unknown => result_spec(s, core, BAD_CALL),
     }
 }
@@ -1298,12 +1352,12 @@ pub open spec fn user_ran(s: Abs, core: int, regs: Regs) -> Abs {
 
 /// ONE KERNEL ENTRY. All a core ever does to the kernel's state, in one step.
 /// `regs` are the registers with which its thread stopped running.
-pub open spec fn handle_spec(s: Abs, core: int, regs: Regs, event: Event, room: bool) -> Abs {
-    schedule_spec(event_spec(s, core, regs, event, room), core)
+pub open spec fn handle_spec(s: Abs, core: int, regs: Regs, event: Event, luck: Luck) -> Abs {
+    schedule_spec(event_spec(s, core, regs, event, luck), core)
 }
 
 /// The first half: everything but scheduling.
-pub open spec fn event_spec(s: Abs, core: int, regs: Regs, event: Event, room: bool) -> Abs {
+pub open spec fn event_spec(s: Abs, core: int, regs: Regs, event: Event, luck: Luck) -> Abs {
     if s.current[core] is None {
         match event {
             Event::Interrupt { endpoint } => signal_spec(s, endpoint as int, DEVICE_BIT),
@@ -1315,7 +1369,7 @@ pub open spec fn event_spec(s: Abs, core: int, regs: Regs, event: Event, room: b
             Event::Interrupt { endpoint } => signal_spec(s, endpoint as int, DEVICE_BIT),
             _ if s.stopping[s.current[core].unwrap() as int] =>
                 end_spec(s, core, State::Inactive),
-            Event::SystemCall => syscall_spec(s, core, room),
+            Event::SystemCall => syscall_spec(s, core, luck),
             Event::Fault => end_spec(s, core, State::Faulted),
             Event::TimeUp => preempt_spec(s, core),
             Event::Nothing => s,
@@ -1334,7 +1388,7 @@ pub ghost struct Entry {
     pub core: int,
     pub regs: Regs,
     pub event: Event,
-    pub room: bool,
+    pub luck: Luck,
 }
 
 /// The state after a sequence of kernel entries, starting from `boot`.
@@ -1343,7 +1397,7 @@ pub open spec fn replay(boot: Abs, entries: Seq<Entry>) -> Abs
 {
     if entries.len() == 0 { boot } else {
         let e = entries.last();
-        handle_spec(replay(boot, entries.drop_last()), e.core, e.regs, e.event, e.room)
+        handle_spec(replay(boot, entries.drop_last()), e.core, e.regs, e.event, e.luck)
     }
 }
 
@@ -1393,6 +1447,7 @@ impl Kernel {
             endpoints: self.endpoints@.map_values(|e: Endpoint| e@),
             devices: self.devices@,
             current: self.current@,
+            closing: self.closing@,
             maps: self.spaces.maps(),
             homes: self.spaces.homes(),
             fixed: Fixed {
@@ -1687,13 +1742,13 @@ pub open spec fn page_fits(home: Option<Home>, fixed: Fixed, n: int, page: Mappi
 }
 
 /// The same for system calls alone.
-proof fn lemma_others_keep_tables_in_call(s: Abs, core: int, room: bool, c: int)
+proof fn lemma_others_keep_tables_in_call(s: Abs, core: int, luck: Luck, c: int)
     requires
         s.inv(), 0 <= core < CORES, 0 <= c < CORES, c != core, s.current[core] is Some,
         s.current[c] is Some, s.homes[s.current[c].unwrap() as int] is Some,
         s.states[s.current[c].unwrap() as int] is Running,
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         let t = s.current[c].unwrap() as int;
         after.current[c] == s.current[c] && after.homes[t] == s.homes[t]
     }),
@@ -1702,14 +1757,7 @@ proof fn lemma_others_keep_tables_in_call(s: Abs, core: int, room: bool, c: int)
     if let Request::Revoke { slot, force } = request(s.regs[a]) {
         if let Some(c) = cap_at(s.caps[a], slot) {
             assert(caps_ok(s.caps[a]) && s.caps[a][slot as int] == Some(c));
-            if c.own && !is_refused(s, core, c) {
-                let drained = match c.object {
-                    Object::Endpoint(e) => drain_spec(s, e as int),
-                    _ => s,
-                };
-                if let Object::Endpoint(e) = c.object { lemma_drain(s, e as int); }
-                lemma_sweep(drained, c.object);
-            }
+            lemma_lose_all(s, c.object, some_copies(s, c.object, luck.order));
         }
     }
 }
@@ -1717,14 +1765,14 @@ proof fn lemma_others_keep_tables_in_call(s: Abs, core: int, room: bool, c: int)
 /// While a thread runs on some core, what the others do does not take away its
 /// page tables: that core's MMU is using them.
 pub proof fn lemma_others_keep_tables(
-    s: Abs, core: int, regs: Regs, event: Event, room: bool, c: int)
+    s: Abs, core: int, regs: Regs, event: Event, luck: Luck, c: int)
     requires
         s.inv(), 0 <= core < CORES, 0 <= c < CORES, c != core,
         event matches Event::Interrupt { endpoint } ==> endpoint < endpoints(),
         s.current[core] is Some ==> user_mode(regs),
         s.current[c] is Some, s.homes[s.current[c].unwrap() as int] is Some,
     ensures ({
-        let after = handle_spec(s, core, regs, event, room);
+        let after = handle_spec(s, core, regs, event, luck);
         let t = s.current[c].unwrap() as int;
         after.current[c] == s.current[c] && after.homes[t] == s.homes[t]
     }),
@@ -1734,7 +1782,7 @@ pub proof fn lemma_others_keep_tables(
     if s.current[core] is Some {
         let ran = user_ran(s, core, regs);
         assert(ran.homes == s.homes && ran.current == s.current && ran.states == s.states);
-        lemma_others_keep_tables_in_call(ran, core, room, c);
+        lemma_others_keep_tables_in_call(ran, core, luck, c);
     }
 }
 
@@ -1965,7 +2013,7 @@ pub proof fn theorem_everyone_gets_a_turn(s: Abs, core: int, p: int, i: int)
 /// `t` was waiting on an endpoint for which `a` holds the matching capability.
 /// (Or if `a` takes back what it owns: `theorem_revoke` is about that. Or if `a`
 /// controls `t`: then it can do anything to it.)
-pub proof fn theorem_isolation(s: Abs, core: int, t: int, room: bool)
+pub proof fn theorem_isolation(s: Abs, core: int, t: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         0 <= t < threads(), t != s.current[core].unwrap(),
@@ -1973,7 +2021,7 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int, room: bool)
         !may_control(s.caps[s.current[core].unwrap() as int], t as usize),
     ensures ({
         let a = s.current[core].unwrap() as int;
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         let untouched = after.states[t] == s.states[t] && after.regs[t] == s.regs[t]
             && after.caps[t] == s.caps[t];
         match s.states[t] {
@@ -1987,7 +2035,7 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int, room: bool)
                         after.caps[t] == s.caps[t] && after.regs[t]
                             == with_message(s.regs[t], bit_of(badge), NEWS_BADGE, false)
                     } else {
-                        let m = moved(s.caps, a, pass(s.regs[a]), t, into);
+                        let m = moved(s, a, pass(s.regs[a]), t, into);
                         &&& after.regs[t] == with_message(
                                 s.regs[t], message(s.regs[a]), badge, m is Some)
                         &&& after.caps[t] == transfer_spec(s, a, t, m).caps[t]
@@ -1998,7 +2046,7 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int, room: bool)
             State::BlockedSending { endpoint, reply, into, pass, .. } => untouched
                 || may_receive(s.caps[a], endpoint)
                 && (exists|slot: Option<usize>| after.caps[t] == (#[trigger]
-                    transfer_spec(s, t, a, moved(s.caps, t, pass, a, slot))).caps[t])
+                    transfer_spec(s, t, a, moved(s, t, pass, a, slot))).caps[t])
                 && match after.states[t] {
                     State::Ready => after.regs[t] == s.regs[t] || reply is Some
                         && (after.regs[t] == with_result(s.regs[t], REPLY_BUSY)
@@ -2020,7 +2068,7 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int, room: bool)
         Request::Call { slot, .. } => { lemma_isolation_send(s, core, slot); }
         Request::Signal { slot } => { lemma_isolation_send(s, core, slot); }
         Request::Exit => { lemma_isolation_send(s, core, LAST_WORDS as u64); }
-        r if is_quiet(r) => { lemma_quiet_isolation(s, core, t, room); }
+        r if is_quiet(r) => { lemma_quiet_isolation(s, core, t, luck); }
         Request::Receive { slot, into } => {
             lemma_rights(s.caps[a], slot);
             if let (Some(e), Some(into)) = (receive_right(s.caps[a], slot), into_spec(s.segments[a], into)) {
@@ -2029,8 +2077,8 @@ pub proof fn theorem_isolation(s: Abs, core: int, t: int, room: bool)
                     let b = ep.waiting[0] as int;
                     assert(ep.waiting.contains(ep.waiting[0]));
                     if ep.pending == 0 && !ep.receivers && b == t {
-                        let m = moved(s.caps, b, s.states[b]->BlockedSending_pass, a, into);
-                        assert(syscall_spec(s, core, room).caps[t] == transfer_spec(s, t, a, m).caps[t]);
+                        let m = moved(s, b, s.states[b]->BlockedSending_pass, a, into);
+                        assert(syscall_spec(s, core, luck).caps[t] == transfer_spec(s, t, a, m).caps[t]);
                     }
                 }
             }
@@ -2116,7 +2164,7 @@ pub open spec fn is_quiet(r: Request) -> bool {
 }
 
 /// They touch only the caller, and threads that it controls.
-proof fn lemma_page_isolation(s: Abs, core: int, t: int, room: bool)
+proof fn lemma_page_isolation(s: Abs, core: int, t: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         0 <= t < threads(), t != s.current[core].unwrap(),
@@ -2126,7 +2174,7 @@ proof fn lemma_page_isolation(s: Abs, core: int, t: int, room: bool)
         },
         !may_control(s.caps[s.current[core].unwrap() as int], t as usize),
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         after.states[t] == s.states[t] && after.regs[t] == s.regs[t] && after.caps[t] == s.caps[t]
     }),
 {
@@ -2140,7 +2188,7 @@ proof fn lemma_page_isolation(s: Abs, core: int, t: int, room: bool)
     }
 }
 
-proof fn lemma_slot_isolation(s: Abs, core: int, t: int, room: bool)
+proof fn lemma_slot_isolation(s: Abs, core: int, t: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         0 <= t < threads(), t != s.current[core].unwrap(),
@@ -2151,7 +2199,7 @@ proof fn lemma_slot_isolation(s: Abs, core: int, t: int, room: bool)
         },
         !may_control(s.caps[s.current[core].unwrap() as int], t as usize),
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         after.states[t] == s.states[t] && after.regs[t] == s.regs[t] && after.caps[t] == s.caps[t]
     }),
 {
@@ -2166,14 +2214,14 @@ proof fn lemma_slot_isolation(s: Abs, core: int, t: int, room: bool)
     }
 }
 
-proof fn lemma_quiet_isolation(s: Abs, core: int, t: int, room: bool)
+proof fn lemma_quiet_isolation(s: Abs, core: int, t: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         0 <= t < threads(), t != s.current[core].unwrap(),
         is_quiet(request(s.regs[s.current[core].unwrap() as int])),
         !may_control(s.caps[s.current[core].unwrap() as int], t as usize),
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         after.states[t] == s.states[t] && after.regs[t] == s.regs[t] && after.caps[t] == s.caps[t]
     }),
 {
@@ -2181,16 +2229,16 @@ proof fn lemma_quiet_isolation(s: Abs, core: int, t: int, room: bool)
     assert(caps_ok(s.caps[a]));
     match request(s.regs[a]) {
         Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. } => {
-            lemma_page_isolation(s, core, t, room);
+            lemma_page_isolation(s, core, t, luck);
         }
         Request::Equip { .. } | Request::Unequip { .. } | Request::Furnish { .. }
         | Request::Strip { .. } | Request::Split { .. } | Request::Merge { .. } => {
-            lemma_slot_isolation(s, core, t, room);
+            lemma_slot_isolation(s, core, t, luck);
         }
         Request::Give { thread, .. } => { lemma_whom(s, a, Some(thread)); }
         Request::Take { thread, .. } => { lemma_whom(s, a, Some(thread)); }
         Request::Start { thread, .. } => { lemma_whom(s, a, Some(thread)); }
-        Request::Open { .. } | Request::Close { .. } => { lemma_convert_isolation(s, core, t, room); }
+        Request::Open { .. } | Request::Close { .. } => { lemma_convert_isolation(s, core, t, luck); }
         Request::Stop { thread } => { lemma_rights(s.caps[a], thread); }
         _ => {}
     }
@@ -2205,11 +2253,11 @@ pub open spec fn no_gain(before: Option<Cap>, now: Option<Cap>) -> bool {
 /// call (`u`: any page, or anything else), it had before, or somebody was allowed
 /// to pass that on. Address spaces never change. Priorities change only for
 /// threads that the caller controls, and never exceed its own.
-pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: int, u: Cap, room: bool)
+pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         &&& after.spaces == s.spaces
         &&& after.priorities[t] == s.priorities[t] || {
                 let a = s.current[core].unwrap() as int;
@@ -2221,7 +2269,7 @@ pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: in
     }),
 {
     let a = s.current[core].unwrap() as int;
-    let after = syscall_spec(s, core, room);
+    let after = syscall_spec(s, core, luck);
     assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
     lemma_same_unit(s.caps[t], i, after.caps[t][i], u);
     match request(s.regs[a]) {
@@ -2264,24 +2312,24 @@ pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: in
         }
         Request::Revoke { slot, .. } => {
             if let Some(c) = cap_at(s.caps[a], slot) {
-                let _ = lemma_revoke(s, core, slot, c, room);
+                let _ = lemma_revoke(s, core, slot, c, luck);
             }
         }
         r if is_quiet(r) => {
-            lemma_quiet_priorities(s, core, t, room);
-            lemma_quiet_authority(s, core, t, i, u, room);
+            lemma_quiet_priorities(s, core, t, luck);
+            lemma_quiet_authority(s, core, t, i, u, luck);
         }
         Request::Exit => { lemma_rights(s.caps[a], LAST_WORDS as u64); }
         _ => {}
     }
 }
 
-proof fn lemma_quiet_priorities(s: Abs, core: int, t: int, room: bool)
+proof fn lemma_quiet_priorities(s: Abs, core: int, t: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(),
         is_quiet(request(s.regs[s.current[core].unwrap() as int])),
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         &&& after.spaces == s.spaces
         &&& after.priorities[t] == s.priorities[t] || {
                 let a = s.current[core].unwrap() as int;
@@ -2293,7 +2341,7 @@ proof fn lemma_quiet_priorities(s: Abs, core: int, t: int, room: bool)
     if let Request::Start { thread, .. } = request(s.regs[a]) { lemma_whom(s, a, Some(thread)); }
 }
 
-proof fn lemma_page_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: bool)
+proof fn lemma_page_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
         match request(s.regs[s.current[core].unwrap() as int]) {
@@ -2301,14 +2349,14 @@ proof fn lemma_page_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: b
             _ => false,
         },
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
                 has_unit(s.caps[t], u) || may_be_given(s, t, u)
     }),
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
-    lemma_same_unit(s.caps[t], i, syscall_spec(s, core, room).caps[t][i], u);
+    lemma_same_unit(s.caps[t], i, syscall_spec(s, core, luck).caps[t][i], u);
     match request(s.regs[a]) {
         Request::Map { target, .. } => { lemma_whom(s, a, target); }
         Request::Unmap { target, .. } => { lemma_whom(s, a, target); }
@@ -2317,7 +2365,7 @@ proof fn lemma_page_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: b
     }
 }
 
-proof fn lemma_convert_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: bool)
+proof fn lemma_convert_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
         match request(s.regs[s.current[core].unwrap() as int]) {
@@ -2325,13 +2373,13 @@ proof fn lemma_convert_authority(s: Abs, core: int, t: int, i: int, u: Cap, room
             _ => false,
         },
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
                 has_unit(s.caps[t], u) || may_be_made(s.caps[t], u)
     }),
 {
     let a = s.current[core].unwrap() as int;
-    let after = syscall_spec(s, core, room);
+    let after = syscall_spec(s, core, luck);
     assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
     lemma_same_unit(s.caps[t], i, after.caps[t][i], u);
     let slot = match request(s.regs[a]) {
@@ -2349,7 +2397,7 @@ proof fn lemma_convert_authority(s: Abs, core: int, t: int, i: int, u: Cap, room
     }
 }
 
-proof fn lemma_convert_isolation(s: Abs, core: int, t: int, room: bool)
+proof fn lemma_convert_isolation(s: Abs, core: int, t: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), t != s.current[core].unwrap(),
         match request(s.regs[s.current[core].unwrap() as int]) {
@@ -2357,18 +2405,18 @@ proof fn lemma_convert_isolation(s: Abs, core: int, t: int, room: bool)
             _ => false,
         },
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         after.states[t] == s.states[t] && after.regs[t] == s.regs[t] && after.caps[t] == s.caps[t]
     }),
 {
 }
 
-proof fn lemma_quiet_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: bool)
+proof fn lemma_quiet_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
         is_quiet(request(s.regs[s.current[core].unwrap() as int])),
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
                 has_unit(s.caps[t], u) || may_be_given(s, t, u)
                     || may_be_made(s.caps[t], u)
@@ -2378,23 +2426,23 @@ proof fn lemma_quiet_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: 
     assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
     match request(s.regs[a]) {
         Request::Give { .. } | Request::Take { .. } => {
-            lemma_hand_over_authority(s, core, t, i, u, room);
+            lemma_hand_over_authority(s, core, t, i, u, luck);
         }
-        Request::Split { .. } | Request::Merge { .. } => { lemma_cut_authority(s, core, t, i, u, room); }
+        Request::Split { .. } | Request::Merge { .. } => { lemma_cut_authority(s, core, t, i, u, luck); }
         Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. } => {
-            lemma_page_authority(s, core, t, i, u, room);
+            lemma_page_authority(s, core, t, i, u, luck);
         }
         Request::Open { .. } | Request::Close { .. } => {
-            lemma_convert_authority(s, core, t, i, u, room);
+            lemma_convert_authority(s, core, t, i, u, luck);
         }
         _ => {
-            lemma_same_unit(s.caps[t], i, syscall_spec(s, core, room).caps[t][i], u);
+            lemma_same_unit(s.caps[t], i, syscall_spec(s, core, luck).caps[t][i], u);
         }
     }
 }
 
 /// Handing over something between a thread and whoever controls it.
-proof fn lemma_hand_over_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: bool)
+proof fn lemma_hand_over_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
         match request(s.regs[s.current[core].unwrap() as int]) {
@@ -2402,14 +2450,14 @@ proof fn lemma_hand_over_authority(s: Abs, core: int, t: int, i: int, u: Cap, ro
             _ => false,
         },
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
             has_unit(s.caps[t], u) || may_be_given(s, t, u)
     }),
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
-    lemma_same_unit(s.caps[t], i, syscall_spec(s, core, room).caps[t][i], u);
+    lemma_same_unit(s.caps[t], i, syscall_spec(s, core, luck).caps[t][i], u);
     match request(s.regs[a]) {
         Request::Give { thread, pass, into } => {
             lemma_whom(s, a, Some(thread));
@@ -2430,7 +2478,7 @@ proof fn lemma_hand_over_authority(s: Abs, core: int, t: int, i: int, u: Cap, ro
 }
 
 /// Dividing memory differently creates no authority.
-proof fn lemma_cut_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: bool)
+proof fn lemma_cut_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
         match request(s.regs[s.current[core].unwrap() as int]) {
@@ -2438,14 +2486,14 @@ proof fn lemma_cut_authority(s: Abs, core: int, t: int, i: int, u: Cap, room: bo
             _ => false,
         },
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
             has_unit(s.caps[t], u)
     }),
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
-    lemma_same_unit(s.caps[t], i, syscall_spec(s, core, room).caps[t][i], u);
+    lemma_same_unit(s.caps[t], i, syscall_spec(s, core, luck).caps[t][i], u);
     match request(s.regs[a]) {
         Request::Split { slot, at, .. } => {
             if let Some(c) = cap_at(s.caps[a], slot) {
@@ -2494,15 +2542,15 @@ proof fn lemma_gift(
         can_pass(s, x, y),
         0 <= t < threads(), 0 <= i < slots(),
     ensures ({
-        let after = transfer_spec(s, x, y, moved(s.caps, x, pass, y, into));
+        let after = transfer_spec(s, x, y, moved(s, x, pass, y, into));
         after.caps[t][i] is Some && unit_of(u, after.caps[t][i].unwrap()) ==>
             has_unit(s.caps[t], u) || may_be_given(s, t, u)
     }),
 {
     assert(caps_ok(s.caps[x]) && caps_ok(s.caps[y]));
     lemma_same_unit(s.caps[t], i,
-        transfer_spec(s, x, y, moved(s.caps, x, pass, y, into)).caps[t][i], u);
-    if let Some(m) = moved(s.caps, x, pass, y, into) {
+        transfer_spec(s, x, y, moved(s, x, pass, y, into)).caps[t][i], u);
+    if let Some(m) = moved(s, x, pass, y, into) {
         let c = s.caps[x][m.from as int].unwrap();
         lemma_share(c, pass.unwrap());
         if t == y && i == m.to && unit_of(u, m.new) {
@@ -2539,12 +2587,12 @@ proof fn lemma_share(c: Cap, p: Pass)
 /// MEMORY NEEDS CAPABILITIES. After a system call, every page of every address
 /// space was there before. Or it is in that of the caller, or of a thread that it
 /// controls, and that thread has a capability for exactly this use of it.
-pub proof fn theorem_memory_needs_capabilities(s: Abs, core: int, r: int, n: int, room: bool)
+pub proof fn theorem_memory_needs_capabilities(s: Abs, core: int, r: int, n: int, luck: Luck)
     requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
     ensures ({
         let a = s.current[core].unwrap() as int;
-        let (before, after) = (s.maps[r], syscall_spec(s, core, room).maps[r]);
-        &&& syscall_spec(s, core, room).maps.dom() =~= s.maps.dom()
+        let (before, after) = (s.maps[r], syscall_spec(s, core, luck).maps[r]);
+        &&& syscall_spec(s, core, luck).maps.dom() =~= s.maps.dom()
         &&& after.contains_key(n) ==> {
             ||| before.contains_key(n) && after[n] == before[n]
             ||| new_page_ok(s, a, r, after[n])
@@ -2555,7 +2603,7 @@ pub proof fn theorem_memory_needs_capabilities(s: Abs, core: int, r: int, n: int
     assert(caps_ok(s.caps[a]));
     assert(s.maps.contains_key(s.spaces[a] as int));
     match request(s.regs[a]) {
-        Request::Map { .. } => { lemma_map_needs_capability(s, core, r, n, room); }
+        Request::Map { .. } => { lemma_map_needs_capability(s, core, r, n, luck); }
         Request::Unmap { target, slot } => {
             lemma_whom(s, a, target);
             if let Some(t) = whom(s, a, target) {
@@ -2577,19 +2625,19 @@ pub proof fn theorem_memory_needs_capabilities(s: Abs, core: int, r: int, n: int
             }
         }
         Request::Revoke { slot, .. } => {
-            if let Some(c) = cap_at(s.caps[a], slot) { let _ = lemma_revoke(s, core, slot, c, room); }
+            if let Some(c) = cap_at(s.caps[a], slot) { let _ = lemma_revoke(s, core, slot, c, luck); }
         }
         _ => {}
     }
 }
 
-proof fn lemma_map_needs_capability(s: Abs, core: int, r: int, n: int, room: bool)
+proof fn lemma_map_needs_capability(s: Abs, core: int, r: int, n: int, luck: Luck)
     requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
         request(s.regs[s.current[core].unwrap() as int]) is Map,
     ensures ({
         let a = s.current[core].unwrap() as int;
-        let (before, after) = (s.maps[r], syscall_spec(s, core, room).maps[r]);
-        &&& syscall_spec(s, core, room).maps.dom() =~= s.maps.dom()
+        let (before, after) = (s.maps[r], syscall_spec(s, core, luck).maps[r]);
+        &&& syscall_spec(s, core, luck).maps.dom() =~= s.maps.dom()
         &&& after.contains_key(n) ==> {
             ||| before.contains_key(n) && after[n] == before[n]
             ||| new_page_ok(s, a, r, after[n])
@@ -2607,7 +2655,7 @@ proof fn lemma_map_needs_capability(s: Abs, core: int, r: int, n: int, room: boo
                 assert(caps_ok(s.caps[t as int]));
                 if let Some(c) = cap_at(s.caps[t as int], slot) {
                     assert(s.caps[t as int][slot as int] == Some(c));
-                    if syscall_spec(s, core, room).maps != s.maps {
+                    if syscall_spec(s, core, luck).maps != s.maps {
                         let k = request(s.regs[a])->Map_address as int / 4096 - WINDOW;
                         let exec = request(s.regs[a])->Map_exec;
                         lemma_placed(s, t as int, slot as int, c, k, exec);
@@ -2616,10 +2664,10 @@ proof fn lemma_map_needs_capability(s: Abs, core: int, r: int, n: int, room: boo
                         if is_at(c2, n - WINDOW) { lemma_frame_at(c2, n - WINDOW); }
                     }
                 }
-                if syscall_spec(s, core, room).maps != s.maps && r == s.spaces[t as int] {
-                    let page = syscall_spec(s, core, room).maps[r][n];
+                if syscall_spec(s, core, luck).maps != s.maps && r == s.spaces[t as int] {
+                    let page = syscall_spec(s, core, luck).maps[r][n];
                     if !(s.maps[r].contains_key(n) && page == s.maps[r][n])
-                        && syscall_spec(s, core, room).maps[r].contains_key(n) {
+                        && syscall_spec(s, core, luck).maps[r].contains_key(n) {
                         assert(may_access(s.caps[t as int], page.frame, page.perms.write));
                         assert(new_page_ok(s, a, r, page));
                     }
@@ -2718,24 +2766,24 @@ pub open spec fn uses(s: Abs, t: int, o: Object) -> bool {
         && (u == t || s.spaces[u] == s.spaces[t] && o is Memory)
 }
 
-/// Does the caller take back this now?
+/// Does the current thread take back copies of `o`, or some of them?
 pub open spec fn takes_back(s: Abs, core: int, o: Object) -> bool {
     let a = s.current[core].unwrap() as int;
-    request(s.regs[a]) matches Request::Revoke { slot, force }
-        && cap_at(s.caps[a], slot) is Some && cap_at(s.caps[a], slot).unwrap().object == o
-        && revoke_spec(s, core, slot, force) != result_spec(s, core, NO_CAPABILITY)
-        && revoke_spec(s, core, slot, force) != result_spec(s, core, IN_USE)
+    request(s.regs[a]) matches Request::Revoke { slot, .. }
+        && (cap_at(s.caps[a], slot) matches Some(c) && c.object == o && !is_refused(s, core, c))
 }
 
 /// NOTHING STAYS BEHIND. If an owner takes back something, then no copy is left
 /// anywhere, and nobody waits for it. If it is a page, then no other address
 /// space has it in its window, and the owner can read and write it.
-pub proof fn theorem_revoke(s: Abs, core: int, o: Object, room: bool)
+pub proof fn theorem_revoke(s: Abs, core: int, o: Object, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, takes_back(s, core, o),
+        // It is finished.
+        result_of(syscall_spec(s, core, luck), core) == OK,
     ensures ({
         let a = s.current[core].unwrap() as int;
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         &&& forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() ==>
                 !#[trigger] is_copy(after.caps, t, i, o)
         &&& o matches Object::Endpoint(e) ==> after.endpoints[e as int].waiting.len() == 0
@@ -2750,11 +2798,11 @@ pub proof fn theorem_revoke(s: Abs, core: int, o: Object, room: bool)
     }),
 {
     let a = s.current[core].unwrap() as int;
-    let after = syscall_spec(s, core, room);
+    let after = syscall_spec(s, core, luck);
     assert(caps_ok(s.caps[a]));
     let slot = request(s.regs[a])->Revoke_slot;
     let c = cap_at(s.caps[a], slot).unwrap();
-    let _ = lemma_revoke(s, core, slot, c, room);
+    let _ = lemma_revoke(s, core, slot, c, luck);
     assert(after.caps[a][slot as int] == Some(restored(c)));
     if o is Memory {
         assert forall|frame: u64| #[trigger] covers(o, frame) implies
@@ -2779,8 +2827,370 @@ pub proof fn theorem_revoke(s: Abs, core: int, o: Object, room: bool)
     }
 }
 
+/// TAKING BACK COMES TO AN END, part 1. Every call takes at least one copy, if there are
+/// any, and adds none. If some are left, then the object is marked.
+pub proof fn theorem_revoke_makes_progress(s: Abs, core: int, o: Object, luck: Luck)
+    requires s.inv(), 0 <= core < CORES, s.current[core] is Some, takes_back(s, core, o),
+    ensures ({
+        let after = syscall_spec(s, core, luck);
+        &&& forall|t: int, i: int| #[trigger] is_copy_at(after, t, i, o) ==> is_copy_at(s, t, i, o)
+        &&& is_lent(s.caps, o) ==> exists|t: int, i: int|
+                #[trigger] is_copy_at(s, t, i, o) && !is_copy_at(after, t, i, o)
+        &&& is_lent(after.caps, o) ==> result_of(after, core) == UNFINISHED
+        &&& is_lent(after.caps, o) && !(o is Range) ==> is_closing(after, o)
+    }),
+{
+    let a = s.current[core].unwrap() as int;
+    let slot = request(s.regs[a])->Revoke_slot;
+    let c = cap_at(s.caps[a], slot).unwrap();
+    let after = lemma_revoke(s, core, slot, c, luck);
+    let order = some_copies(s, o, luck.order);
+    let lost = lose_all_spec(s, o, order);
+    assert(caps_ok(s.caps[a]) && s.caps[a][slot as int] == Some(c));
+    lemma_lose_all(s, o, order);
+    assert forall|t: int, i: int| #[trigger] is_copy_at(after, t, i, o) implies
+        is_copy_at(s, t, i, o) by {
+        assert(!is_copy(after.caps, a, slot as int, o));
+    }
+    if is_lent(s.caps, o) {
+        let (t, i) = choose|t: int, i: int| 0 <= t < threads() && 0 <= i < slots()
+            && #[trigger] is_copy(s.caps, t, i, o);
+        assert(is_copy_at(s, (t, i).0, (t, i).1, o));
+        let first = order[0];
+        assert(is_copy_at(s, first.0, first.1, o));
+        lemma_first_is_lost(s, o, order);
+        assert(!is_copy_at(after, first.0, first.1, o));
+    }
+}
+
+/// The first copy in the list is gone afterwards.
+proof fn lemma_first_is_lost(s: Abs, o: Object, order: Seq<(int, int)>)
+    requires s.inv(), order.len() > 0, is_copy_at(s, order[0].0, order[0].1, o),
+    ensures !is_copy_at(lose_all_spec(s, o, order), order[0].0, order[0].1, o),
+    decreases order.len(),
+{
+    let (t, i) = order[0];
+    let rest = order.drop_last();
+    lemma_lose_all(s, o, rest);
+    let before = lose_all_spec(s, o, rest);
+    if order.len() == 1 {
+        assert(rest.len() == 0);
+        assert(before == s);
+    } else {
+        assert(rest[0] == order[0]);
+        lemma_first_is_lost(s, o, rest);
+    }
+    let (u, j) = order.last();
+    if is_copy_at(before, u, j, o) {
+        assert(caps_ok(before.caps[u]));
+        lemma_lose(before, u, j);
+    }
+}
+
+/// While something is marked, only the owner's capability itself can be passed on.
+proof fn lemma_moved_closing(
+    s: Abs, x: int, pass: Option<Pass>, y: int, into: Option<usize>, o: Object, v: int, k: int)
+    requires
+        s.inv(), 0 <= x < threads(), 0 <= y < threads(), is_closing(s, o),
+        0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
+        s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
+    ensures
+        moved(s, x, pass, y, into) matches Some(m) ==> {
+            &&& same_object(m.new.object, o) ==> m.new.own
+            &&& m.left matches Some(l) ==> s.caps[x][m.from as int] is Some
+                    && l.object == s.caps[x][m.from as int].unwrap().object
+                    && l.own == s.caps[x][m.from as int].unwrap().own
+        },
+{
+    if let Some(m) = moved(s, x, pass, y, into) {
+        let c = s.caps[x][m.from as int].unwrap();
+        assert(caps_ok(s.caps[x]) && caps_ok(s.caps[v]));
+        assert(cap_at(s.caps[x], pass.unwrap().slot) == Some(c));
+        if !(x == v && m.from == k) {
+            assert(coexist(s.caps[x][m.from as int], s.spaces[x], s.caps[v][k], s.spaces[v])) by {
+                reveal(all_compatible);
+            }
+        }
+    }
+}
+
+/// So no transfer makes a copy.
+proof fn lemma_transfer_closing(
+    s: Abs, x: int, pass: Option<Pass>, y: int, into: Option<usize>, o: Object, v: int, k: int,
+    t: int, i: int)
+    requires
+        s.inv(), 0 <= x < threads(), 0 <= y < threads(), is_closing(s, o), x != y,
+        slot_ok(s.segments[y], into),
+        0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
+        s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
+        0 <= t < threads(), 0 <= i < slots(),
+        is_copy(transfer_spec(s, x, y, moved(s, x, pass, y, into)).caps, t, i, o),
+    ensures is_copy(s.caps, t, i, o),
+{
+    lemma_moved_closing(s, x, pass, y, into, o, v, k);
+    assert(caps_ok(s.caps[x]) && caps_ok(s.caps[y]));
+}
+
+proof fn lemma_closing_send(
+    s: Abs, core: int, o: Object, v: int, k: int, t: int, i: int, luck: Luck)
+    requires
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Send { .. } | Request::Call { .. } => true,
+            _ => false,
+        },
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
+        s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
+        is_copy_at(syscall_spec(s, core, luck), t, i, o),
+    ensures is_copy(s.caps, t, i, o),
+{
+    let a = s.current[core].unwrap() as int;
+    let after = syscall_spec(s, core, luck);
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    match request(s.regs[a]) {
+        Request::Send { slot, pass, .. } | Request::Call { slot, pass, .. } => {
+            lemma_rights(s.caps[a], slot);
+            if let Some((e, badge)) = send_right(s.caps[a], slot) {
+                let ep = s.endpoints[e as int];
+                if ep.waiting.len() > 0 && ep.receivers {
+                    let b = ep.waiting[0] as int;
+                    assert(ep.waiting.contains(ep.waiting[0]));
+                    let into = s.states[b]->BlockedReceiving_into;
+                    if after.caps != s.caps {
+                        assert(after.caps == transfer_spec(s, a, b, moved(s, a, pass, b, into)).caps);
+                        lemma_transfer_closing(s, a, pass, b, into, o, v, k, t, i);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+proof fn lemma_closing_receive(
+    s: Abs, core: int, o: Object, v: int, k: int, t: int, i: int, luck: Luck)
+    requires
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Receive { .. } => true,
+            _ => false,
+        },
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
+        s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
+        is_copy_at(syscall_spec(s, core, luck), t, i, o),
+    ensures is_copy(s.caps, t, i, o),
+{
+    let a = s.current[core].unwrap() as int;
+    let after = syscall_spec(s, core, luck);
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    match request(s.regs[a]) {
+        Request::Receive { slot, into } => {
+            lemma_rights(s.caps[a], slot);
+            if let (Some(e), Some(into)) = (receive_right(s.caps[a], slot),
+                into_spec(s.segments[a], into)) {
+                let ep = s.endpoints[e as int];
+                if ep.waiting.len() > 0 && !ep.receivers && ep.pending == 0 {
+                    let b = ep.waiting[0] as int;
+                    assert(ep.waiting.contains(ep.waiting[0]));
+                    let pass = s.states[b]->BlockedSending_pass;
+                    if after.caps != s.caps {
+                        assert(after.caps == transfer_spec(s, b, a, moved(s, b, pass, a, into)).caps);
+                        lemma_transfer_closing(s, b, pass, a, into, o, v, k, t, i);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+proof fn lemma_closing_hand_over(
+    s: Abs, core: int, o: Object, v: int, k: int, t: int, i: int, luck: Luck)
+    requires
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Give { .. } | Request::Take { .. } => true,
+            _ => false,
+        },
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
+        s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
+        is_copy_at(syscall_spec(s, core, luck), t, i, o),
+    ensures is_copy(s.caps, t, i, o),
+{
+    let a = s.current[core].unwrap() as int;
+    let after = syscall_spec(s, core, luck);
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    match request(s.regs[a]) {
+        Request::Give { thread, pass, into } => {
+            lemma_whom(s, a, Some(thread));
+            if let (Some(w), Some(into)) = (whom(s, a, Some(thread)),
+                into_of(s, whom(s, a, Some(thread)), into)) {
+                if after.caps != s.caps {
+                    lemma_transfer_closing(s, a, pass, w as int, into, o, v, k, t, i);
+                }
+            }
+        }
+        Request::Take { thread, slot, into } => {
+            lemma_whom(s, a, Some(thread));
+            if let (Some(w), Some(into)) = (whom(s, a, Some(thread)),
+                into_spec(s.segments[a], into)) {
+                if after.caps != s.caps {
+                    lemma_transfer_closing(s, w as int, whole(slot), a, into, o, v, k, t, i);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+proof fn lemma_closing_pages(
+    s: Abs, core: int, o: Object, v: int, k: int, t: int, i: int, luck: Luck)
+    requires
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. } => true,
+            _ => false,
+        },
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
+        s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
+        is_copy_at(syscall_spec(s, core, luck), t, i, o),
+    ensures is_copy(s.caps, t, i, o),
+{
+    let a = s.current[core].unwrap() as int;
+    let after = syscall_spec(s, core, luck);
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    match request(s.regs[a]) {
+        Request::Map { target, .. } => { lemma_whom(s, a, target); }
+        Request::Unmap { target, .. } => { lemma_whom(s, a, target); }
+        Request::Drop { target, .. } => { lemma_whom(s, a, target); }
+        _ => {}
+    }
+}
+
+proof fn lemma_closing_owners(
+    s: Abs, core: int, o: Object, v: int, k: int, t: int, i: int, luck: Luck)
+    requires
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Split { .. } | Request::Merge { .. } => true,
+            _ => false,
+        },
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
+        s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
+        is_copy_at(syscall_spec(s, core, luck), t, i, o),
+    ensures is_copy(s.caps, t, i, o),
+{
+    let a = s.current[core].unwrap() as int;
+    let after = syscall_spec(s, core, luck);
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    match request(s.regs[a]) {
+        _ => {}
+    }
+}
+
+proof fn lemma_closing_tables(
+    s: Abs, core: int, o: Object, v: int, k: int, t: int, i: int, luck: Luck)
+    requires
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Furnish { .. } | Request::Strip { .. } => true,
+            _ => false,
+        },
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
+        s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
+        is_copy_at(syscall_spec(s, core, luck), t, i, o),
+    ensures is_copy(s.caps, t, i, o),
+{
+    let a = s.current[core].unwrap() as int;
+    let after = syscall_spec(s, core, luck);
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    match request(s.regs[a]) {
+        _ => {}
+    }
+}
+
+proof fn lemma_closing_convert(
+    s: Abs, core: int, o: Object, v: int, k: int, t: int, i: int, luck: Luck)
+    requires
+        match request(s.regs[s.current[core].unwrap() as int]) {
+            Request::Open { .. } | Request::Close { .. } => true,
+            _ => false,
+        },
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
+        s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
+        is_copy_at(syscall_spec(s, core, luck), t, i, o),
+    ensures is_copy(s.caps, t, i, o),
+{
+    let a = s.current[core].unwrap() as int;
+    let after = syscall_spec(s, core, luck);
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    match request(s.regs[a]) {
+        _ => {}
+    }
+}
+
+proof fn lemma_closing_slot(
+    s: Abs, core: int, o: Object, v: int, k: int, t: int, i: int, luck: Luck)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
+        s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
+        is_copy_at(syscall_spec(s, core, luck), t, i, o),
+    ensures is_copy(s.caps, t, i, o),
+{
+    let a = s.current[core].unwrap() as int;
+    let after = syscall_spec(s, core, luck);
+    assert(caps_ok(s.caps[a]) && caps_ok(s.caps[t]));
+    match request(s.regs[a]) {
+        Request::Send { .. } | Request::Call { .. } => {
+            lemma_closing_send(s, core, o, v, k, t, i, luck);
+        }
+        Request::Receive { .. } => { lemma_closing_receive(s, core, o, v, k, t, i, luck); }
+        Request::Give { .. } | Request::Take { .. } => {
+            lemma_closing_hand_over(s, core, o, v, k, t, i, luck);
+        }
+        Request::Revoke { slot, .. } => {
+            if let Some(c) = cap_at(s.caps[a], slot) { let _ = lemma_revoke(s, core, slot, c, luck); }
+        }
+        Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. } => {
+            lemma_closing_pages(s, core, o, v, k, t, i, luck);
+        }
+        Request::Split { .. } | Request::Merge { .. } => {
+            lemma_closing_owners(s, core, o, v, k, t, i, luck);
+        }
+        Request::Furnish { .. } | Request::Strip { .. } => {
+            lemma_closing_tables(s, core, o, v, k, t, i, luck);
+        }
+        Request::Open { .. } | Request::Close { .. } => {
+            lemma_closing_convert(s, core, o, v, k, t, i, luck);
+        }
+        _ => {}
+    }
+}
+
+/// TAKING BACK COMES TO AN END, part 2. While `o` is marked, nobody gets a copy of it,
+/// whatever they do. So with part 1, the owner is done after a limited number of calls.
+pub proof fn theorem_closing(s: Abs, core: int, o: Object, v: int, k: int, luck: Luck)
+    requires
+        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        // Somebody owns it.
+        0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
+        s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
+    ensures
+        forall|t: int, i: int| #[trigger] is_copy_at(syscall_spec(s, core, luck), t, i, o) ==>
+            is_copy_at(s, t, i, o),
+{
+    let a = s.current[core].unwrap() as int;
+    let after = syscall_spec(s, core, luck);
+    assert forall|t: int, i: int| #[trigger] is_copy_at(after, t, i, o) implies
+        is_copy_at(s, t, i, o) by {
+        lemma_closing_slot(s, core, o, v, k, t, i, luck);
+    }
+}
+
 /// And whoever has nothing to do with it does not notice.
-pub proof fn theorem_revoke_is_fair(s: Abs, core: int, slot: u64, force: bool, t: int, room: bool)
+pub proof fn theorem_revoke_is_fair(s: Abs, core: int, slot: u64, force: bool, t: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(),
         t != s.current[core].unwrap(), s.spaces[t] != s.spaces[s.current[core].unwrap() as int],
@@ -2788,7 +3198,7 @@ pub proof fn theorem_revoke_is_fair(s: Abs, core: int, slot: u64, force: bool, t
         cap_at(s.caps[s.current[core].unwrap() as int], slot) matches Some(c)
             ==> c.own ==> !uses(s, t, c.object),
     ensures ({
-        let after = syscall_spec(s, core, room);
+        let after = syscall_spec(s, core, luck);
         &&& after.states[t] == s.states[t] && after.regs[t] == s.regs[t]
         &&& after.caps[t] =~= s.caps[t]
         &&& after.maps[s.spaces[t] as int] == s.maps[s.spaces[t] as int]
@@ -2797,10 +3207,10 @@ pub proof fn theorem_revoke_is_fair(s: Abs, core: int, slot: u64, force: bool, t
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]));
     if let Some(c) = cap_at(s.caps[a], slot) {
-        let _ = lemma_revoke(s, core, slot, c, room);
+        let _ = lemma_revoke(s, core, slot, c, luck);
         if c.own {
             if let Object::Endpoint(e) = c.object { lemma_no_wait_without_cap(s, t, e); }
-            lemma_revoke_state(s, core, slot, c, t, room);
+            lemma_revoke_state(s, core, slot, c, t, luck);
             assert forall|i: int| 0 <= i < slots() implies !#[trigger] is_copy(s.caps, t, i, c.object)
                 by {
                 if is_copy(s.caps, t, i, c.object) { assert(s.caps[t][i] is Some); }
@@ -2852,7 +3262,7 @@ pub open spec fn opens(s: Abs, core: int, e: usize) -> bool {
 /// ISOLATION, for endpoints: one for which the caller has no capability at all
 /// is exactly as it was. (Unless the caller receives a message from a thread
 /// making a call: that thread then starts to wait on its own reply endpoint.)
-pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize, room: bool)
+pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some, e < endpoints(),
         !may_receive(s.caps[s.current[core].unwrap() as int], e),
@@ -2863,7 +3273,7 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize, ro
         // The caller controls nobody who waits there.
         forall|t: usize| t < threads() && #[trigger] may_control(
             s.caps[s.current[core].unwrap() as int], t) ==> !waits_on(s.states[t as int], e as int),
-    ensures syscall_spec(s, core, room).endpoints[e as int] == s.endpoints[e as int],
+    ensures syscall_spec(s, core, luck).endpoints[e as int] == s.endpoints[e as int],
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]));
@@ -2871,7 +3281,7 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize, ro
         Request::Send { slot, .. } => { lemma_rights(s.caps[a], slot); }
         Request::Signal { slot } => { lemma_rights(s.caps[a], slot); }
         Request::Exit => { lemma_rights(s.caps[a], LAST_WORDS as u64); }
-        r if is_quiet(r) && !(r is Stop) => { lemma_quiet_endpoints(s, core, e, room); }
+        r if is_quiet(r) && !(r is Stop) => { lemma_quiet_endpoints(s, core, e, luck); }
         Request::Stop { thread } => { lemma_rights(s.caps[a], thread); }
         Request::Call { slot, reply_slot, .. } => {
             lemma_rights(s.caps[a], slot);
@@ -2889,13 +3299,13 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize, ro
             }
         }
         Request::Revoke { slot, .. } => {
-            if let Some(c) = cap_at(s.caps[a], slot) { let _ = lemma_revoke(s, core, slot, c, room); }
+            if let Some(c) = cap_at(s.caps[a], slot) { let _ = lemma_revoke(s, core, slot, c, luck); }
         }
         _ => {}
     }
 }
 
-proof fn lemma_quiet_endpoints(s: Abs, core: int, e: usize, room: bool)
+proof fn lemma_quiet_endpoints(s: Abs, core: int, e: usize, luck: Luck)
     requires
         is_quiet(request(s.regs[s.current[core].unwrap() as int])), !(request(s.regs[s.current[core].unwrap() as int]) is Stop),
         s.inv(), 0 <= core < CORES, s.current[core] is Some, e < endpoints(),
@@ -2907,7 +3317,7 @@ proof fn lemma_quiet_endpoints(s: Abs, core: int, e: usize, room: bool)
         // The caller controls nobody who waits there.
         forall|t: usize| t < threads() && #[trigger] may_control(
             s.caps[s.current[core].unwrap() as int], t) ==> !waits_on(s.states[t as int], e as int),
-    ensures syscall_spec(s, core, room).endpoints[e as int] == s.endpoints[e as int],
+    ensures syscall_spec(s, core, luck).endpoints[e as int] == s.endpoints[e as int],
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]));
@@ -2989,7 +3399,7 @@ pub proof fn theorem_reply_is_not_lost(
     let a = s.current[core].unwrap();
     assert(a != caller);
     let from = s.states[caller as int];
-    let m = moved(s.caps, caller as int, from->BlockedSending_pass, a as int, into);
+    let m = moved(s, caller as int, from->BlockedSending_pass, a as int, into);
     let taken = transfer_spec(message_spec(result_spec(s, core, OK), a,
         message(s.regs[caller as int]), from->BlockedSending_badge, m is Some),
         caller as int, a as int, m);
@@ -3483,10 +3893,12 @@ impl Kernel {
             forall|e: int| 0 <= e < endpoints() ==> (#[trigger] k@.endpoints[e]).waiting.len() == 0
                 && k@.endpoints[e].pending == 0,
             k@.devices == devices@,
+            forall|e: usize| e < endpoints() ==> !#[trigger] is_closing(k@, Object::Endpoint(e)),
     {
-        let Tables { threads: ts, endpoints: es, cells, holders, next, prev, segments } = tables;
+        let Tables { threads: ts, endpoints: es, cells, holders, next, prev, segments, closing } = tables;
         Self::clear_threads(ts);
         Self::clear_endpoints(es);
+        Self::clear_marks(closing);
         let k = Kernel {
             threads: ts,
             ready: [Queue::empty(), Queue::empty(), Queue::empty(), Queue::empty()],
@@ -3495,6 +3907,7 @@ impl Kernel {
             devices,
             spaces,
             table: CapTable::new(cells, holders, segments, next, prev),
+            closing,
         };
         proof {
             k.spaces.lemma_maps();
@@ -3524,6 +3937,24 @@ impl Kernel {
         {
             ts[t] = Self::unused(t);
             t += 1;
+        }
+    }
+
+    fn clear_marks(marks: &mut [bool])
+        ensures
+            final(marks)@.len() == old(marks)@.len(),
+            forall|i: int| 0 <= i < final(marks)@.len() ==> !#[trigger] final(marks)@[i],
+    {
+        let n = marks.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                i <= n, n == marks@.len(), n == old(marks)@.len(),
+                forall|j: int| 0 <= j < i ==> !#[trigger] marks@[j],
+            decreases n - i,
+        {
+            marks[i] = false;
+            i += 1;
         }
     }
 
@@ -3574,7 +4005,7 @@ impl Kernel {
                     let after = final(self)@;
                     let before = old(self)@.current[core as int];
                     &&& after == event_spec(
-                            old(self)@, core as int, ctx@, event, effects.room@)
+                            old(self)@, core as int, ctx@, event, effects.luck@)
                     &&& match effects.mmu {
                         MmuChange::Nothing => after.maps == old(self)@.maps,
                         MmuChange::Added { .. } => grew(old(self)@.maps, after.maps),
@@ -3591,7 +4022,7 @@ impl Kernel {
         let mut rearm = None;
         let mut mmu = MmuChange::Nothing;
         let mut kick = None;
-        let mut room = Ghost(true);
+        let mut luck = no_luck();
         if let Event::Interrupt { endpoint } = event {
             if endpoint >= self.endpoints.len() { return None; }
         }
@@ -3610,7 +4041,7 @@ impl Kernel {
                                     rearm = self.acknowledged(core);
                                     mmu = self.mmu_change(core);
                                     kick = self.core_to_stop(core);
-                                    room = self.syscall(machine, core);
+                                    luck = self.syscall(machine, core);
                                 }
                                 Event::Fault => {
                                     self.end(core, State::Faulted);
@@ -3629,7 +4060,7 @@ impl Kernel {
                 }
             }
         }
-        Some(Effects { stopped, rearm, mmu, kick, room })
+        Some(Effects { stopped, rearm, mmu, kick, luck })
     }
 
     /// Do everything that one kernel entry does. Returns `None`, having changed
@@ -3645,7 +4076,7 @@ impl Kernel {
                 Some(next) => {
                     let after = final(self)@;
                     &&& after == handle_spec(
-                            old(self)@, core as int, old(ctx)@, event, next.room@)
+                            old(self)@, core as int, old(ctx)@, event, next.luck@)
                     &&& match after.current[core as int] {
                         None => next.space is None,
                         Some(t) => next.space == Some(after.spaces[t as int])
@@ -3677,7 +4108,7 @@ impl Kernel {
     {
         let before = self.current[core];
         let Some(effects) = self.event(machine, core, ctx, event) else { return None; };
-        let Effects { stopped, rearm, mmu, kick, room } = effects;
+        let Effects { stopped, rearm, mmu, kick, luck } = effects;
         self.schedule(core);
         // With two cores, this is the only one that we could want to interrupt.
         let interrupt = if kick.is_some() { kick } else { self.whom_to_interrupt() };
@@ -3691,12 +4122,12 @@ impl Kernel {
                 assert(self@.homes[t as int] == home_of(self.spaces.list@[t as int]));
                 Some(Next {
                     space: Some(self.threads[t].space), root, changed, interrupt, stopped, rearm,
-                    mmu, room, finished,
+                    mmu, luck, finished,
                 })
             }
             None => {
                 Some(Next {
-                    space: None, root: None, changed: true, interrupt, stopped, rearm, mmu, room,
+                    space: None, root: None, changed: true, interrupt, stopped, rearm, mmu, luck,
                     finished,
                 })
             }
@@ -3720,10 +4151,10 @@ impl Kernel {
     fn mmu_change(&self, core: usize) -> (m: MmuChange)
         requires self.inv(), core < CORES, self@.current[core as int] is Some,
         ensures match m {
-            MmuChange::Nothing => forall|room: bool|
-                (#[trigger] syscall_spec(self@, core as int, room)).maps == self@.maps,
-            MmuChange::Added { .. } => forall|room: bool|
-                grew(self@.maps, (#[trigger] syscall_spec(self@, core as int, room)).maps),
+            MmuChange::Nothing => forall|luck: Luck|
+                (#[trigger] syscall_spec(self@, core as int, luck)).maps == self@.maps,
+            MmuChange::Added { .. } => forall|luck: Luck|
+                grew(self@.maps, (#[trigger] syscall_spec(self@, core as int, luck)).maps),
             MmuChange::Removed => true,
         },
     {
@@ -3917,7 +4348,7 @@ impl Kernel {
             final(self).threads == old(self).threads, final(self).ready == old(self).ready,
             final(self).endpoints == old(self).endpoints,
             final(self).current == old(self).current, final(self).spaces == old(self).spaces,
-            final(self).devices == old(self).devices,
+            final(self).devices == old(self).devices, final(self).closing == old(self).closing,
     {
         let ghost all = self@.caps;
         let mut i: usize = 0;
@@ -3935,6 +4366,7 @@ impl Kernel {
                 self.threads == old(self).threads, self.ready == old(self).ready,
                 self.endpoints == old(self).endpoints, self.current == old(self).current,
                 self.spaces == old(self).spaces, self.devices == old(self).devices,
+                self.closing == old(self).closing,
             decreases BOOT_SLOTS - i,
         {
             let ghost now = self.table.caps();
@@ -4163,9 +4595,9 @@ impl Kernel {
     }
 
     /// Carry out the system call the thread on `core` has just made.
-    pub fn syscall<M: Machine>(&mut self, machine: &M, core: usize) -> (room: Ghost<bool>)
+    pub fn syscall<M: Machine>(&mut self, machine: &M, core: usize) -> (luck: Ghost<Luck>)
         requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
-        ensures final(self).inv(), final(self)@ == syscall_spec(old(self)@, core as int, room@),
+        ensures final(self).inv(), final(self)@ == syscall_spec(old(self)@, core as int, luck@),
     {
         let a = self.current[core].unwrap();
         assert(caps_ok(self@.caps[a as int]));
@@ -4274,10 +4706,10 @@ impl Kernel {
             },
             Request::Open { slot, badge } => self.open(core, slot, badge),
             Request::Close { slot } => self.close(core, slot),
-            Request::Revoke { slot, force } => self.revoke(core, slot, force),
+            Request::Revoke { slot, force } => return self.revoke(core, slot, force),
             Request::Unknown => self.finish(core, BAD_CALL),
         }
-        Ghost(true)
+        no_luck()
     }
 
     fn lookup(&self, t: usize, slot: u64) -> (c: Option<Cap>)
@@ -4439,7 +4871,8 @@ impl Kernel {
     /// Thread `t` leaves whichever queue it is in, and is off.
     fn unqueue(&mut self, t: usize)
         requires old(self).inv(), t < threads(), !(old(self)@.states[t as int] is Running),
-        ensures final(self).inv(), final(self)@ == unqueue_spec(old(self)@, t),
+        ensures
+            final(self).table == old(self).table, final(self).inv(), final(self)@ == unqueue_spec(old(self)@, t),
     {
         proof { self.lemma_queues_disjoint(); }
         assert(self@.priorities[t as int] < LEVELS);
@@ -4481,30 +4914,30 @@ impl Kernel {
 
     /// Map a page in the address space of thread `t`.
     fn map(&mut self, core: usize, t: usize, slot: u64, address: u64, write: bool, live: bool,
-        exec: bool) -> (room: Ghost<bool>)
+        exec: bool) -> (luck: Ghost<Luck>)
         requires
             old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, t < threads(),
         ensures
             final(self).inv(),
             final(self)@ == map_spec(
-                old(self)@, core as int, t as int, slot, address, write, live, exec, room@),
+                old(self)@, core as int, t as int, slot, address, write, live, exec, luck@),
     {
         let Some(c) = self.lookup(t, slot) else {
             self.finish(core, NO_CAPABILITY);
-            return Ghost(true);
+            return no_luck();
         };
         assert(caps_ok(self@.caps[t as int]) && self@.caps[t as int][slot as int] == Some(c));
         let (frame, pages, is_live) = match c.object {
             Object::Memory { frame, pages, live } => (frame, pages, live),
             _ => {
                 self.finish(core, NO_CAPABILITY);
-                return Ghost(true);
+                return no_luck();
             }
         };
         if !c.receive || c.send != write || is_live != live || c.mapped.is_some()
             || exec && (write || live) {
             self.finish(core, IN_USE);
-            return Ghost(true);
+            return no_luck();
         }
         let n = address / 4096;
         let sensible = address % 4096 == 0 && WINDOW <= n && pages <= WINDOW_PAGES
@@ -4513,7 +4946,7 @@ impl Kernel {
             && (pages < 0x10_0000 || n % 0x4_0000 == frame / 4096 % 0x4_0000);
         if !sensible {
             self.finish(core, CANNOT_MAP);
-            return Ghost(true);
+            return no_luck();
         }
         let page = n - WINDOW;
         let range = Range {
@@ -4525,7 +4958,7 @@ impl Kernel {
         if !self.spaces.map_range(t, range) {
             assert(self@ =~= old(self)@);
             self.finish(core, CANNOT_MAP);
-            return Ghost(false);
+            return Ghost(Luck { room: false, order: Seq::empty() });
         }
         let at = At::Window { page, code: exec };
         self.table.set(t, slot as usize, Some(Cap { mapped: Some(at), ..c }));
@@ -4535,7 +4968,7 @@ impl Kernel {
             lemma_place_inv(old(self)@, t as int, slot as int, c, page as int, exec);
         }
         self.finish(core, OK);
-        Ghost(true)
+        no_luck()
     }
 
     fn is_outside(&self, frame: u64, pages: u64) -> (b: bool)
@@ -4687,6 +5120,7 @@ impl Kernel {
             Object::Endpoint(_) => false,
         };
         c.own && can_be && c.mapped.is_none() && !self.is_lent(t, i)
+            && !self.is_closing(c.object)
     }
 
     /// Give thread `t` some slots.
@@ -4747,6 +5181,7 @@ impl Kernel {
         let new = Cap { object: Object::Endpoint(e), send: true, receive: true, badge, ..c };
         assert(new == opened(c, badge));
         self.set_pending(e, 0);
+        self.mark(Object::Endpoint(e), false);
         proof { lemma_convert_inv(self@, a as int, slot as int, c, new); }
         self.convert(a, slot as usize, Ghost(c), new);
         self.finish(core, OK);
@@ -4863,38 +5298,73 @@ impl Kernel {
         self.finish(core, OK);
     }
 
-    fn revoke(&mut self, core: usize, slot: u64, force: bool)
+    /// Take back what others have of this: a limited number of copies, so that this call
+    /// does not take long.
+    fn revoke(&mut self, core: usize, slot: u64, force: bool) -> (luck: Ghost<Luck>)
         requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
         ensures
             final(self).inv(),
-            final(self)@ == revoke_spec(old(self)@, core as int, slot, force),
+            final(self)@ == revoke_spec(old(self)@, core as int, slot, force, luck@),
     {
         let a = self.current[core].unwrap();
         assert(caps_ok(self@.caps[a as int]));
-        let Some(c) = self.lookup(a, slot) else { return self.finish(core, NO_CAPABILITY); };
-        if !c.own { return self.finish(core, NO_CAPABILITY); }
-        if c.mapped.is_some() && !c.send { return self.finish(core, IN_USE); }
-        if !force && self.is_lent(a, slot as usize) { return self.finish(core, IN_USE); }
-        if let Object::Endpoint(e) = c.object {
-            self.drain(e);
-            proof { lemma_drain(old(self)@, e as int); }
+        let Some(c) = self.lookup(a, slot) else { self.finish(core, NO_CAPABILITY); return no_luck(); };
+        if !c.own { self.finish(core, NO_CAPABILITY); return no_luck(); }
+        if c.mapped.is_some() && !c.send || !force && self.is_lent(a, slot as usize) {
+            self.finish(core, IN_USE);
+            return no_luck();
         }
-        let ghost drained = self@;
-        self.sweep(a, slot as usize, Ghost(c));
+        let ghost s = self@;
+        let ghost o = c.object;
+        proof { assert(cap_ok(c)); }
+        let ghost mut order = Seq::<(int, int)>::empty();
+        let mut work: usize = 0;
+        while work < WORK_AT_ONCE
+            invariant
+                self.inv(), s.inv(), a < threads(), slot < slots(), core < CORES,
+                s.current[core as int] == Some(a), self@.current == s.current, c.own, cap_ok(c), o == c.object, work <= 2 * WORK_AT_ONCE,
+                s.caps[a as int][slot as int] == Some(c), self@ == lose_all_spec(s, o, order),
+                self@.caps[a as int][slot as int] == Some(c),
+                work > 0 ==> order.len() > 0,
+                order.len() > 0 ==> is_copy_at(s, order[0].0, order[0].1, o),
+            ensures
+                order.len() > 0 || !is_lent(self@.caps, o),
+            decreases self.table.ring_len(o),
+        {
+            let Some((u, j)) = self.next_copy(a, slot as usize) else { break; };
+            let is_mapped = self.table.get(u, j).unwrap().mapped.is_some();
+            self.lose(u, j);
+            proof {
+                let next = order.push((u as int, j as int));
+                assert(next.drop_last() =~= order);
+                order = next;
+                lemma_lose_all(s, o, order);
+            }
+            // Removing it from an address space takes longer.
+            work = work + if is_mapped { 16 } else { 1 };
+        }
+        let ghost luck = Luck { room: true, order };
+        let ghost lost = self@;
         proof {
-            lemma_sweep(drained, c.object);
-            assert(!is_copy(drained.caps, a as int, slot as int, c.object));
-            assert(self@.caps[a as int][slot as int] == Some(c));
-            lemma_restore_inv(self@, a as int, slot as int, c);
+            lemma_lose_all(s, o, order);
+            assert(some_copies(s, o, order) == order) by {
+                if order.len() == 0 { assert(lost == s); }
+            }
         }
-        let ghost swept = self@;
+        if self.next_copy(a, slot as usize).is_some() {
+                        self.mark(c.object, true);
+            self.finish(core, UNFINISHED);
+            return Ghost(luck);
+        }
+        proof { lemma_restore_inv(self@, a as int, slot as int, c); }
         let new = if let Object::Memory { .. } = c.object {
             Cap { send: true, receive: true, ..c }
         } else { c };
         self.table.set(a, slot as usize, Some(new));
-        assert(self@ =~= restore_spec(swept, a as int, slot as int, c));
+        assert(self@ =~= restore_spec(lost, a as int, slot as int, c));
+        self.mark(c.object, false);
         self.finish(core, OK);
-        assert(self@ =~= revoke_spec(old(self)@, core as int, slot, force));
+        Ghost(luck)
     }
 
     fn is_lent(&self, t: usize, i: usize) -> (b: bool)
@@ -4941,80 +5411,90 @@ impl Kernel {
         }
     }
 
-    /// Remove all copies of what this owner has. This visits only them.
-    fn sweep(&mut self, t: usize, i: usize, Ghost(c): Ghost<Cap>)
-        requires
-            old(self).inv(), nobody_waits_for(old(self)@, c.object), t < threads(), i < slots(),
-            old(self)@.caps[t as int][i as int] == Some(c), c.own,
+    /// Is this object marked?
+    fn is_closing(&self, o: Object) -> (b: bool)
+        requires self.inv(), object_ok(o),
+        ensures b == is_closing(self@, o),
+    {
+        match self.mark_of(o) {
+            Some(i) => i >= self.closing.len() || self.closing[i],
+            None => false,
+        }
+    }
+
+    fn mark_of(&self, o: Object) -> (i: Option<usize>)
+        requires self.inv(), object_ok(o),
+        ensures match i {
+            Some(i) => i == mark_of(o) && !(o is Range)
+                || i >= self@.closing.len() && mark_of(o) >= self@.closing.len() && !(o is Range),
+            None => o is Range,
+        },
+    {
+        match o {
+            Object::Endpoint(e) => Some(e),
+            Object::Memory { frame, .. } => {
+                let (n, page) = (self.closing.len() as u64, frame / 4096);
+                let first = self.endpoints.len() as u64;
+                if first + page < n { Some((first + page) as usize) } else { Some(self.closing.len()) }
+            }
+            Object::Range { .. } => None,
+        }
+    }
+
+    fn mark(&mut self, o: Object, closing: bool)
+        requires old(self).inv(), object_ok(o),
+        ensures final(self).inv(), final(self)@ == marked(old(self)@, o, closing),
+    {
+        if let Some(i) = self.mark_of(o) {
+            if i < self.closing.len() { self.closing[i] = closing; }
+        }
+        assert(self@ =~= marked(old(self)@, o, closing));
+        proof { lemma_marked_inv(old(self)@, o, closing); }
+    }
+
+    /// Thread `t` waits somewhere. End that, with an error.
+    fn interrupt(&mut self, t: usize)
+        requires old(self).inv(), t < threads(), is_waiting(old(self)@.states[t as int]),
         ensures
-            final(self).inv(),
-            final(self)@ == sweep_spec(old(self)@, c.object),
+            final(self).table == old(self).table, final(self).inv(), final(self)@ == interrupt_spec(old(self)@, t),
     {
-        let ghost s = self@;
-        let ghost o = c.object;
-        let ghost mut done = |u: int, j: int| false;
-        proof { lemma_swept_none(s, o, done); }
-        while let Some((u, j)) = self.next_copy(t, i)
-            invariant
-                self.inv(), s.inv(), nobody_waits_for(s, o), t < threads(), i < slots(),
-                self@ == swept_spec(s, o, done),
-                self@.caps[t as int][i as int] == Some(c), c.own, o == c.object,
-            ensures !is_lent(self@.caps, o),
-            decreases self.table.ring_len(o),
-        {
-            let ghost before = done;
-            proof {
-                assert(caps_ok(s.caps[u as int]) && caps_ok(self@.caps[u as int]));
-                assert(is_copy(s.caps, u as int, j as int, o) && !done(u as int, j as int));
-                assert(may_replace(self@, u as int, j as int, None)) by {
-                    assert(!is_wait_with(self@, u as int, j as int));
-                }
-            }
-            self.replace(u, j, None);
-            proof {
-                done = |v: int, l: int| before(v, l) || v == u && l == j;
-                lemma_swept_step(s, o, before, done, u as int, j as int);
-            }
-        }
-        proof {
-            let all = |u: int, j: int| true;
-            assert forall|u: int, j: int| 0 <= u < threads() && 0 <= j < slots()
-                && #[trigger] is_copy(s.caps, u, j, o) implies
-                done(u, j) == all(u, j) by {
-                assert(!is_copy(self@.caps, u, j, o));
-                assert(caps_ok(s.caps[u]));
-            }
-            lemma_swept_same(s, o, done, all);
-        }
+        self.unqueue(t);
+        let ghost out = self@;
+        proof { self.lemma_queues_disjoint(); self.lemma_not_queued(t); }
+        let p = self.threads[t].priority;
+        assert(self@.priorities[t as int] < LEVELS);
+        set_state(self.threads, t, State::Ready);
+        set_result(self.threads, t, REVOKED);
+        self.ready[p].push(self.threads, t);
+        assert(self@ =~= interrupt_spec(old(self)@, t));
+        proof { lemma_ready_again_inv(out, t); }
     }
 
-    /// Wake up everyone who waits on `e`, and tell them why.
-    fn drain(&mut self, e: usize)
-        requires old(self).inv(), e < endpoints(),
-        ensures final(self).inv(), final(self)@ == drain_spec(old(self)@, e as int),
+    /// Thread `t` loses its copy in slot `i`.
+    fn lose(&mut self, t: usize, i: usize)
+        requires
+            old(self).inv(), t < threads(), i < slots(), old(self)@.caps[t as int][i as int] is Some,
+            !old(self)@.caps[t as int][i as int].unwrap().own,
+        ensures
+            final(self).inv(), final(self)@ == lose_spec(old(self)@, t as int, i as int),
+            ({
+                let o = old(self)@.caps[t as int][i as int].unwrap().object;
+                final(self).table.ring_len(o) + 1 == old(self).table.ring_len(o)
+            }),
     {
-        while let Some(b) = self.first_waiter(e)
-            invariant
-                self.inv(), e < endpoints(),
-                drain_spec(self@, e as int) == drain_spec(old(self)@, e as int),
-            ensures self@.endpoints[e as int].waiting.len() == 0,
-            decreases self@.endpoints[e as int].waiting.len(),
-        {
-            self.wake(e);
-            self.fail(b, REVOKED);
+        assert(caps_ok(self@.caps[t as int]));
+        let waits_at = match self.threads[t].state {
+            State::BlockedSending { endpoint, .. } => Some(endpoint),
+            State::BlockedReceiving { endpoint, .. } => Some(endpoint),
+            _ => None,
+        };
+        if let (Some(e), Object::Endpoint(f)) = (waits_at, self.table.get(t, i).unwrap().object) {
+            if e == f {
+                self.interrupt(t);
+                assert(self@.caps == old(self)@.caps);
+            }
         }
-    }
-
-    fn fail(&mut self, t: usize, v: u64)
-        requires old(self).inv(), t < threads(),
-        ensures final(self).inv(), final(self)@ == fail_spec(old(self)@, t as int, v),
-    {
-        set_result(self.threads, t, v);
-        assert(self@ =~= fail_spec(old(self)@, t as int, v));
-        proof {
-            assert(user_mode(old(self)@.regs[t as int]));
-            lemma_regs_inv(old(self)@, t as int, with_result(old(self)@.regs[t as int], v));
-        }
+        self.replace(t, i, None);
     }
 
     fn check_pass(&self, t: usize, pass: Option<Pass>) -> (v: u64)
@@ -5032,10 +5512,12 @@ impl Kernel {
     fn moved(&self, a: usize, pass: Option<Pass>, b: usize, into: Option<usize>)
         -> (m: Option<Move>)
         requires self.inv(), a < threads(), b < threads(), slot_ok(self@.segments[b as int], into),
-        ensures m == moved(self@.caps, a as int, pass, b as int, into),
+        ensures m == moved(self@, a as int, pass, b as int, into),
     {
         let (Some(p), Some(i)) = (pass, into) else { return None; };
         let c = self.lookup(a, p.slot)?;
+        assert(caps_ok(self@.caps[a as int]));
+        if self.is_closing(c.object) && !(p.whole && c.own) { return None; }
         let (left, new) = do_share(c, p)?;
         if let Some(old) = self.table.get(b, i) {
             match old.object {
@@ -5051,7 +5533,7 @@ impl Kernel {
         requires
             old(self).inv(), a < threads(), b < threads(), m is Some ==> a != b,
             !is_waiting(old(self)@.states[b as int]), slot_ok(old(self)@.segments[b as int], into),
-            m == moved(old(self)@.caps, a as int, pass, b as int, into),
+            m == moved(old(self)@, a as int, pass, b as int, into),
         ensures
             final(self).inv(),
             final(self)@ == transfer_spec(old(self)@, a as int, b as int, m),
@@ -5618,14 +6100,14 @@ proof fn lemma_transfer_keeps_endpoints(
     requires s.inv(), 0 <= a < threads(), 0 <= b < threads(), a != b, slot_ok(s.segments[b], into),
     ensures
         forall|e: usize| #[trigger] may_receive(
-            transfer_spec(s, a, b, moved(s.caps, a, pass, b, into)).caps[a], e)
+            transfer_spec(s, a, b, moved(s, a, pass, b, into)).caps[a], e)
                 == may_receive(s.caps[a], e),
         forall|e: usize, g: u64| #[trigger] may_send(
-            transfer_spec(s, a, b, moved(s.caps, a, pass, b, into)).caps[a], e, g)
+            transfer_spec(s, a, b, moved(s, a, pass, b, into)).caps[a], e, g)
                 == may_send(s.caps[a], e, g),
 {
     assert(caps_ok(s.caps[a]));
-    if let Some(m) = moved(s.caps, a, pass, b, into) {
+    if let Some(m) = moved(s, a, pass, b, into) {
         let c = s.caps[a][m.from as int].unwrap();
         lemma_share(c, pass.unwrap());
         assert(transfer_spec(s, a, b, Some(m)).caps[a]
@@ -5644,10 +6126,10 @@ proof fn lemma_transfer_keeps_endpoints(
 proof fn lemma_transfer_inv(s: Abs, a: int, pass: Option<Pass>, b: int, into: Option<usize>)
     requires
         s.inv(), 0 <= a < threads(), 0 <= b < threads(), slot_ok(s.segments[b], into), !is_waiting(s.states[b]),
-        moved(s.caps, a, pass, b, into) is Some ==> a != b,
-    ensures transfer_spec(s, a, b, moved(s.caps, a, pass, b, into)).inv(),
+        moved(s, a, pass, b, into) is Some ==> a != b,
+    ensures transfer_spec(s, a, b, moved(s, a, pass, b, into)).inv(),
 {
-    if let Some(m) = moved(s.caps, a, pass, b, into) {
+    if let Some(m) = moved(s, a, pass, b, into) {
         let s2 = transfer_spec(s, a, b, Some(m));
         assert(caps_ok(s.caps[a]) && caps_ok(s.caps[b]));
         lemma_share(s.caps[a][m.from as int].unwrap(), pass.unwrap());
@@ -5669,7 +6151,7 @@ proof fn lemma_transfer_memory(
     s: Abs, a: int, pass: Option<Pass>, b: int, into: Option<usize>, m: Move)
     requires
         s.inv(), 0 <= a < threads(), 0 <= b < threads(), slot_ok(s.segments[b], into), a != b,
-        moved(s.caps, a, pass, b, into) == Some(m),
+        moved(s, a, pass, b, into) == Some(m),
     ensures ({
         let s2 = transfer_spec(s, a, b, Some(m));
         memory_ok(s2.caps, s2.spaces, s2.maps)
@@ -6451,225 +6933,153 @@ proof fn lemma_no_overlap(s: Abs, t: int, i: int, c: Cap, o: Object)
     }
 }
 
-/// What a sweep does: copies are gone, with their mappings, and nothing else
-/// has changed.
-proof fn lemma_sweep_to(s: Abs, o: Object, n: int, m: int)
-    requires s.inv(), 0 <= n < threads(), 0 <= m <= slots(), nobody_waits_for(s, o),
-    ensures ({
-        let after = swept_spec(s, o, |u: int, j: int| u < n || u == n && j < m);
-        &&& after.inv()
-        &&& after == (Abs { caps: after.caps, maps: after.maps, ..s })
-        &&& forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() ==>
-                #[trigger] after.caps[t][i] == (
-                    if (t < n || t == n && i < m) && is_copy(s.caps, t, i, o) { None } else { s.caps[t][i] })
-        &&& after.maps.dom() =~= s.maps.dom()
-        &&& forall|r: int, p: int| #[trigger] after.maps[r].contains_key(p) ==>
-                s.maps[r].contains_key(p) && after.maps[r][p] == s.maps[r][p]
-        // An address space changes only if one of its threads had a copy mapped.
-        &&& forall|r: int| (forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots()
-                && s.spaces[t] == r && #[trigger] is_copy(s.caps, t, i, o) ==>
-                    s.caps[t][i].unwrap().mapped is None) ==>
-                #[trigger] after.maps[r] == s.maps[r]
-    }),
-    decreases n, m,
-{
-    let now = |u: int, j: int| u < n || u == n && j < m;
-    if m == 0 && n == 0 {
-        lemma_swept_none(s, o, now);
-    } else if m == 0 {
-        lemma_sweep_to(s, o, n - 1, slots());
-        lemma_swept_same(s, o, |u: int, j: int| u < n - 1 || u == n - 1 && j < slots(), now);
-    } else {
-        let last = |u: int, j: int| u < n || u == n && j < m - 1;
-        lemma_sweep_to(s, o, n, m - 1);
-        let before = swept_spec(s, o, last);
-        let (t, i) = (n, m - 1);
-        assert(before.caps[t][i] == s.caps[t][i]);
-        assert(is_copy(before.caps, t, i, o) == is_copy(s.caps, t, i, o));
-        assert(before.maps.contains_key(before.spaces[t] as int));
-        assert(caps_ok(before.caps[t]) && caps_ok(s.caps[t]));
-        if is_copy(before.caps, t, i, o) {
-            lemma_removed(before, t, i);
-            assert(may_replace(before, t, i, None)) by {
-                assert(!is_wait_with(before, t, i));
-            }
-            lemma_replace_inv(before, t, i, None);
-            lemma_swept_step(s, o, last, now, t, i);
-        } else {
-            lemma_swept_same(s, o, last, now);
-        }
-    }
-}
-
-proof fn lemma_sweep(s: Abs, o: Object)
-    requires s.inv(), nobody_waits_for(s, o),
-    ensures ({
-        let after = sweep_spec(s, o);
-        &&& after.inv()
-        &&& after == (Abs { caps: after.caps, maps: after.maps, ..s })
-        &&& forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() ==>
-                #[trigger] after.caps[t][i] == (
-                    if is_copy(s.caps, t, i, o) { None } else { s.caps[t][i] })
-        &&& after.maps.dom() =~= s.maps.dom()
-        &&& forall|r: int, p: int| #[trigger] after.maps[r].contains_key(p) ==>
-                s.maps[r].contains_key(p) && after.maps[r][p] == s.maps[r][p]
-        // An address space changes only if one of its threads had a copy mapped.
-        &&& forall|r: int| (forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots()
-                && s.spaces[t] == r && #[trigger] is_copy(s.caps, t, i, o) ==>
-                    s.caps[t][i].unwrap().mapped is None) ==>
-                #[trigger] after.maps[r] == s.maps[r]
-    }),
-{
-    let all = |u: int, j: int| u < threads() - 1 || u == threads() - 1 && j < slots();
-    lemma_sweep_to(s, o, threads() - 1, slots());
-    lemma_swept_same(s, o, all, |t: int, i: int| true);
-}
-
-proof fn lemma_swept_none(s: Abs, o: Object, done: spec_fn(int, int) -> bool)
-    requires
-        s.inv(),
-        forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() ==> !#[trigger] done(t, i),
-    ensures swept_spec(s, o, done) == s,
-{
-    let after = swept_spec(s, o, done);
-    assert forall|t: int| 0 <= t < threads() implies #[trigger] after.caps[t] == s.caps[t] by {
-        assert(caps_ok(s.caps[t]));
-        assert forall|i: int| 0 <= i < slots() implies after.caps[t][i] == s.caps[t][i] by {
-            assert(!done(t, i));
-        }
-        assert(after.caps[t] =~= s.caps[t]);
-    }
-    assert(after.caps =~= s.caps);
-    assert forall|x: int| s.maps.contains_key(x) implies #[trigger] after.maps[x] == s.maps[x] by {
-        assert(after.maps[x] =~= s.maps[x]);
-    }
-    assert(after.maps =~= s.maps);
-}
-
-/// Only copies matter.
-proof fn lemma_swept_same(
-    s: Abs, o: Object, a: spec_fn(int, int) -> bool, b: spec_fn(int, int) -> bool)
-    requires
-        s.inv(),
-        forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() && #[trigger] is_copy(s.caps, t, i, o)
-            ==> a(t, i) == b(t, i),
-    ensures swept_spec(s, o, a) == swept_spec(s, o, b),
-{
-    let (x, y) = (swept_spec(s, o, a), swept_spec(s, o, b));
-    assert forall|t: int| 0 <= t < threads() implies #[trigger] x.caps[t] == y.caps[t] by {
-        assert(caps_ok(s.caps[t]));
-        assert(x.caps[t] =~= y.caps[t]);
-    }
-    assert(x.caps =~= y.caps);
-    assert forall|r: int| s.maps.contains_key(r) implies #[trigger] x.maps[r] == y.maps[r] by {
-        assert forall|p: int| is_swept(s, o, a, r, p) == is_swept(s, o, b, r, p) by {}
-        assert(x.maps[r] =~= y.maps[r]);
-    }
-    assert(x.maps =~= y.maps);
-}
-
-/// Sweeping one more copy is the same as removing it.
-proof fn lemma_swept_step(
-    s: Abs, o: Object, a: spec_fn(int, int) -> bool, b: spec_fn(int, int) -> bool, t: int, i: int)
-    requires
-        s.inv(), 0 <= t < threads(), 0 <= i < slots(), is_copy(s.caps, t, i, o),
-        !a(t, i), b(t, i),
-        forall|u: int, j: int| !(u == t && j == i) ==> #[trigger] b(u, j) == a(u, j),
-    ensures swept_spec(s, o, b) == replace_spec(swept_spec(s, o, a), t, i, None),
-{
-    let (x, y) = (swept_spec(s, o, a), swept_spec(s, o, b));
-    let z = replace_spec(x, t, i, None);
-    let c = s.caps[t][i].unwrap();
-    assert(caps_ok(s.caps[t]));
-    assert(x.caps[t][i] == Some(c));
-    assert forall|u: int| 0 <= u < threads() implies #[trigger] y.caps[u] == z.caps[u] by {
-        assert(caps_ok(s.caps[u]));
-        assert(y.caps[u] =~= z.caps[u]);
-    }
-    assert(y.caps =~= z.caps);
-    assert(s.maps.contains_key(s.spaces[t] as int));
-    assert forall|r: int| s.maps.contains_key(r) implies #[trigger] y.maps[r] == z.maps[r] by {
-        assert forall|p: int| is_swept(s, o, b, r, p) == (is_swept(s, o, a, r, p)
-            || s.spaces[t] == r && place(c) is Some && in_range(range_of(c), p)) by {
-            if is_swept(s, o, b, r, p) {
-                let (u, j) = choose|u: int, j: int| 0 <= u < threads() && 0 <= j < slots()
-                    && #[trigger] is_copy(s.caps, u, j, o)
-                    && b(u, j) && s.spaces[u] == r && place(s.caps[u][j].unwrap()) is Some
-                    && in_range(range_of(s.caps[u][j].unwrap()), p);
-                if !(u == t && j == i) { assert(a(u, j)); }
-            }
-            if is_swept(s, o, a, r, p) {
-                let (u, j) = choose|u: int, j: int| 0 <= u < threads() && 0 <= j < slots()
-                    && #[trigger] is_copy(s.caps, u, j, o)
-                    && a(u, j) && s.spaces[u] == r && place(s.caps[u][j].unwrap()) is Some
-                    && in_range(range_of(s.caps[u][j].unwrap()), p);
-                assert(b(u, j));
-            }
-        }
-        assert(y.maps[r] =~= z.maps[r]);
-    }
-    assert(y.maps =~= z.maps);
-}
-
 /// Is thread `t` waiting with the capability in this slot?
 pub open spec fn is_wait_with(s: Abs, t: int, i: int) -> bool {
     s.caps[t][i].unwrap().object matches Object::Endpoint(e) && waits_on(s.states[t], e as int)
 }
 
-/// Draining does not affect a thread that waits elsewhere, or not at all.
-proof fn lemma_drain_other(s: Abs, e: int, t: int)
-    requires
-        s.inv(), 0 <= e < endpoints(), 0 <= t < threads(), !waits_on(s.states[t], e),
-    ensures
-        drain_spec(s, e).states[t] == s.states[t],
-        drain_spec(s, e).regs[t] == s.regs[t],
-    decreases s.endpoints[e].waiting.len(),
+proof fn lemma_marked_inv(s: Abs, o: Object, closing: bool)
+    requires s.inv(),
+    ensures marked(s, o, closing).inv(),
 {
-    if s.endpoints[e].waiting.len() > 0 {
-        let b = s.endpoints[e].waiting[0] as int;
-        assert(s.endpoints[e].waiting.contains(b as usize));
-        assert(t != b);
-        lemma_wake_inv(s, e);
-        let woken = wake_spec(s, e);
-        assert(user_mode(woken.regs[b]));
-        lemma_regs_inv(woken, b, with_result(woken.regs[b], REVOKED));
-        lemma_drain_other(fail_spec(woken, b, REVOKED), e, t);
+}
+
+proof fn lemma_ready_again_inv(s: Abs, t: usize)
+    requires s.inv(), t < threads(), s.states[t as int] is Inactive,
+    ensures
+        (Abs {
+            states: s.states.update(t as int, State::Ready), ready: enqueue(s, t),
+            regs: s.regs.update(t as int, with_result(s.regs[t as int], REVOKED)), ..s
+        }).inv(),
+{
+    assert(s.priorities[t as int] < LEVELS);
+    lemma_push(s.ready[s.priorities[t as int] as int], t);
+    assert(user_mode(s.regs[t as int]));
+    let s2 = Abs {
+        states: s.states.update(t as int, State::Ready), ready: enqueue(s, t),
+        regs: s.regs.update(t as int, with_result(s.regs[t as int], REVOKED)), ..s
+    };
+    assert forall|i: int| 0 <= i < threads() && i != t implies
+        #[trigger] s2.states[i] == s.states[i] && s2.regs[i] == s.regs[i] by {}
+}
+
+proof fn lemma_interrupt_inv(s: Abs, t: usize)
+    requires s.inv(), t < threads(), is_waiting(s.states[t as int]),
+    ensures interrupt_spec(s, t).inv(),
+{
+    lemma_unqueue_inv(s, t);
+    lemma_ready_again_inv(unqueue_spec(s, t), t);
+}
+
+/// What changes when a thread loses a copy, and what does not.
+proof fn lemma_lose(s: Abs, t: int, i: int)
+    requires
+        s.inv(), 0 <= t < threads(), 0 <= i < slots(), s.caps[t][i] is Some,
+        !s.caps[t][i].unwrap().own,
+    ensures ({
+        let after = lose_spec(s, t, i);
+        let c = s.caps[t][i].unwrap();
+        &&& after.inv()
+        &&& after == (Abs {
+                caps: after.caps, maps: after.maps, states: after.states, regs: after.regs,
+                stopping: after.stopping, ready: after.ready, endpoints: after.endpoints, ..s
+            })
+        &&& after.maps.dom() =~= s.maps.dom()
+        &&& forall|r: int, p: int| #[trigger] after.maps[r].contains_key(p) ==>
+                s.maps[r].contains_key(p) && after.maps[r][p] == s.maps[r][p]
+        &&& after.caps == with_cap(s.caps, t, i, None)
+        &&& forall|r: int| (r != s.spaces[t] || c.mapped is None) ==>
+                #[trigger] after.maps[r] == s.maps[r]
+        &&& forall|u: int| 0 <= u < threads() && !(u == t && is_wait_with(s, t, i)) ==>
+                #[trigger] after.states[u] == s.states[u] && after.regs[u] == s.regs[u]
+        &&& forall|f: int| 0 <= f < endpoints() && c.object != Object::Endpoint(f as usize) ==>
+                #[trigger] after.endpoints[f] == s.endpoints[f]
+    }),
+{
+    let waits = is_wait_with(s, t, i);
+    let s1 = if waits { interrupt_spec(s, t as usize) } else { s };
+    if waits { lemma_interrupt_inv(s, t as usize); }
+    assert(caps_ok(s.caps[t]));
+    assert(s1.caps == s.caps && s1.maps == s.maps);
+    assert(may_replace(s1, t, i, None));
+    lemma_replace_inv(s1, t, i, None);
+    lemma_removed(s1, t, i);
+    assert(s.maps.contains_key(s.spaces[t] as int));
+}
+
+proof fn lemma_lose_all(s: Abs, o: Object, order: Seq<(int, int)>)
+    requires s.inv(),
+    ensures ({
+        let after = lose_all_spec(s, o, order);
+        &&& after.inv()
+        &&& after == (Abs {
+                caps: after.caps, maps: after.maps, states: after.states, regs: after.regs,
+                stopping: after.stopping, ready: after.ready, endpoints: after.endpoints, ..s
+            })
+        &&& after.maps.dom() =~= s.maps.dom()
+        &&& forall|r: int, p: int| #[trigger] after.maps[r].contains_key(p) ==>
+                s.maps[r].contains_key(p) && after.maps[r][p] == s.maps[r][p]
+        &&& forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() ==>
+                #[trigger] after.caps[t][i] == s.caps[t][i]
+                    || after.caps[t][i] is None && is_copy(s.caps, t, i, o)
+        // An address space changes only if one of its threads had a copy mapped.
+        &&& forall|r: int| (forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots()
+                && s.spaces[t] == r && #[trigger] is_copy(s.caps, t, i, o) ==>
+                    s.caps[t][i].unwrap().mapped is None) ==>
+                #[trigger] after.maps[r] == s.maps[r]
+        &&& forall|t: int| 0 <= t < threads()
+                && !(o matches Object::Endpoint(e) && waits_on(s.states[t], e as int)) ==>
+                #[trigger] after.states[t] == s.states[t] && after.regs[t] == s.regs[t]
+        &&& forall|f: int| 0 <= f < endpoints() && o != Object::Endpoint(f as usize) ==>
+                #[trigger] after.endpoints[f] == s.endpoints[f]
+    }),
+    decreases order.len(),
+{
+    if order.len() > 0 {
+        let before = lose_all_spec(s, o, order.drop_last());
+        lemma_lose_all(s, o, order.drop_last());
+        let (t, i) = order.last();
+        if is_copy_at(before, t, i, o) {
+            assert(before.caps[t][i] == s.caps[t][i]);
+            assert(is_copy(s.caps, t, i, o));
+            assert(caps_ok(s.caps[t]) && caps_ok(before.caps[t]));
+            lemma_lose(before, t, i);
+            let after = lose_all_spec(s, o, order);
+            assert(after == lose_spec(before, t, i));
+            assert forall|u: int, j: int| 0 <= u < threads() && 0 <= j < slots() implies
+                #[trigger] after.caps[u][j] == s.caps[u][j]
+                    || after.caps[u][j] is None && is_copy(s.caps, u, j, o) by {
+                assert(before.caps[u][j] == s.caps[u][j]
+                    || before.caps[u][j] is None && is_copy(s.caps, u, j, o));
+            }
+        }
     }
 }
 
-/// What draining does: whoever waited on `e` is ready, and knows why.
-proof fn lemma_drain(s: Abs, e: int)
-    requires s.inv(), 0 <= e < endpoints(),
-    ensures ({
-        let after = drain_spec(s, e);
-        &&& after.inv()
-        &&& after == (Abs {
-                states: after.states, regs: after.regs, ready: after.ready,
-                endpoints: after.endpoints, ..s
-            })
-        &&& after.endpoints[e].waiting.len() == 0
-        &&& forall|f: int| 0 <= f < endpoints() && f != e ==>
-                #[trigger] after.endpoints[f] == s.endpoints[f]
-        &&& forall|t: int| 0 <= t < threads() && !waits_on(s.states[t], e) ==>
-                #[trigger] after.states[t] == s.states[t] && after.regs[t] == s.regs[t]
-        &&& forall|t: int| 0 <= t < threads() ==> !waits_on(#[trigger] after.states[t], e)
-    }),
-    decreases s.endpoints[e].waiting.len(),
+/// When there are no copies left, nobody waits there.
+proof fn lemma_nobody_left(s: Abs, e: usize, a: int, i: int)
+    requires
+        s.inv(), 0 <= a < threads(), 0 <= i < slots(), e < endpoints(),
+        s.caps[a][i] is Some, s.caps[a][i].unwrap().own,
+        s.caps[a][i].unwrap().object == Object::Endpoint(e), !is_waiting(s.states[a]),
+        !is_lent(s.caps, Object::Endpoint(e)),
+    ensures s.endpoints[e as int].waiting.len() == 0,
 {
-    assert forall|t: int| 0 <= t < threads() && !waits_on(s.states[t], e) implies
-        #[trigger] drain_spec(s, e).states[t] == s.states[t]
-            && drain_spec(s, e).regs[t] == s.regs[t] by { lemma_drain_other(s, e, t); }
-    if s.endpoints[e].waiting.len() > 0 {
-        let b = s.endpoints[e].waiting[0] as int;
-        assert(s.endpoints[e].waiting.contains(b as usize));
-        lemma_wake_inv(s, e);
-        let woken = wake_spec(s, e);
-        assert(user_mode(woken.regs[b]));
-        lemma_regs_inv(woken, b, with_result(woken.regs[b], REVOKED));
-        let next = fail_spec(woken, b, REVOKED);
-        lemma_drain(next, e);
-    } else {
-        lemma_nobody_waiting(s, e);
+    let o = Object::Endpoint(e);
+    if s.endpoints[e as int].waiting.len() > 0 {
+        let b = s.endpoints[e as int].waiting[0];
+        assert(s.endpoints[e as int].waiting.contains(b));
+        let t = b as int;
+        let caps = s.caps[t];
+        assert(exists|j: int| 0 <= j < slots() && (#[trigger] caps[j]) is Some
+            && caps[j].unwrap().object == o);
+        let j = choose|j: int| 0 <= j < slots() && (#[trigger] caps[j]) is Some
+            && caps[j].unwrap().object == o;
+        assert(!is_copy(s.caps, t, j, o));
+        assert(coexist(s.caps[t][j], s.spaces[t], s.caps[a][i], s.spaces[a])) by {
+            reveal(all_compatible);
+        }
+        assert(false);
     }
 }
 
@@ -6680,7 +7090,7 @@ pub open spec fn is_refused(s: Abs, core: int, c: Cap) -> bool {
 }
 
 /// Taking back `c` disturbs only those who wait for it.
-proof fn lemma_revoke_state(s: Abs, core: int, slot: u64, c: Cap, t: int, room: bool)
+proof fn lemma_revoke_state(s: Abs, core: int, slot: u64, c: Cap, t: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         request(s.regs[s.current[core].unwrap() as int]) is Revoke,
@@ -6689,43 +7099,40 @@ proof fn lemma_revoke_state(s: Abs, core: int, slot: u64, c: Cap, t: int, room: 
         0 <= t < threads(), t != s.current[core].unwrap(),
         c.own && c.object is Endpoint ==> !waits_on(s.states[t], c.object->Endpoint_0 as int),
     ensures
-        syscall_spec(s, core, room).states[t] == s.states[t],
-        syscall_spec(s, core, room).regs[t] == s.regs[t],
+        syscall_spec(s, core, luck).states[t] == s.states[t],
+        syscall_spec(s, core, luck).regs[t] == s.regs[t],
 {
     let a = s.current[core].unwrap() as int;
     let force = request(s.regs[a])->Revoke_force;
-    let after = syscall_spec(s, core, room);
+    let after = syscall_spec(s, core, luck);
     assert(caps_ok(s.caps[a]) && s.caps[a][slot as int] == Some(c));
-    assert(after == revoke_spec(s, core, slot, force));
-    if is_refused(s, core, c) {
-        assert(after.states == s.states);
-    } else {
-        let drained = match c.object {
-            Object::Endpoint(e) => drain_spec(s, e as int),
-            _ => s,
-        };
-        if let Object::Endpoint(e) = c.object { lemma_drain(s, e as int); }
-        lemma_sweep(drained, c.object);
-        assert(after.states == drained.states);
-        assert(after.regs == result_spec(drained, core, OK).regs);
-        assert(after.regs[t] == drained.regs[t]);
-        if let Object::Endpoint(e) = c.object {
-            assert(drain_spec(s, e as int).states[t] == s.states[t]);
-        }
+    assert(after == revoke_spec(s, core, slot, force, luck));
+    if !is_refused(s, core, c) {
+        let lost = lose_all_spec(s, c.object, some_copies(s, c.object, luck.order));
+        lemma_lose_all(s, c.object, some_copies(s, c.object, luck.order));
+        assert(lost.states[t] == s.states[t]);
+        assert(lost.regs[t] == s.regs[t]);
+        assert(after.regs == result_spec(lost, core, OK).regs
+            || after.regs == result_spec(lost, core, UNFINISHED).regs);
     }
 }
 
+/// What the current thread sees as the result of its system call.
+pub open spec fn result_of(s: Abs, core: int) -> u64 {
+    s.regs[s.current[core].unwrap() as int].x[0]
+}
+
 /// Everything about taking back `c`, in one place.
-pub proof fn lemma_revoke(s: Abs, core: int, slot: u64, c: Cap, room: bool) -> (after: Abs)
+pub proof fn lemma_revoke(s: Abs, core: int, slot: u64, c: Cap, luck: Luck) -> (after: Abs)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         request(s.regs[s.current[core].unwrap() as int]) is Revoke,
         request(s.regs[s.current[core].unwrap() as int])->Revoke_slot == slot,
         cap_at(s.caps[s.current[core].unwrap() as int], slot) == Some(c),
     ensures
-        after.inv() && after == syscall_spec(s, core, room),
+        after.inv() && after == syscall_spec(s, core, luck),
         after.spaces == s.spaces && after.priorities == s.priorities,
-        after.current == s.current && after.fixed == s.fixed,
+        after.current == s.current && after.fixed == s.fixed && after.homes == s.homes,
         after.maps.dom() =~= s.maps.dom(),
         is_refused(s, core, c) ==> after == result_spec(s, core, NO_CAPABILITY)
                 || after == result_spec(s, core, IN_USE),
@@ -6734,69 +7141,69 @@ pub proof fn lemma_revoke(s: Abs, core: int, slot: u64, c: Cap, room: bool) -> (
         forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() ==>
                 no_gain(s.caps[t][i], #[trigger] after.caps[t][i]),
         !is_refused(s, core, c) ==> {
-            &&& after.caps[s.current[core].unwrap() as int][slot as int] == Some(restored(c))
+            let a = s.current[core].unwrap() as int;
+            &&& after.caps[a][slot as int] == Some(restored(c)) || after.caps[a][slot as int] == Some(c)
             &&& forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots()
-                    && !(t == s.current[core].unwrap() && i == slot) ==> #[trigger] after.caps[t][i] == (
-                        if is_copy(s.caps, t, i, c.object) { None } else { s.caps[t][i] })
-            &&& forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() ==>
-                    !#[trigger] is_copy(after.caps, t, i, c.object)
+                    && !(t == a && i == slot) ==>
+                        #[trigger] after.caps[t][i] == s.caps[t][i]
+                            || after.caps[t][i] is None && is_copy(s.caps, t, i, c.object)
             &&& forall|r: int| (forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots()
                     && s.spaces[t] == r && #[trigger] is_copy(s.caps, t, i, c.object) ==>
                         s.caps[t][i].unwrap().mapped is None) ==>
                     #[trigger] after.maps[r] == s.maps[r]
-            &&& c.object matches Object::Endpoint(e) ==>
-                    after.endpoints[e as int].waiting.len() == 0
+            &&& result_of(after, core) == OK || result_of(after, core) == UNFINISHED
+            &&& result_of(after, core) == OK ==> {
+                &&& after.caps[a][slot as int] == Some(restored(c))
+                &&& forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() ==>
+                        !#[trigger] is_copy(after.caps, t, i, c.object)
+                &&& c.object matches Object::Endpoint(e) ==>
+                        after.endpoints[e as int].waiting.len() == 0
+            }
         },
         forall|f: int| 0 <= f < endpoints() && (is_refused(s, core, c) || c.object != Object::Endpoint(f as usize))
                 ==> #[trigger] after.endpoints[f] == s.endpoints[f],
 {
     let a = s.current[core].unwrap() as int;
+    let o = c.object;
     let force = request(s.regs[a])->Revoke_force;
-    let refused = is_refused(s, core, c);
+    let after = revoke_spec(s, core, slot, force, luck);
     assert(caps_ok(s.caps[a]));
     assert(s.caps[a][slot as int] == Some(c));
     assert(s.states[a] == State::Running(core as usize));
     lemma_result_inv(s, core, NO_CAPABILITY);
     lemma_result_inv(s, core, IN_USE);
     assert(request(s.regs[a]) == (Request::Revoke { slot, force }));
-    if refused {
-        let after = revoke_spec(s, core, slot, force);
-        assert(after == result_spec(s, core, NO_CAPABILITY)
-            || after == result_spec(s, core, IN_USE));
-        assert(after.maps == s.maps && after.caps == s.caps);
-        assert(after.states == s.states && after.endpoints == s.endpoints);
-    }
-    if !refused {
-        let drained = match c.object {
-            Object::Endpoint(e) => drain_spec(s, e as int),
-            _ => s,
-        };
-        if let Object::Endpoint(e) = c.object { lemma_drain(s, e as int); }
-        lemma_sweep(drained, c.object);
-        let swept = sweep_spec(drained, c.object);
-        assert(!is_copy(s.caps, a, slot as int, c.object));
-        assert(swept.caps[a][slot as int] == Some(c));
-        assert forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() implies
-            !#[trigger] is_copy(swept.caps, t, i, c.object) by {
-            assert(swept.caps[t][i] == None::<Cap> || !is_copy(s.caps, t, i, c.object));
-        }
-        lemma_restore_inv(swept, a, slot as int, c);
-        let whole = restore_spec(swept, a, slot as int, c);
-        lemma_result_inv(whole, core, OK);
-        let after = revoke_spec(s, core, slot, force);
-        assert(after == result_spec(whole, core, OK));
-        assert forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() && !(t == a && i == slot)
-            implies #[trigger] after.caps[t][i] == (
-                if is_copy(s.caps, t, i, c.object) { None } else { s.caps[t][i] }) by {
-            assert(after.caps[t][i] == swept.caps[t][i]);
-        }
-        assert forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() implies
-            !#[trigger] is_copy(after.caps, t, i, c.object) by {
-            assert(after.caps[t][i] == swept.caps[t][i] || (t == a && i == slot));
-            assert(!is_copy(swept.caps, t, i, c.object));
+    if is_refused(s, core, c) {
+        assert(after.maps == s.maps && after.caps == s.caps && after.endpoints == s.endpoints);
+    } else {
+        let order = some_copies(s, o, luck.order);
+        let lost = lose_all_spec(s, o, order);
+        lemma_lose_all(s, o, order);
+        assert(!is_copy(s.caps, a, slot as int, o));
+        assert(lost.caps[a][slot as int] == Some(c));
+        assert(lost.states[a] == s.states[a]);
+        if is_lent(lost.caps, o) {
+            lemma_marked_inv(lost, o, true);
+            lemma_result_inv(marked(lost, o, true), core, UNFINISHED);
+            assert(after.caps == lost.caps && after.maps == lost.maps);
+            assert(after.endpoints == lost.endpoints);
+        } else {
+            assert forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() implies
+                !#[trigger] is_copy(lost.caps, t, i, o) by {}
+            lemma_restore_inv(lost, a, slot as int, c);
+            let whole = restore_spec(lost, a, slot as int, c);
+            lemma_marked_inv(whole, o, false);
+            lemma_result_inv(marked(whole, o, false), core, OK);
+            assert forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() implies
+                !#[trigger] is_copy(after.caps, t, i, o) by {
+                assert(!is_copy(lost.caps, t, i, o));
+                assert(after.caps[t][i] == lost.caps[t][i] || (t == a && i == slot));
+            }
+            if let Object::Endpoint(e) = o { lemma_nobody_left(lost, e, a, slot as int); }
+            assert(after.maps == lost.maps && after.endpoints == lost.endpoints);
         }
     }
-    syscall_spec(s, core, room)
+    after
 }
 
 proof fn lemma_arrive_inv(s: Abs, e: int, msg: u64, badge: u64, a: int, pass: Option<Pass>)
@@ -6811,7 +7218,7 @@ proof fn lemma_arrive_inv(s: Abs, e: int, msg: u64, badge: u64, a: int, pass: Op
     assert(s.endpoints[e].waiting.contains(b));
     assert(s.states[b as int] is BlockedReceiving);
     let into = s.states[b as int]->BlockedReceiving_into;
-    let m = moved(s.caps, a, pass, b as int, into);
+    let m = moved(s, a, pass, b as int, into);
     lemma_message_inv(s, b, msg, badge, m is Some);
     let s1 = message_spec(s, b, msg, badge, m is Some);
     lemma_wake_inv(s1, e);
@@ -6837,7 +7244,7 @@ proof fn lemma_sender_keeps_endpoints(
     let into = s.states[b as int]->BlockedReceiving_into;
     lemma_transfer_keeps_endpoints(s, a, pass, b as int, into);
     assert(send_spec(s, core, e, badge, msg, pass, true).caps
-        == transfer_spec(s, a, b as int, moved(s.caps, a, pass, b as int, into)).caps);
+        == transfer_spec(s, a, b as int, moved(s, a, pass, b as int, into)).caps);
 }
 
 /// May the current thread go to sleep on endpoint `e` in this state?
@@ -6862,14 +7269,14 @@ pub proof fn lemma_reachable_start(boot: Abs)
     assert(replay(boot, Seq::empty()) == boot);
 }
 
-pub proof fn lemma_reachable_step(boot: Abs, s: Abs, core: int, regs: Regs, event: Event, room: bool)
+pub proof fn lemma_reachable_step(boot: Abs, s: Abs, core: int, regs: Regs, event: Event, luck: Luck)
     requires reachable(boot, s),
-    ensures reachable(boot, handle_spec(s, core, regs, event, room)),
+    ensures reachable(boot, handle_spec(s, core, regs, event, luck)),
 {
     let before = choose|entries: Seq<Entry>| s == #[trigger] replay(boot, entries);
-    let after = before.push(Entry { core, regs, event, room });
+    let after = before.push(Entry { core, regs, event, luck });
     assert(after.drop_last() =~= before);
-    assert(replay(boot, after) == handle_spec(s, core, regs, event, room));
+    assert(replay(boot, after) == handle_spec(s, core, regs, event, luck));
 }
 
 /// May this event happen on this core?
@@ -6879,11 +7286,11 @@ pub open spec fn event_ok(s: Abs, core: int, regs: Regs, event: Event) -> bool {
 }
 
 /// Every kernel entry keeps the invariant, whatever the user program did.
-pub proof fn theorem_entries_keep_invariant(s: Abs, core: int, regs: Regs, event: Event, room: bool)
+pub proof fn theorem_entries_keep_invariant(s: Abs, core: int, regs: Regs, event: Event, luck: Luck)
     requires s.inv(), 0 <= core < CORES, event_ok(s, core, regs, event),
     ensures
-        event_spec(s, core, regs, event, room).inv(),
-        handle_spec(s, core, regs, event, room).inv(),
+        event_spec(s, core, regs, event, luck).inv(),
+        handle_spec(s, core, regs, event, luck).inv(),
 {
     if s.current[core] is Some {
         theorem_user_code_is_harmless(s, core, regs);
@@ -6893,7 +7300,7 @@ pub proof fn theorem_entries_keep_invariant(s: Abs, core: int, regs: Regs, event
             _ if ran.stopping[ran.current[core].unwrap() as int] => {
                 lemma_end_inv(ran, core, State::Inactive);
             }
-            Event::SystemCall => { lemma_syscall_inv(ran, core, room); }
+            Event::SystemCall => { lemma_syscall_inv(ran, core, luck); }
             Event::Fault => { lemma_end_inv(ran, core, State::Faulted); }
             Event::TimeUp => { lemma_preempt_inv(ran, core); }
             Event::Nothing => {}
@@ -6901,7 +7308,7 @@ pub proof fn theorem_entries_keep_invariant(s: Abs, core: int, regs: Regs, event
     } else if let Event::Interrupt { endpoint } = event {
         lemma_signal_inv(s, endpoint as int, DEVICE_BIT);
     }
-    lemma_schedule_inv(event_spec(s, core, regs, event, room), core);
+    lemma_schedule_inv(event_spec(s, core, regs, event, luck), core);
 }
 
 /// Scheduling gives ready threads a core, and does nothing else to anyone but
@@ -7133,7 +7540,7 @@ proof fn lemma_receive_inv(s: Abs, core: int, e: usize, into: Option<usize>)
         assert(ep.waiting.contains(ep.waiting[0]));
         assert(s.states[b] is BlockedSending);
         let from = s.states[b];
-        let m = moved(s.caps, b, from->BlockedSending_pass, a as int, into);
+        let m = moved(s, b, from->BlockedSending_pass, a as int, into);
         let (msg, badge) = (message(s.regs[b]), from->BlockedSending_badge);
         lemma_message_inv(s1, a, msg, badge, m is Some);
         let s2 = message_spec(s1, a, msg, badge, m is Some);
@@ -7173,15 +7580,15 @@ proof fn lemma_call_inv(
 }
 
 proof fn lemma_map_inv(s: Abs, core: int, t: int, slot: u64, address: u64, write: bool,
-    live: bool, exec: bool, room: bool)
+    live: bool, exec: bool, luck: Luck)
     requires s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(),
-    ensures map_spec(s, core, t, slot, address, write, live, exec, room).inv(),
+    ensures map_spec(s, core, t, slot, address, write, live, exec, luck).inv(),
 {
     lemma_result_inv(s, core, NO_CAPABILITY);
     lemma_result_inv(s, core, IN_USE);
     lemma_result_inv(s, core, CANNOT_MAP);
     if let Some(c) = cap_at(s.caps[t], slot) {
-        let s2 = map_spec(s, core, t, slot, address, write, live, exec, room);
+        let s2 = map_spec(s, core, t, slot, address, write, live, exec, luck);
         assert(caps_ok(s.caps[t]) && s.caps[t][slot as int] == Some(c));
         if s2 != result_spec(s, core, NO_CAPABILITY) && s2 != result_spec(s, core, IN_USE)
             && s2 != result_spec(s, core, CANNOT_MAP) {
@@ -7214,7 +7621,7 @@ proof fn lemma_remove_inv(s: Abs, core: int, t: int, slot: u64)
 }
 
 /// The calls that change capabilities or memory without sending anything.
-proof fn lemma_memory_call_inv(s: Abs, core: int, room: bool)
+proof fn lemma_memory_call_inv(s: Abs, core: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         match request(s.regs[s.current[core].unwrap() as int]) {
@@ -7222,7 +7629,7 @@ proof fn lemma_memory_call_inv(s: Abs, core: int, room: bool)
             | Request::Revoke { .. } => true,
             _ => false,
         },
-    ensures syscall_spec(s, core, room).inv(),
+    ensures syscall_spec(s, core, luck).inv(),
 {
     let a = s.current[core].unwrap() as int;
     assert(s.states[a] is Running);
@@ -7231,7 +7638,7 @@ proof fn lemma_memory_call_inv(s: Abs, core: int, room: bool)
         Request::Map { target, slot, address, write, live, exec } => {
             lemma_whom(s, a, target);
             if let Some(t) = whom(s, a, target) {
-                lemma_map_inv(s, core, t as int, slot, address, write, live, exec, room);
+                lemma_map_inv(s, core, t as int, slot, address, write, live, exec, luck);
             }
         }
         Request::Unmap { target, slot } => {
@@ -7243,20 +7650,20 @@ proof fn lemma_memory_call_inv(s: Abs, core: int, room: bool)
             if let Some(t) = whom(s, a, target) { lemma_remove_inv(s, core, t as int, slot); }
         }
         Request::Revoke { slot, .. } => {
-            if let Some(c) = cap_at(s.caps[a], slot) { let _ = lemma_revoke(s, core, slot, c, room); }
+            if let Some(c) = cap_at(s.caps[a], slot) { let _ = lemma_revoke(s, core, slot, c, luck); }
         }
         _ => {}
     }
 }
 
-proof fn lemma_equip_call_inv(s: Abs, core: int, room: bool)
+proof fn lemma_equip_call_inv(s: Abs, core: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Equip { .. } | Request::Unequip { .. } => true,
             _ => false,
         },
-    ensures syscall_spec(s, core, room).inv(),
+    ensures syscall_spec(s, core, luck).inv(),
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]) && s.states[a] is Running);
@@ -7294,14 +7701,14 @@ proof fn lemma_equip_call_inv(s: Abs, core: int, room: bool)
     }
 }
 
-proof fn lemma_convert_call_inv(s: Abs, core: int, room: bool)
+proof fn lemma_convert_call_inv(s: Abs, core: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Open { .. } | Request::Close { .. } => true,
             _ => false,
         },
-    ensures syscall_spec(s, core, room).inv(),
+    ensures syscall_spec(s, core, luck).inv(),
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]) && s.states[a] is Running);
@@ -7312,9 +7719,10 @@ proof fn lemma_convert_call_inv(s: Abs, core: int, room: bool)
             if let Some(c) = cap_at(s.caps[a], slot) {
                 assert(s.caps[a][slot as int] == Some(c));
                 if is_spare(c.object) && badge != NEWS_BADGE {
-                    let e = c.object->Range_first as int;
-                    let s1 = pending_spec(s, e, 0);
-                    lemma_pending_inv(s, e, 0);
+                    let e = c.object->Range_first;
+                    let s1 = renewed(s, e);
+                    lemma_pending_inv(s, e as int, 0);
+                    lemma_marked_inv(pending_spec(s, e as int, 0), Object::Endpoint(e), false);
                     lemma_convert_inv(s1, a, slot as int, c, opened(c, badge));
                     lemma_result_inv(set_spec(s1, a, slot as int, Some(opened(c, badge))), core, OK);
                 }
@@ -7334,7 +7742,7 @@ proof fn lemma_convert_call_inv(s: Abs, core: int, room: bool)
 }
 
 /// The calls about other threads.
-proof fn lemma_thread_call_inv(s: Abs, core: int, room: bool)
+proof fn lemma_thread_call_inv(s: Abs, core: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         match request(s.regs[s.current[core].unwrap() as int]) {
@@ -7342,7 +7750,7 @@ proof fn lemma_thread_call_inv(s: Abs, core: int, room: bool)
             | Request::Stop { .. } => true,
             _ => false,
         },
-    ensures syscall_spec(s, core, room).inv(),
+    ensures syscall_spec(s, core, luck).inv(),
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]) && s.states[a] is Running);
@@ -7391,7 +7799,7 @@ proof fn lemma_thread_call_inv(s: Abs, core: int, room: bool)
     }
 }
 
-proof fn lemma_range_call_inv(s: Abs, core: int, room: bool)
+proof fn lemma_range_call_inv(s: Abs, core: int, luck: Luck)
     requires
         s.inv(), 0 <= core < CORES, s.current[core] is Some,
         match request(s.regs[s.current[core].unwrap() as int]) {
@@ -7399,7 +7807,7 @@ proof fn lemma_range_call_inv(s: Abs, core: int, room: bool)
             | Request::Strip { .. } => true,
             _ => false,
         },
-    ensures syscall_spec(s, core, room).inv(),
+    ensures syscall_spec(s, core, luck).inv(),
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]) && s.states[a] is Running);
@@ -7452,9 +7860,9 @@ proof fn lemma_range_call_inv(s: Abs, core: int, room: bool)
     }
 }
 
-proof fn lemma_syscall_inv(s: Abs, core: int, room: bool)
+proof fn lemma_syscall_inv(s: Abs, core: int, luck: Luck)
     requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
-    ensures syscall_spec(s, core, room).inv(),
+    ensures syscall_spec(s, core, luck).inv(),
 {
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]));
@@ -7492,20 +7900,20 @@ proof fn lemma_syscall_inv(s: Abs, core: int, room: bool)
             }
         }
         Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. }
-        | Request::Revoke { .. } => { lemma_memory_call_inv(s, core, room); }
+        | Request::Revoke { .. } => { lemma_memory_call_inv(s, core, luck); }
         Request::Split { .. } | Request::Merge { .. } | Request::Furnish { .. }
         | Request::Strip { .. } => {
-            lemma_range_call_inv(s, core, room);
+            lemma_range_call_inv(s, core, luck);
         }
         Request::Give { .. } | Request::Take { .. } | Request::Start { .. }
         | Request::Stop { .. } => {
-            lemma_thread_call_inv(s, core, room);
+            lemma_thread_call_inv(s, core, luck);
         }
         Request::Open { .. } | Request::Close { .. } => {
-            lemma_convert_call_inv(s, core, room);
+            lemma_convert_call_inv(s, core, luck);
         }
         Request::Equip { .. } | Request::Unequip { .. } => {
-            lemma_equip_call_inv(s, core, room);
+            lemma_equip_call_inv(s, core, luck);
         }
         Request::Exit => { lemma_end_inv(s, core, State::Inactive); }
         Request::Yield => { lemma_preempt_inv(result_spec(s, core, OK), core); }
@@ -7708,6 +8116,7 @@ fn receiver_waits(spaces: Spaces, tables: Tables,
             badge: 0, mapped: None,
         }),
     ensures
+        !is_closing(k@, Object::Endpoint(2)),
         k.inv(),
         k@.caps[0][0] == Some(sender), k@.caps[1][3] is None,
         k@.states[1] == (State::BlockedReceiving { endpoint: 2, into: Some(3) }),
@@ -7718,6 +8127,8 @@ fn receiver_waits(spaces: Spaces, tables: Tables,
 {
     let (a, b) = (0, 1);
     let mut k = Kernel::new(&[], spaces, tables);
+    assert(!is_closing(k@, Object::Endpoint(2usize)));
+    let ghost marks = k@.closing;
     proof { reveal_with_fuel(top, 5); }
     let _ = k.give_slots(b, Segment { first: 0, count: BOOT_SLOTS });
     let _ = k.give_slots(a, Segment { first: BOOT_SLOTS, count: BOOT_SLOTS });
@@ -7735,6 +8146,7 @@ fn receiver_waits(spaces: Spaces, tables: Tables,
     k.receive(0, 2, Some(3));
     assert(k@.endpoints[2].waiting =~= seq![b] && k@.caps == caps);
     assert(k@.ready[1] =~= seq![a]);
+    assert(k@.closing == marks);
     k
 }
 

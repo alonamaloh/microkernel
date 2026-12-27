@@ -5,7 +5,7 @@
 #![no_main]
 
 use core::arch::asm;
-use user::{exit, println, Endpoints, Gift, Loaded, Memory, Receiver, Sender, Slots, Threads};
+use user::{exit, println, Endpoints, Error, Gift, Loaded, Memory, Receiver, Sender, Slots, Threads};
 use user::{Thread, RECEIVE, SEND, SLOTS};
 
 static CHILD: &[u8] = include_bytes!("../../target/images/child");
@@ -53,6 +53,38 @@ fn time(times: u64, mut f: impl FnMut()) -> u64 {
     }
     groups.sort_unstable();
     groups[10] * 1_000_000_000 / ticks_per_second() / times
+}
+
+/// How often a long call had to be made, and how long these calls took.
+struct Pieces {
+    count: u64,
+    total: u64,
+    longest: u64,
+}
+
+impl core::fmt::Display for Pieces {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "{} us, in {} pieces of up to {} us", self.total.div_ceil(1000), self.count,
+            self.longest.div_ceil(1000))
+    }
+}
+
+fn pieces(mut piece: impl FnMut() -> Result<(), Error>) -> Pieces {
+    let mut p = Pieces { count: 0, total: 0, longest: 0 };
+    loop {
+        let mut result = Ok(());
+        let t = once(|| result = piece());
+        p.count += 1;
+        p.total += t;
+        p.longest = p.longest.max(t);
+        match result {
+            Err(Error::Unfinished) => {}
+            other => {
+                other.unwrap();
+                return p;
+            }
+        }
+    }
 }
 
 fn once(f: impl FnOnce()) -> u64 {
@@ -164,15 +196,14 @@ fn measure(ours: &mut Ours, n: usize, memory: Memory) -> Memory {
 
     memory = finish(ours, ours.threads.get(server), echo.0.with_rest(memory), echo.1);
     ours.endpoints.close(requests).unwrap();
-    // The long ones: everybody loses the endpoint where they wait, in one step.
-    let revoke = once(|| user::revoke(answers.0).unwrap());
+    // The long ones, which the kernel does in pieces.
+    let revoke = pieces(|| user::revoke_some(answers.0));
     let many = ours.slots.take(SLOTS as usize * n, EXTRA).unwrap();
-    let equip_many = once(|| spare.equip(many).unwrap());
-    let unequip_many = once(|| spare.unequip().unwrap());
+    let equip = pieces(|| spare.equip_some(many));
+    let unequip = pieces(|| spare.unequip_some());
     ours.slots.put_back(many).unwrap();
-    println!("       | one step: {:>5} us to take back an endpoint from {n} programs; {:>4} and \
-              {:>4} us to give and take {} slots", revoke / 1000, equip_many / 1000,
-        unequip_many / 1000, SLOTS as usize * n);
+    println!("       | in pieces: take back an endpoint from {n} programs: {revoke}");
+    println!("       |   give {} slots: {equip}; and take them: {unequip}", SLOTS as usize * n);
 
     for i in (0..n).rev() {
         let (loaded, some) = programs[i].take().unwrap();
@@ -212,7 +243,7 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         }
         let (piece, rest) = memory.split(size, EXTRA).unwrap();
         let place = piece.good_place(1 << 20);
-        assert_eq!(piece.write(place + 1).err(), Some(user::Error::CannotMap));
+        assert_eq!(piece.write(place + 1).err(), Some(Error::CannotMap));
         let mut view = None;
         let there = once(|| view = piece.write(place).ok());
         assert!(view.is_some(), "our page tables are full");

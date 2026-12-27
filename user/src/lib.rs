@@ -294,7 +294,7 @@ impl Memory {
     /// Take back a page that we own. If somebody still has it, then this fails,
     /// or with `force`, they lose it.
     pub fn take_back(self, force: bool) -> Result<(), Error> {
-        page_call(10, self.slot, 0, force as u64)
+        until_finished(|| page_call(10, self.slot, 0, force as u64))
     }
 }
 
@@ -376,6 +376,12 @@ fn until_finished(mut piece: impl FnMut() -> Result<(), Error>) -> Result<(), Er
 
 /// Take back all copies of what we own in this slot, also if somebody waits there.
 pub fn revoke(slot: u64) -> Result<(), Error> {
+    until_finished(|| revoke_some(slot))
+}
+
+/// Take back some of them. If the result is `Unfinished`, then there are more. Until they
+/// are all gone, nobody can pass them on, and we cannot either.
+pub fn revoke_some(slot: u64) -> Result<(), Error> {
     page_call(10, slot, 0, 1)
 }
 
@@ -480,12 +486,21 @@ pub const LAST_WORDS: u64 = SLOTS - 1;
 impl Thread {
     /// Give it slots for capabilities. It must not have any yet.
     pub fn equip(self, slots: Slots) -> Result<(), Error> {
-        until_finished(|| page_call(23, self.0, slots.slot, 0))
+        until_finished(|| self.equip_some(slots))
+    }
+
+    /// The same, but only some of them if the result is `Unfinished`.
+    pub fn equip_some(self, slots: Slots) -> Result<(), Error> {
+        page_call(23, self.0, slots.slot, 0)
     }
 
     /// Take them back. They have to be empty.
     pub fn unequip(self) -> Result<(), Error> {
-        until_finished(|| page_call(24, self.0, 0, 0))
+        until_finished(|| self.unequip_some())
+    }
+
+    pub fn unequip_some(self) -> Result<(), Error> {
+        page_call(24, self.0, 0, 0)
     }
 
     /// Put a capability in one of its slots.
@@ -496,6 +511,11 @@ impl Thread {
                  in("x6") slot + 1, inout("x0") self.0 => result, options(nostack));
         }
         check(result)
+    }
+
+    /// Empty one of its slots. It may not own what is there.
+    pub fn drop_slot(self, slot: u64) -> Result<(), Error> {
+        page_call_for(self.0 + 1, 9, slot, 0, 0)
     }
 
     /// Move something that it owns to our slot `into`.
@@ -608,7 +628,7 @@ impl Thread {
             piece.take_back(true)?;
         }
         for slot in 0..SLOTS {
-            match page_call_for(self.0 + 1, 9, slot, 0, 0) {
+            match self.drop_slot(slot) {
                 // It owned something: we have to `take` that first.
                 Err(Error::InUse) => return Err(Error::InUse),
                 _ => {} // gone, or there was nothing

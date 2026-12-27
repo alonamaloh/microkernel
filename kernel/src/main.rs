@@ -369,6 +369,7 @@ extern "C" fn kmain() -> ! {
         next: free.table(total_slots, |_| 0),
         prev: free.table(total_slots, |_| 0),
         segments: free.table(threads, |_| Segment { first: 0, count: 0 }),
+        closing: free.table(threads + (end_of_ram / 4096) as usize, |_| false),
     };
     let list = free.table(threads, |_| None);
     free.start = free.start.next_multiple_of(2 << 20); // so that large pages fit

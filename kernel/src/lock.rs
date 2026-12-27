@@ -111,7 +111,7 @@ impl Lock {
         proof {
             if r is Some {
                 lemma_reachable_step(
-                    self.boot(), before, core as int, regs, event, r.unwrap().room@);
+                    self.boot(), before, core as int, regs, event, r.unwrap().luck@);
             }
         }
         self.release(Tracked(permission));
