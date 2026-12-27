@@ -37,6 +37,13 @@ name = "fat"
 version = "0.1.0"
 
 [[package]]
+name = "handles"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -154,6 +161,7 @@ name = "user"
 version = "0.1.0"
 dependencies = [
  "fat",
+ "handles",
  "queue",
  "smoltcp",
 ]

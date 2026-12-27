@@ -1,5 +1,5 @@
-//! A program on the disk that is a small web server: `serve`, or `serve &`. It shows what is
-//! on the disk. With `PORT=8080 ./boot.sh`, a browser on the Mac finds it at
+//! A program on the disk that is a small web server: `serve FOLDER`, or `serve / &` for the
+//! whole disk. It can show nothing but the folder that you name. With `PORT=8080 ./boot.sh`, a browser on the Mac finds it at
 //! http://localhost:8080.
 #![no_std]
 #![no_main]
@@ -158,9 +158,16 @@ fn answer(network: &mut Network, files: &mut Files, c: Connection) -> Result<(),
 
 fn serve() -> Result<(), NetError> {
     let mut network = session::network()?;
-    let Ok(mut files) = session::files() else {
-        println!("there is no disk");
-        return Ok(());
+    let mut files = match session::given(0) {
+        Ok(files) => files,
+        Err(FileError::NotAllowed) => {
+            println!("which folder may others see? For example: serve programs, or serve /");
+            return Ok(());
+        }
+        Err(e) => {
+            println!("{e}");
+            return Ok(());
+        }
     };
     network.listen(PORT)?;
     println!("waiting for browsers on port {PORT}. Ctrl-C ends this");

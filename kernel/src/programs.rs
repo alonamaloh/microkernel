@@ -257,13 +257,14 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List 
     ]);
     l.add(image!("disk"), 2, few, caps).is = Role::DiskDriver;
 
-    // It has a buffer of 64 KB for each client.
+    // It has a table of handles, and a buffer of 64 KB for each client. The endpoint is its
+    // own, so it decides which badges there are: one for each handle.
     let caps = slots([
         send(TO_CONSOLE, 5),
-        receive(TO_FILES),
+        own(TO_FILES),
         send(TO_DISK, 1),
         own(REPLY_TO_FILES),
-        l.supplies.memory(if demo { 8 } else { 65 } * 16, false),
+        l.supplies.memory(80 + if demo { 8 } else { 65 } * 16, false),
     ]);
     l.add(image!("files"), 2, 8 * BOOT_SLOTS, caps);
 
@@ -313,7 +314,8 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List 
         l.supplies.slots(for_others),
         send(TO_SQUARE, 2),
         own(REPLY_TO_SHELL),
-        own_to_send(TO_FILES, 1),
+        // Everything on the disk, to pass on parts of that: badge 1 is the first handle.
+        Some(Cap { grant: true, ..send(TO_FILES, 1).unwrap() }),
         own(FILES_TO_SHELL),
         own_to_send(TO_CLOCK, 1),
         // 11 is for its files.

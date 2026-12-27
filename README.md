@@ -29,7 +29,7 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
 After booting, there is a small shell, and `help` shows what it knows. It runs programs from
 the disk: try `guess`, or `primes 3000000 4`. With `&` at the end, they run in the
 background. Ctrl-C stops the one in front. `fetch http://example.com/` shows a web page, and
-after `PORT=8080 ./boot.sh`, `serve` lets a browser on the Mac see the disk at
+after `PORT=8080 ./boot.sh`, `serve /` lets a browser on the Mac see the disk at
 http://localhost:8080. (There is no encryption yet, so `https` does not work.) The disk is made from the folder `disk/`, so you can put files there.
 Changes are lost at the end, except with `KEEP=1 ./boot.sh`. (Then they last until something
 in that folder or our programs changes, as the disk is made anew.) Ctrl-D ends the session;
@@ -96,6 +96,14 @@ like any other. But they are never code or page tables.
 Its theorems say that every item arrives, in order, and that neither side sleeps
 through a wake-up, if both use this library. If one side does not, the other may
 receive nonsense, but it never goes out of bounds.
+
+`handles/` is verified as well. It is the rule for who may use which files. The file server
+knows no users and no lists of permissions: whoever has a *handle* for a folder may use what
+is in it, and can make narrower ones for others, such as for a folder further down, or only
+for reading. Its theorem says that nobody ever gets a wider one like that. All else is up to
+whoever gives out handles. Our shell gives each program a folder of its own, `data/NAME`, and
+the files and folders that you name after it: only for reading, unless there is a `+` before
+the name. Another shell could have users instead, or anything else.
 
 `fat/` reads and writes disks with the FAT32 file system. It is tested, but not verified, and it need
 not be trusted either: only the file server uses it, which is an ordinary program. The same is true of the library

@@ -1,10 +1,11 @@
-//! A program on the disk that tests what programs there can do: `check`.
+//! A program on the disk that tests what programs there can do, and what they cannot:
+//! `check`, or better `check welcome.txt +new.txt nothing`.
 #![no_std]
 #![no_main]
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use user::session::{self, Helpers, CLOCK, OWN};
-use user::{exit, println, FileError, NEWS};
+use user::{exit, println, FileError, Files, Sender, NEWS};
 
 const MS: u64 = 1_000_000;
 
@@ -31,19 +32,75 @@ fn check_clock() {
     println!("all alarms came");
 }
 
-/// The shell may change files, but it does not pass that on.
+/// We have a folder of our own, and may use what the user has named. There must be no way to
+/// anything else.
 fn check_files() {
-    let mut files = session::files().unwrap();
-    let mut start = [0; 8];
-    assert_eq!(files.read("welcome.txt", 0, &mut start), Ok(8));
-    assert_eq!(&start, b"Welcome!");
-    assert_eq!(files.write("welcome.txt", b"gone"), Err(FileError::NotAllowed));
-    assert_eq!(files.remove("welcome.txt"), Err(FileError::NotAllowed));
-    println!("I can read files, but not change them");
+    let mut ours = session::files().unwrap();
+    ours.write("a note", b"mine").unwrap();
+    let mut buffer = [0; 100];
+    assert_eq!(ours.read("a note", 0, &mut buffer), Ok(4));
+    assert_eq!(&buffer[..4], b"mine");
+    let _ = ours.make_folder("inside");
+    ours.write("inside/deeper", b"too").unwrap();
+    for path in ["..", "../..", "../../welcome.txt", "../hello", "inside/../../..", "/..", "./..",
+        "inside/../../../welcome.txt", "a note/..", "../check/a note", "/../..//welcome.txt", "."] {
+        assert_eq!(ours.size(path), Err(FileError::NotAllowed), "{path}");
+        assert_eq!(ours.read(path, 0, &mut buffer), Err(FileError::NotAllowed), "{path}");
+        assert_eq!(ours.write(path, b"x"), Err(FileError::NotAllowed), "{path}");
+        assert_eq!(ours.remove(path), Err(FileError::NotAllowed), "{path}");
+        assert_eq!(ours.narrow(path, false, 8), Err(FileError::NotAllowed), "{path}");
+        assert_eq!(ours.list(path, |_, _| {}), Err(FileError::NotAllowed), "{path}");
+    }
+    // These are names like any others, and there is nothing with these names.
+    for path in ["welcome.txt", "/welcome.txt", "programs/hello", "...", "data/check"] {
+        assert_eq!(ours.size(path), Err(FileError::NotFound), "{path}");
+    }
+    for path in ["", "/", "//"] {
+        assert_eq!(ours.remove(path), Err(FileError::BadRequest), "{path}");
+    }
+    // Somebody else's handles, which are those with small numbers, are not ours to end.
+    for number in 0..5000 {
+        assert_eq!(ours.withdraw(number), Err(FileError::NotAllowed), "{number}");
+    }
+    println!("there is no way out of my own folder");
+
+    // A narrower one for somebody else: only to read, and only what is inside.
+    let number = ours.narrow("inside", false, 8).unwrap();
+    let mut theirs = Files::connect(Sender(8), OWN, 9, 1 << 21).unwrap();
+    assert_eq!(theirs.read("deeper", 0, &mut buffer), Ok(3));
+    assert_eq!(theirs.size("../a note"), Err(FileError::NotAllowed));
+    assert_eq!(theirs.write("deeper", b"x"), Err(FileError::NotAllowed));
+    assert_eq!(theirs.narrow("", true, 10), Err(FileError::NotAllowed));
+    let _ = theirs.narrow("deeper", false, 10).unwrap();
+    let mut third = Files::connect(Sender(10), OWN, 16, (1 << 21) + 32).unwrap();
+    assert_eq!(third.size(""), Ok(Some(3)));
+    assert_eq!(third.size("x"), Err(FileError::WrongKind));
+    // Only from above can one end a handle. Then all below it end too.
+    assert_eq!(theirs.withdraw(number), Err(FileError::NotAllowed));
+    ours.withdraw(number).unwrap();
+    assert!(theirs.size("deeper").is_err() && third.size("").is_err());
+    assert!(Files::connect(Sender(8), OWN, 17, 1 << 21).is_err());
+    assert!(Files::connect(Sender(10), OWN, 17, 1 << 21).is_err());
+    println!("I can lend a part of it, and take that back");
+}
+
+/// `check FILE +FILE`: we may read the first and change the second.
+fn check_given() {
+    let mut buffer = [0; 100];
+    let mut first = session::given(0).unwrap();
+    assert!(first.read("", 0, &mut buffer).unwrap() > 0);
+    assert_eq!(first.write("", b"x"), Err(FileError::NotAllowed));
+    assert_eq!(first.size(".."), Err(FileError::NotAllowed));
+    let mut second = session::given(1).unwrap();
+    second.write("", b"check was here\n").unwrap();
+    assert_eq!(second.size(""), Ok(Some(15)));
+    // The third argument was no file.
+    assert_eq!(session::given(2).err(), Some(FileError::NotAllowed));
+    println!("I can use the files that you have named");
 }
 
 fn check_memory() {
-    let slot = 16;
+    let slot = 18;
     let memory = session::memory(1000, slot).unwrap();
     {
         let mut view = memory.write(memory.good_place(1 << 21)).unwrap();
@@ -75,6 +132,9 @@ extern "C" fn main() -> ! {
     println!("my arguments are \"{}\"", session::arguments(&mut buffer));
     check_clock();
     check_files();
+    if session::given(0).is_ok() {
+        check_given();
+    }
     check_memory();
     check_helpers();
     println!("everything works");

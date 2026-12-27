@@ -60,8 +60,12 @@ cp target/disk.img "$disk"
     printf 'copy programs/hello new/A long name.program\rremove new\rremove new/note.txt\rlist new\r'
     wait_for 'A long name.program$'
     # This one has arguments, and tests what programs can do.
-    printf 'check one two\r'
+    printf 'check welcome.txt +new/check.txt nothing\r'
     wait_for 'everything works'
+    # Without names, it still has its own folder, with what it has left there.
+    printf 'show new/check.txt\rlist data/check\rcheck\r'
+    wait_for 'my arguments are ""'
+    sleep 1
     # A program that reads what we type.
     printf 'guess\r'
     low=1 high=100
@@ -93,7 +97,9 @@ grep -q 'numbers came through the queue, all in order' <<<"$output" || answers="
 missing=
 for line in 'Welcome! This text is a file on the disk.' 'there is no such file' \
     'this is not a program' 'hello from a program that was loaded from the disk' 'stopped' \
-    'my arguments are "one two"' 'all alarms came' 'I can read files, but not change them' \
+    'my arguments are "welcome.txt new/check.txt nothing"' 'all alarms came' 'check was here' \
+    'there is no way out of my own folder' 'I can lend a part of it, and take that back' \
+    'I can use the files that you have named' ' *4  a note' 'my arguments are ""' \
     'I can borrow memory' '4 helpers worked in my memory' 'everything works' \
     '9592 prime numbers below 100000, found by 3 threads in [0-9]* ms' \
     '\[1\] primes  *[0-9]* KB  *1 threads' '\[1\] primes continues in the background' \

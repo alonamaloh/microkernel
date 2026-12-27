@@ -196,11 +196,20 @@ impl Receiver {
     pub fn answer_with(self, client: Sender, value: u64, with: Option<Gift>, into: Sender)
         -> Result<Message, Error>
     {
+        self.answer_with_badge(client, value, with, None, into)
+    }
+
+    /// The same, where the capability is for an endpoint of ours, and has this badge.
+    pub fn answer_with_badge(self, client: Sender, value: u64, with: Option<Gift>,
+        new_badge: Option<u64>, into: Sender) -> Result<Message, Error>
+    {
         let (pass, rights) = with.map_or((0, 0), |g| (g.slot + 1, g.rights));
+        let rights = rights | if new_badge.is_some() { 16 } else { 0 };
         let (done, result, received, badge, gift): (u64, u64, u64, u64, u64);
         unsafe {
             asm!("svc #0", inout("x7") 25u64 => done, inout("x0") client.0 => result,
-                 inout("x1") value => received, out("x2") badge, in("x3") self.0,
+                 inout("x1") value => received, inout("x2") new_badge.unwrap_or(0) => badge,
+                 in("x3") self.0,
                  inout("x4") pass => gift, in("x5") rights, in("x6") into.0 + 1,
                  options(nostack));
         }
@@ -1161,6 +1170,10 @@ impl Disk {
 
 /// Files on the disk, through the file server.
 ///
+/// We only see one folder and what is in it, or a single file, whose path is then empty. Which
+/// one depends on the capability that somebody has given us: see `narrow`. There is no way
+/// to name anything else.
+///
 /// The server lends us a buffer. We write our request there, and lose access to it when we
 /// call the server. Its answer comes with the buffer, and with what we asked for in it.
 pub struct Files {
@@ -1176,6 +1189,8 @@ pub mod file_request {
     /// Values of the message itself.
     pub const CONNECT: u64 = 0;
     pub const REQUEST: u64 = 1;
+    /// Get the capability for the handle that we have just made with `NARROW`.
+    pub const COLLECT: u64 = 2;
 
     /// Is it a directory (1) or not (0)? The buffer has the size then.
     pub const LOOK: u64 = 0;
@@ -1195,11 +1210,17 @@ pub mod file_request {
     pub const COMMIT: u64 = 5;
     pub const REMOVE: u64 = 6;
     pub const MAKE_FOLDER: u64 = 7;
+    /// Make a handle for somebody else that allows less than ours: only what is at this path
+    /// and below, and changes there only if the first number is 1. Answers its number.
+    pub const NARROW: u64 = 8;
+    /// End the handle with this number, and all that were made from it. It has to come from
+    /// ours.
+    pub const WITHDRAW: u64 = 9;
 
     /// Larger answers are errors: this and the numbers in `FileError`.
     pub const FAILED: u64 = 1 << 63;
     pub const PATH_AT: usize = 32;
-    pub const LONGEST_PATH: usize = 1024;
+    pub const LONGEST_PATH: usize = 512;
 }
 
 pub const FILE_BUFFER_PAGES: usize = 16;
@@ -1217,8 +1238,25 @@ pub enum FileError {
     NoServer = 5,
     Full = 6,
     BadName = 7,
-    /// This client may only read.
+    /// We may not do this here, or have no access to this at all.
     NotAllowed = 8,
+    /// There are too many clients or handles.
+    TooMany = 9,
+}
+
+impl FileError {
+    fn from_number(n: u64) -> FileError {
+        match n.wrapping_sub(file_request::FAILED) {
+            2 => FileError::NotFound,
+            3 => FileError::WrongKind,
+            4 => FileError::BadRequest,
+            6 => FileError::Full,
+            7 => FileError::BadName,
+            8 => FileError::NotAllowed,
+            9 => FileError::TooMany,
+            _ => FileError::Disk,
+        }
+    }
 }
 
 impl fmt::Display for FileError {
@@ -1231,7 +1269,8 @@ impl fmt::Display for FileError {
             FileError::NoServer => "there is no disk",
             FileError::Full => "the disk is full",
             FileError::BadName => "this name is not allowed",
-            FileError::NotAllowed => "you may only read files",
+            FileError::NotAllowed => "this is not allowed",
+            FileError::TooMany => "too many programs use files",
         })
     }
 }
@@ -1244,8 +1283,27 @@ impl Files {
         let buffer = Memory { slot, pages: FILE_BUFFER_PAGES, first: 0 };
         match server.call_into(file_request::CONNECT, reply, slot) {
             Ok(m) if m.value == 0 && m.gift => Ok(Files { server, reply, buffer, place }),
+            Ok(m) => Err(FileError::from_number(m.value)),
+            // We have no capability to talk to the server.
+            Err(Error::NoCapability) => Err(FileError::NotAllowed),
+            Err(_) => Err(FileError::NoServer),
+        }
+    }
+
+    /// Make a capability for somebody else, in our slot `into`: for the folder or file at this
+    /// path, seen from ours. They may change something there only if `may_change`, and if we
+    /// may. Returns a number for `withdraw`.
+    pub fn narrow(&mut self, path: &str, may_change: bool, into: u64) -> Result<u64, FileError> {
+        let number = self.ask(file_request::NARROW, may_change as u64, 0, path)?;
+        match self.server.call_into(file_request::COLLECT, self.reply, into) {
+            Ok(m) if m.value == 0 && m.gift => Ok(number),
             _ => Err(FileError::NoServer),
         }
+    }
+
+    /// Nobody can use this any more, nor anything that was made from it.
+    pub fn withdraw(&mut self, number: u64) -> Result<(), FileError> {
+        self.ask(file_request::WITHDRAW, number, 0, "").map(|_| ())
     }
 
     fn ask(&mut self, what: u64, a: u64, b: u64, path: &str) -> Result<u64, FileError> {
@@ -1266,15 +1324,7 @@ impl Files {
         }
         match self.server.call_into(REQUEST, self.reply, self.buffer.slot) {
             Ok(m) if m.value < FAILED => Ok(m.value),
-            Ok(m) => Err(match m.value - FAILED {
-                2 => FileError::NotFound,
-                3 => FileError::WrongKind,
-                4 => FileError::BadRequest,
-                6 => FileError::Full,
-                7 => FileError::BadName,
-                8 => FileError::NotAllowed,
-                _ => FileError::Disk,
-            }),
+            Ok(m) => Err(FileError::from_number(m.value)),
             Err(_) => Err(FileError::NoServer),
         }
     }
@@ -1596,6 +1646,7 @@ pub mod session {
     pub const CLOCK: Clock = Clock { server: Sender(1), reply: OWN };
     /// An endpoint of its own.
     pub const OWN: Receiver = Receiver(2);
+    /// A folder of its own, where it may change everything.
     pub const FILE_SERVER: Sender = Sender(3);
     pub const SHELL: Sender = Sender(4);
     pub const FILE_BUFFER: u64 = 5;
@@ -1604,7 +1655,11 @@ pub mod session {
     /// These are empty, for whatever the program likes: up to 10, and from 16 on.
     pub const FIRST_FREE: u64 = 8;
     /// How many slots it has.
-    pub const ALL_SLOTS: u64 = 32;
+    pub const ALL_SLOTS: u64 = 48;
+    /// If one of the first arguments names a file or a folder, then the program may use that:
+    /// the capabilities are here. The slots after these are for the buffers.
+    pub const GIVEN: u64 = 40;
+    pub const MOST_GIVEN: u64 = 4;
 
     // Requests have their kind in the upper 8 bits.
     /// More of a line that the user types. The answer has up to 7 characters, and in the
@@ -1675,8 +1730,20 @@ pub mod session {
         core::str::from_utf8(&buffer[..length]).unwrap_or("")
     }
 
+    /// Our own folder.
     pub fn files() -> Result<Files, FileError> {
         Files::connect(FILE_SERVER, OWN, FILE_BUFFER, 1 << 20)
+    }
+
+    /// The file or folder that the argument with this number names, from 0. We may only read
+    /// it, unless there was a `+` before the name.
+    pub fn given(argument: usize) -> Result<Files, FileError> {
+        let i = argument as u64;
+        if i >= MOST_GIVEN {
+            return Err(FileError::NotAllowed);
+        }
+        let place = (1 << 20) + (4 + argument) * 32;
+        Files::connect(Sender(GIVEN + i), OWN, GIVEN + MOST_GIVEN + i, place)
     }
 
     pub fn network() -> Result<network::Network, network::NetError> {

@@ -19,6 +19,8 @@ pids+=($!)
     && echo "queue test with real threads: passed" \
     || { cat target/queue_test.log; exit 1; }; } &
 pids+=($!)
+{ $verus --crate-type=lib ../handles/src/lib.rs --no-cheating $solver; } &
+pids+=($!)
 { (cd ../fat && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
     cargo test -q --release) >target/fat_test.log 2>&1 \
     && echo "FAT32 test with a disk from macOS: passed" \

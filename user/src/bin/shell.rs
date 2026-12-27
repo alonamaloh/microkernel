@@ -10,7 +10,8 @@
 
 use core::str::from_utf8;
 use user::session::{
-    ALL_SLOTS, ARGUMENTS, END_OF_INPUT, ENTRY, FAILED, HELPER, KEY, LAST_PART, LINE, MEMORY, WAIT,
+    ALL_SLOTS, ARGUMENTS, END_OF_INPUT, ENTRY, FAILED, GIVEN, HELPER, KEY, LAST_PART, LINE, MEMORY,
+    MOST_GIVEN, WAIT,
 };
 use user::{exit, give_up, print, println, revoke, share_lines_with, stop, Endpoints, Error, FileError, Files, Gift};
 use user::{Loaded, Memory, Message, Receiver, Sender, Slots, Thread, Threads};
@@ -41,8 +42,10 @@ const FROM_KEYBOARD: u64 = 1;
 const FROM_BUSY: u64 = 2;
 const FROM_PROGRAMS: u64 = 100;
 
-/// The file server and the network know their clients by numbers up to this. We are 1.
-const FILE_CLIENTS: usize = 64;
+/// The network knows its clients by numbers up to this. We are number 1.
+const NETWORK_CLIENTS: usize = 64;
+/// The programs' own folders are in this one.
+const DATA: &str = "data";
 
 // These are the sizes of our tables. What we really have depends on the machine.
 const MOST_THREADS: usize = 256;
@@ -78,6 +81,13 @@ impl Text {
         t.length = s.len().min(t.bytes.len());
         t.bytes[..t.length].copy_from_slice(&s.as_bytes()[..t.length]);
         t
+    }
+
+    /// What does not fit is lost.
+    fn add(&mut self, s: &str) {
+        let n = s.len().min(self.bytes.len() - self.length);
+        self.bytes[self.length..][..n].copy_from_slice(&s.as_bytes()[..n]);
+        self.length += n;
     }
 
     fn as_str(&self) -> &str {
@@ -236,6 +246,8 @@ enum Job {
 struct Program {
     name: Text,
     arguments: Text,
+    /// What it may use on the disk: numbers to withdraw that.
+    folders: [Option<u64>; 1 + MOST_GIVEN as usize],
     memory: Memory,
     loaded: Loaded,
     /// Where helpers begin.
@@ -271,8 +283,6 @@ struct Shell {
     /// Where the next capability that comes with a message goes.
     incoming: u64,
     files: Option<Files>,
-    /// How many programs can have files.
-    file_clients: usize,
 }
 
 impl Shell {
@@ -338,10 +348,16 @@ impl Shell {
         thread.give_with_badge(to_send(CLOCK), badge, 1).unwrap();
         let everything = SEND | RECEIVE | GRANT;
         thread.give(Gift { slot: Self::slot(t, Self::ITS_ENDPOINT), rights: everything }, 2).unwrap();
-        if t + 1 < self.file_clients {
-            thread.give_with_badge(to_send(FILE_SERVER.0), t as u64 + 2, 3).unwrap();
+        if t + 2 <= NETWORK_CLIENTS {
             // With the demo, there is no network.
             let _ = thread.give_with_badge(to_send(NETWORK.0), t as u64 + 2, 6);
+        }
+        let folders = self.give_files(thread, path, arguments);
+        // The program does not need to know about these.
+        let mut shown = Text::EMPTY;
+        for (i, word) in arguments.split_whitespace().enumerate() {
+            shown.add(if i > 0 { " " } else { "" });
+            shown.add(word.strip_prefix('+').filter(|w| *w != "").unwrap_or(word));
         }
         thread.give_with_badge(to_send(EVENTS.0), badge, 4).unwrap();
         let pieces: [u64; 9] = core::array::from_fn(|i| Self::slot(t, Self::ITS_PIECES + i as u64));
@@ -353,7 +369,7 @@ impl Shell {
             Ok(loaded) => {
                 let name = Text::new(path.rsplit('/').next().unwrap_or(path));
                 self.jobs[t] = Job::Program(Program {
-                    name, arguments: Text::new(arguments), memory, loaded, entry: 0,
+                    name, arguments: shown, folders, memory, loaded, entry: 0,
                     wants: Want::Nothing, reply: 0, line: Text::EMPTY, line_is_complete: false,
                     sent: 0,
                 });
@@ -362,6 +378,48 @@ impl Shell {
             // `pages_for` has checked everything that can go wrong.
             Err(e) => panic!("cannot load a program: {e:?}"),
         }
+    }
+
+    /// This is our policy about files. A program may use a folder of its own, and what the user
+    /// names as one of the first arguments: only to read, unless there is a `+` before it.
+    fn give_files(&mut self, thread: Thread, program: &str, arguments: &str) -> [Option<u64>; 1 + MOST_GIVEN as usize] {
+        let mut folders = [None; 1 + MOST_GIVEN as usize];
+        let (Some(files), Some(slot)) = (&mut self.files, self.spare.take()) else { return folders };
+        // Only programs in the usual folder have one of their own, as the names of others may be
+        // the same.
+        let own = program.strip_prefix("programs/").filter(|n| !n.contains('/')).map(|name| {
+            let mut path = Text::new(DATA);
+            path.add("/");
+            path.add(name);
+            if files.size(path.as_str()) == Err(FileError::NotFound) {
+                // If this fails, then the program has no folder.
+                let _ = files.make_folder(DATA);
+                let _ = files.make_folder(path.as_str());
+            }
+            path
+        });
+        let mut give = |path: &str, may_change: bool, to: u64| {
+            let number = files.narrow(path, may_change, slot).ok()?;
+            // It cannot pass this on.
+            thread.give(Gift { slot, rights: SEND }, to).unwrap();
+            let _ = give_up(slot);
+            Some(number)
+        };
+        for (i, word) in arguments.split_whitespace().take(MOST_GIVEN as usize).enumerate() {
+            let (name, may_change) = match word.strip_prefix('+') {
+                Some(rest) => (rest, true),
+                None => (word, false),
+            };
+            // Most arguments are no files. And `/` is everything.
+            if name != "" {
+                folders[1 + i] = give(name.trim_matches('/'), may_change, GIVEN + i as u64);
+            }
+        }
+        if let Some(path) = own {
+            folders[0] = give(path.as_str(), true, 3);
+        }
+        self.spare.put_back(slot);
+        folders
     }
 
     /// Take everything back from the program on thread `t`, and from its helpers.
@@ -391,6 +449,14 @@ impl Shell {
         let memory = thread.clean_up(p.loaded).unwrap();
         assert!(memory.pages == p.memory.pages);
         self.free.put_back(memory, &mut self.spare);
+        // What it was allowed to do with files ends now, even if somebody kept a copy.
+        if let Some(files) = &mut self.files {
+            for number in p.folders.into_iter().flatten() {
+                if let Err(e) = files.withdraw(number) {
+                    println!("taking back files: {e}");
+                }
+            }
+        }
         // Its connections end too. (This fails if there is no network server.)
         let _ = NETWORK.send(user::network::FORGET << 56 | (t as u64 + 2));
         // Nobody else may still send there, when the next program uses it.
@@ -666,9 +732,7 @@ impl Shell {
         // Without a folder, it is in the usual one.
         if !name.contains('/') {
             let mut path = Text::new("programs/");
-            let n = name.len().min(path.bytes.len() - path.length);
-            path.bytes[path.length..][..n].copy_from_slice(&name.as_bytes()[..n]);
-            path.length += n;
+            path.add(name);
             match self.run(path.as_str(), arguments, in_front) {
                 Err(FileError::NotFound) => {}
                 other => return other,
@@ -751,6 +815,8 @@ fn copy(files: &mut Files, argument: &str) -> Result<(), FileError> {
 fn help() {
     println!("NAME ...        runs this program. With & at the end, in the background");
     println!("                Ctrl-C stops it, and Ctrl-Z puts it in the background");
+    println!("                It may read files and folders that you name after it. With + before");
+    println!("                a name, it may change that. Its own folder is data/NAME");
     println!("programs        shows which programs are running");
     println!("front [NUMBER]  brings one of them to the front, so that it gets the keys");
     println!("stop [NUMBER]   stops one of them");
@@ -777,7 +843,7 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         free: FreeMemory { pieces: [Memory { slot: 0, pages: 0, first: 0 }; MOST_PIECES], count: 1 },
         borrowed: [None; MOST_PIECES],
         typed: Typed { keys: [0; 256], first: 0, count: 0, has_ended: false },
-        front: None, incoming: 0, files: None, file_clients: 0,
+        front: None, incoming: 0, files: None,
     };
     let shell = unsafe { &mut *(&raw mut SHELL) };
     // Each thread needs slots, both of its own and of ours, and an endpoint.
@@ -785,7 +851,6 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         .min((our_slots - FIRST as usize) / 2 / FOR_EACH as usize);
     shell.threads.count = count;
     shell.free.pieces[0] = Memory { slot: OUR_MEMORY, pages, first };
-    shell.file_clients = if demo != 0 { 7 } else { FILE_CLIENTS };
     let mut supply = Slots { slot: SPARE_SLOTS, count: slots };
     let mut endpoints = Endpoints { slot: ENDPOINTS, count: endpoints };
     for t in 0..count {
