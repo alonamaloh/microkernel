@@ -27,6 +27,8 @@ verus! {
 /// first key says there does not matter.) All ways to the bottom have the same length `h`.
 pub ghost struct Tree {
     pub block: int,
+    /// The checksum of this block.
+    pub sum: u64,
     pub entries: Seq<Pair>,
     pub kids: Seq<Tree>,
 }
@@ -49,7 +51,9 @@ pub open spec fn ordered(e: Seq<Pair>, from: int, lo: Key, hi: Option<Key>) -> b
 }
 
 /// Does this value say where this tree begins?
-pub open spec fn points_to(v: Value, t: Tree) -> bool { v.len() == 8 && word(v, 0) == t.block }
+pub open spec fn points_to(v: Value, t: Tree) -> bool { v.len() == 16 && word(v, 0) == t.block && word(v, 8) == t.sum }
+
+pub open spec fn begins_at(t: Tree, p: Ptr) -> bool { t.block == p.block && t.sum == p.sum }
 
 /// Do these entries lead to these trees?
 pub open spec fn leads_to(e: Seq<Pair>, kids: Seq<Tree>) -> bool {
@@ -121,7 +125,7 @@ pub open spec fn all_on(m: Map<int, Block>, ts: Seq<Tree>, h: nat) -> bool
 pub open spec fn is_on(m: Map<int, Block>, t: Tree, h: nat) -> bool
     decreases h, 0nat,
 {
-    &&& m.contains_key(t.block) && parse(m[t.block]) == Some(t.entries)
+    &&& m.contains_key(t.block) && parse(m[t.block]) == Some(t.entries) && sum_of(m[t.block]) == t.sum
     &&& h > 0 ==> all_on(m, t.kids, (h - 1) as nat) && !any_has(t.kids, (h - 1) as nat, t.block)
 }
 
@@ -865,8 +869,8 @@ pub const LARGEST: usize = 4 + LONGEST_KEY + LONGEST_VALUE;
 /// What has become of a tree: the blocks where the new ones begin, and the first key of the second.
 pub enum Out {
     Nothing,
-    One(u64),
-    Two(u64, Vec<u8>, u64),
+    One(Ptr),
+    Two(Ptr, Vec<u8>, Ptr),
 }
 
 impl Out {
@@ -877,16 +881,17 @@ impl Out {
     pub open spec fn is(self, ts: Seq<Tree>) -> bool {
         match self {
             Out::Nothing => ts.len() == 0,
-            Out::One(b) => ts.len() == 1 && ts[0].block == b,
-            Out::Two(b, _, c) => ts.len() == 2 && ts[0].block == b && ts[1].block == c,
+            Out::One(b) => ts.len() == 1 && begins_at(ts[0], b),
+            Out::Two(b, _, c) => ts.len() == 2 && begins_at(ts[0], b) && begins_at(ts[1], c),
         }
     }
 }
 
-fn pointer(b: u64) -> (v: Vec<u8>)
-    ensures v@.len() == 8, word(v@, 0) == b,
+fn push_word(v: &mut Vec<u8>, b: u64)
+    ensures
+        final(v)@.len() == old(v)@.len() + 8, final(v)@.take(old(v)@.len() as int) == old(v)@,
+        word(final(v)@, old(v)@.len() as int) == b,
 {
-    let mut v = Vec::with_capacity(8);
     v.push(b as u8);
     v.push((b >> 8) as u8);
     v.push((b >> 16) as u8);
@@ -898,15 +903,35 @@ fn pointer(b: u64) -> (v: Vec<u8>)
     assert(b == (b as u8) as u64 | (((b >> 8) as u8) as u64) << 8 | (((b >> 16) as u8) as u64) << 16
         | (((b >> 24) as u8) as u64) << 24 | (((b >> 32) as u8) as u64) << 32 | (((b >> 40) as u8) as u64) << 40
         | (((b >> 48) as u8) as u64) << 48 | (((b >> 56) as u8) as u64) << 56) by (bit_vector);
+    assert(v@.take(old(v)@.len() as int) =~= old(v)@);
+}
+
+pub fn read_word(v: &Vec<u8>, at: usize) -> (b: u64)
+    requires at + 8 <= v@.len(),
+    ensures b == word(v@, at as int),
+{
+    let count = v.len();
+    assert(at + 8 <= count);
+    v[at] as u64 | (v[at + 1] as u64) << 8 | (v[at + 2] as u64) << 16 | (v[at + 3] as u64) << 24
+        | (v[at + 4] as u64) << 32 | (v[at + 5] as u64) << 40 | (v[at + 6] as u64) << 48 | (v[at + 7] as u64) << 56
+}
+
+pub fn pointer(p: Ptr) -> (v: Vec<u8>)
+    ensures v@.len() == 16, word(v@, 0) == p.block, word(v@, 8) == p.sum,
+{
+    let mut v = Vec::with_capacity(16);
+    push_word(&mut v, p.block);
+    let ghost first = v@;
+    push_word(&mut v, p.sum);
+    proof { assert forall|i: int| 0 <= i < 8 implies v@[i] == first[i] by { assert(v@.take(8)[i] == v@[i]); } }
     v
 }
 
-fn read_pointer(v: &Vec<u8>) -> (b: u64)
-    requires v@.len() == 8,
-    ensures b == word(v@, 0),
+pub fn read_pointer(v: &Vec<u8>) -> (p: Ptr)
+    requires v@.len() == 16,
+    ensures p.block == word(v@, 0), p.sum == word(v@, 8),
 {
-    v[0] as u64 | (v[1] as u64) << 8 | (v[2] as u64) << 16 | (v[3] as u64) << 24
-        | (v[4] as u64) << 32 | (v[5] as u64) << 40 | (v[6] as u64) << 48 | (v[7] as u64) << 56
+    Ptr { block: read_word(v, 0), sum: read_word(v, 8) }
 }
 
 /// The errors are the same everywhere: after `Disk`, nothing works any more. After `Full`, one has
@@ -916,30 +941,31 @@ pub open spec fn error_ok<D: Device>(e: Problem, new: Store<D>) -> bool {
 }
 
 /// Read a node of a tree.
-fn load<D: Device>(store: &mut Store<D>, b: u64, e: Ghost<Seq<Pair>>) -> (r: Result<Vec<Entry>, Problem>)
+fn load<D: Device>(store: &mut Store<D>, p: Ptr, e: Ghost<Seq<Pair>>) -> (r: Result<Vec<Entry>, Problem>)
     requires
-        old(store).ok(), !old(store).failed, old(store).live().contains_key(b as int),
-        parse(old(store).live()[b as int]) == Some(e@),
+        old(store).ok(), !old(store).failed, old(store).live().contains_key(p.block as int),
+        parse(old(store).live()[p.block as int]) == Some(e@), sum_of(old(store).live()[p.block as int]) == p.sum,
     ensures
         final(store).ok(), is_later(*final(store), *old(store)), final(store).live() == old(store).live(),
         r matches Ok(v) ==> !final(store).failed && pairs(v@) == e@ && final(store).log == old(store).log,
         r matches Err(p) ==> error_ok(p, *final(store)),
 {
     let mut block = [0u8; BLOCK];
-    store.read(b, &mut block)?;
-    match read_node(&block) {
-        Some(v) => Ok(v),
-        None => {
-            assert(false);
-            Err(Problem::Disk)
-        }
+    store.read(p.block, &mut block)?;
+    if checksum(&block) == p.sum {
+        if let Some(v) = read_node(&block) { return Ok(v); }
     }
+    // According to our model of disks, this cannot happen. But real ones break. Then we stop at
+    // once, before we do more harm.
+    assert(false);
+    store.failed = true;
+    Err(Problem::Disk)
 }
 
 /// Write one node, which leads to `kids`.
 fn add_node<D: Device>(store: &mut Store<D>, v: &Vec<Entry>, from: usize, to: usize,
     kids: Ghost<Seq<Tree>>, h: Ghost<nat>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
-    -> (r: Result<(u64, Ghost<Tree>), Problem>)
+    -> (r: Result<(Ptr, Ghost<Tree>), Problem>)
     requires
         old(store).ok(), !old(store).failed, from <= to <= v@.len(), ({
             let e = pairs(v@).subrange(from as int, to as int);
@@ -950,16 +976,17 @@ fn add_node<D: Device>(store: &mut Store<D>, v: &Vec<Entry>, from: usize, to: us
         final(store).ok(), is_later(*final(store), *old(store)),
         r matches Err(p) ==> error_ok(p, *final(store)),
         r matches Ok((b, t)) ==> {
-            &&& !final(store).failed && !old(store).uses(b as int)
-            &&& t@ == (Tree { block: b as int, entries: pairs(v@).subrange(from as int, to as int), kids: kids@ })
+            &&& !final(store).failed && !old(store).uses(b.block as int)
+            &&& t@ == (Tree { block: b.block as int, sum: b.sum, entries: pairs(v@).subrange(from as int, to as int), kids: kids@ })
             &&& shape(t@, h@, lo@, hi@) && is_on(final(store).live(), t@, h@)
-            &&& final(store).live().dom() == old(store).live().dom().insert(b as int)
+            &&& final(store).live().dom() == old(store).live().dom().insert(b.block as int)
             &&& forall|x: int| #[trigger] old(store).live().contains_key(x) ==> final(store).live()[x] == old(store).live()[x]
         },
 {
     let block = write_node(v, from, to);
     let b = store.add(&block)?;
-    let ghost t = Tree { block: b as int, entries: pairs(v@).subrange(from as int, to as int), kids: kids@ };
+    let sum = checksum(&block);
+    let ghost t = Tree { block: b as int, sum, entries: pairs(v@).subrange(from as int, to as int), kids: kids@ };
     proof {
         let (m, n) = (old(store).live(), store.live());
         assert(!m.contains_key(b as int)) by { if m.contains_key(b as int) { assert(old(store).uses(b as int)); } }
@@ -972,7 +999,7 @@ fn add_node<D: Device>(store: &mut Store<D>, v: &Vec<Entry>, from: usize, to: us
             if any_has(kids@, g, b as int) { lemma_all_have(m, kids@, g, b as int); }
         }
     }
-    Ok((b, Ghost(t)))
+    Ok((Ptr { block: b, sum }, Ghost(t)))
 }
 
 /// What `emit` promises.
@@ -986,23 +1013,13 @@ pub open spec fn emitted<D: Device>(new: Store<D>, old: Store<D>, e: Seq<Pair>, 
     &&& forall|k: Key| #[trigger] find_in(ts, out.second(), h, k) == look(e, kids, h, k)
 }
 
-/// Write these entries as one node, or as two if they need more room.
-fn emit<D: Device>(store: &mut Store<D>, v: Vec<Entry>,
-    kids: Ghost<Seq<Tree>>, h: Ghost<nat>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
-    -> (r: Result<(Out, Ghost<Seq<Tree>>), Problem>)
-    requires
-        old(store).ok(), !old(store).failed, v@.len() > 0, are_short(pairs(v@)),
-        2 + total(pairs(v@)) <= BLOCK + LARGEST, in_order(pairs(v@), kids@, h@, lo@, hi@),
-        h@ > 0 ==> all_on(old(store).live(), kids@, (h@ - 1) as nat),
-    ensures
-        final(store).ok(), is_later(*final(store), *old(store)),
-        r matches Err(p) ==> error_ok(p, *final(store)),
-        r matches Ok((out, ts)) ==> emitted(*final(store), *old(store), pairs(v@), kids@, h@, lo@, hi@, out, ts@),
+/// How many bytes do these entries need?
+fn size_of_all(v: &Vec<Entry>) -> (size: usize)
+    requires 2 + total(pairs(v@)) <= BLOCK + LARGEST,
+    ensures size == total(pairs(v@)),
 {
     let ghost e = pairs(v@);
-    let ghost g = (h@ - 1) as nat;
-    let mut size: usize = 0;
-    let mut i: usize = 0;
+    let (mut size, mut i) = (0usize, 0usize);
     assert(e.take(0) =~= seq![]);
     while i < v.len()
         invariant
@@ -1014,34 +1031,61 @@ fn emit<D: Device>(store: &mut Store<D>, v: Vec<Entry>,
         i += 1;
     }
     assert(e.take(i as int) =~= e);
-    if 2 + size <= BLOCK {
-        assert(e.subrange(0, e.len() as int) =~= e);
-        let (b, t) = add_node(store, &v, 0, v.len(), kids, h, lo, hi)?;
-        let ghost ts = seq![t@];
-        proof { lemma_one_node(*store, *old(store), e, kids@, h@, b as int, t@); }
-        return Ok((Out::One(b), Ghost(ts)));
-    }
-    // Cut after half of the bytes.
+    size
+}
+
+/// Where to cut, so that both parts fit: after half of the bytes.
+fn middle_of(v: &Vec<Entry>, size: usize) -> (m: usize)
+    requires are_short(pairs(v@)), size == total(pairs(v@)), BLOCK < 2 + size <= BLOCK + LARGEST,
+    ensures 0 < m < v@.len(), fits(pairs(v@).take(m as int)), fits(pairs(v@).skip(m as int)),
+{
+    let ghost e = pairs(v@);
     let (half, mut m, mut left) = (size / 2, 0usize, 0usize);
+    assert(e.take(0) =~= seq![]);
+    assert(e.take(e.len() as int) =~= e);
     while left < half
         invariant
             m <= v@.len(), e == pairs(v@), left == total(e.take(m as int)), size == total(e), half == size / 2,
-            are_short(e), left <= half + LARGEST, size > BLOCK - 2, size <= BLOCK + LARGEST, left < half ==> m < v@.len(),
-            m == 0 ==> left == 0,
+            are_short(e), left <= half + LARGEST, BLOCK < 2 + size <= BLOCK + LARGEST, left < half ==> m < v@.len(),
+            m == 0 ==> left == 0, e.take(e.len() as int) == e,
         decreases v@.len() - m,
     {
-        proof { lemma_total(e, m as int); assert(are_short(e) && e[m as int].0.len() <= LONGEST_KEY); }
+        proof { lemma_total(e, m as int); assert(e[m as int].0.len() <= LONGEST_KEY); }
+        let count = v.len();
+        assert(m < count);
         left = left + 4 + v[m].key.len() + v[m].value.len();
         m += 1;
-        proof { if m == v@.len() { assert(e.take(m as int) =~= e); } }
     }
     proof {
-        if m == v@.len() { assert(e.take(m as int) =~= e); }
         assert(e =~= e.take(m as int) + e.skip(m as int));
         lemma_total_joined(e.take(m as int), e.skip(m as int));
+        assert(are_short(e.take(m as int)) && are_short(e.skip(m as int)));
+    }
+    m
+}
+
+/// Write these entries as two nodes, the second one beginning with entry `m`.
+fn emit_two<D: Device>(store: &mut Store<D>, v: Vec<Entry>, m: usize,
+    kids: Ghost<Seq<Tree>>, h: Ghost<nat>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
+    -> (r: Result<(Out, Ghost<Seq<Tree>>), Problem>)
+    requires
+        old(store).ok(), !old(store).failed, are_short(pairs(v@)), in_order(pairs(v@), kids@, h@, lo@, hi@),
+        0 < m < v@.len(), fits(pairs(v@).take(m as int)), fits(pairs(v@).skip(m as int)),
+        h@ > 0 ==> all_on(old(store).live(), kids@, (h@ - 1) as nat),
+    ensures
+        final(store).ok(), is_later(*final(store), *old(store)),
+        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Ok((out, ts)) ==> emitted(*final(store), *old(store), pairs(v@), kids@, h@, lo@, hi@, out, ts@),
+{
+    hide(Store::ok);
+    hide(is_later);
+    hide(less);
+    hide(fits);
+    let ghost e = pairs(v@);
+    let ghost g = (h@ - 1) as nat;
+    proof {
         assert(e.subrange(0, m as int) =~= e.take(m as int));
         assert(e.subrange(m as int, e.len() as int) =~= e.skip(m as int));
-        assert(are_short(e.take(m as int)) && are_short(e.skip(m as int)));
     }
     let ghost second = e[m as int].0;
     let ghost (left_kids, right_kids) = if h@ == 0 { (kids@, kids@) } else { (kids@.take(m as int), kids@.skip(m as int)) };
@@ -1072,19 +1116,47 @@ fn emit<D: Device>(store: &mut Store<D>, v: Vec<Entry>,
         }
     };
     let k = copy_of(v[m].key.as_slice(), 0, v[m].key.len());
+    let ghost ts = seq![t@, u@];
     proof {
         lemma_later(*store, middle, *old(store));
         assert(k@ =~= second);
-        lemma_two_nodes(*store, middle, *old(store), e, kids@, h@, lo@, hi@, m as int, t@, u@);
+        lemma_two_nodes(*store, middle, *old(store), e, kids@, h@, m as int, t@, u@);
+        lemma_two_nodes_look(e, kids@, h@, lo@, hi@, m as int, t@, u@, ts);
         assert(second.len() <= LONGEST_KEY);
     }
-    let ghost ts = seq![t@, u@];
     Ok((Out::Two(b, k, c), Ghost(ts)))
+}
+
+/// Write these entries as one node, or as two if they need more room.
+fn emit<D: Device>(store: &mut Store<D>, v: Vec<Entry>,
+    kids: Ghost<Seq<Tree>>, h: Ghost<nat>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
+    -> (r: Result<(Out, Ghost<Seq<Tree>>), Problem>)
+    requires
+        old(store).ok(), !old(store).failed, v@.len() > 0, are_short(pairs(v@)),
+        2 + total(pairs(v@)) <= BLOCK + LARGEST, in_order(pairs(v@), kids@, h@, lo@, hi@),
+        h@ > 0 ==> all_on(old(store).live(), kids@, (h@ - 1) as nat),
+    ensures
+        final(store).ok(), is_later(*final(store), *old(store)),
+        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Ok((out, ts)) ==> emitted(*final(store), *old(store), pairs(v@), kids@, h@, lo@, hi@, out, ts@),
+{
+    let ghost e = pairs(v@);
+    let ghost g = (h@ - 1) as nat;
+    let size = size_of_all(&v);
+    if 2 + size <= BLOCK {
+        assert(e.subrange(0, e.len() as int) =~= e);
+        let (b, t) = add_node(store, &v, 0, v.len(), kids, h, lo, hi)?;
+        let ghost ts = seq![t@];
+        proof { lemma_one_node(*store, *old(store), e, kids@, h@, b.block as int, t@); }
+        return Ok((Out::One(b), Ghost(ts)));
+    }
+    let m = middle_of(&v, size);
+    emit_two(store, v, m, kids, h, lo, hi)
 }
 
 proof fn lemma_one_node<D: Device>(new: Store<D>, old: Store<D>, e: Seq<Pair>, kids: Seq<Tree>, h: nat, b: int, t: Tree)
     requires
-        t == (Tree { block: b, entries: e, kids }), is_on(new.live(), t, h), !old.uses(b),
+        t == (Tree { block: b, sum: t.sum, entries: e, kids }), is_on(new.live(), t, h), !old.uses(b),
         new.live().dom() == old.live().dom().insert(b), h > 0 ==> all_on(old.live(), kids, (h - 1) as nat),
     ensures ({
         let ts = seq![t];
@@ -1104,12 +1176,12 @@ proof fn lemma_one_node<D: Device>(new: Store<D>, old: Store<D>, e: Seq<Pair>, k
 }
 
 proof fn lemma_two_nodes<D: Device>(new: Store<D>, middle: Store<D>, old: Store<D>, e: Seq<Pair>, kids: Seq<Tree>,
-    h: nat, lo: Key, hi: Option<Key>, m: int, t: Tree, u: Tree)
+    h: nat, m: int, t: Tree, u: Tree)
     requires
         old.ok(), middle.ok(), !old.failed, !middle.failed, is_later(middle, old),
-        in_order(e, kids, h, lo, hi), 0 < m < e.len(), h > 0 ==> all_on(old.live(), kids, (h - 1) as nat),
-        t == (Tree { block: t.block, entries: e.take(m), kids: if h == 0 { kids } else { kids.take(m) } }),
-        u == (Tree { block: u.block, entries: e.skip(m), kids: if h == 0 { kids } else { kids.skip(m) } }),
+        0 < m < e.len(), h > 0 ==> kids.len() == e.len() && all_on(old.live(), kids, (h - 1) as nat),
+        t == (Tree { block: t.block, sum: t.sum, entries: e.take(m), kids: if h == 0 { kids } else { kids.take(m) } }),
+        u == (Tree { block: u.block, sum: u.sum, entries: e.skip(m), kids: if h == 0 { kids } else { kids.skip(m) } }),
         is_on(middle.live(), t, h), is_on(new.live(), u, h), !old.uses(t.block), !middle.uses(u.block),
         middle.live().dom() == old.live().dom().insert(t.block),
         new.live().dom() == middle.live().dom().insert(u.block),
@@ -1120,7 +1192,6 @@ proof fn lemma_two_nodes<D: Device>(new: Store<D>, middle: Store<D>, old: Store<
         &&& forall|x: int| #[trigger] any_has(ts, h, x) ==> h > 0 && any_has(kids, (h - 1) as nat, x) || !old.uses(x)
         &&& h > 0 ==> forall|x: int| #[trigger] any_has(kids, (h - 1) as nat, x) ==> any_has(ts, h, x)
         &&& forall|x: int| #[trigger] new.live().contains_key(x) <==> old.live().contains_key(x) || any_has(ts, h, x)
-        &&& forall|k: Key| #[trigger] find_in(ts, e[m].0, h, k) == look(e, kids, h, k)
     }),
 {
     let ts = seq![t, u];
@@ -1162,6 +1233,16 @@ proof fn lemma_two_nodes<D: Device>(new: Store<D>, middle: Store<D>, old: Store<
     assert forall|x: int| #[trigger] any_has(ts, h, x) implies h > 0 && any_has(kids, g, x) || !old.uses(x) by {
         if h > 0 { assert(any_has(kids, g, x) <==> any_has(kids.take(m), g, x) || any_has(kids.skip(m), g, x)); }
     }
+}
+
+proof fn lemma_two_nodes_look(e: Seq<Pair>, kids: Seq<Tree>, h: nat, lo: Key, hi: Option<Key>, m: int, t: Tree, u: Tree, ts: Seq<Tree>)
+    requires
+        ts == seq![t, u],
+        in_order(e, kids, h, lo, hi), 0 < m < e.len(),
+        t == (Tree { block: t.block, sum: t.sum, entries: e.take(m), kids: if h == 0 { kids } else { kids.take(m) } }),
+        u == (Tree { block: u.block, sum: u.sum, entries: e.skip(m), kids: if h == 0 { kids } else { kids.skip(m) } }),
+    ensures forall|k: Key| #[trigger] find_in(ts, e[m].0, h, k) == look(e, kids, h, k),
+{
     assert forall|k: Key| #[trigger] find_in(ts, e[m].0, h, k) == look(e, kids, h, k) by {
         if h == 0 { lemma_cut_leaf(e, kids, lo, hi, m, k); } else { lemma_cut_look(e, kids, h, lo, hi, m, k); }
     }
@@ -1246,22 +1327,18 @@ pub open spec fn changed<D: Device>(new: Store<D>, old: Store<D>, t: Tree, h: na
             #[trigger] find_in(ts, out.second(), h, k) == if k == key { value } else { find(t, h, k) }
 }
 
-/// Put the entry at the bottom.
-fn change_leaf<D: Device>(store: &mut Store<D>, b: u64, key: &Vec<u8>, value: &Option<Vec<u8>>,
-    t: Ghost<Tree>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
-    -> (r: Result<(Out, Ghost<Seq<Tree>>), Problem>)
+/// The entries of a node at the bottom after a change.
+fn change_entries(v: &mut Vec<Entry>, key: &Vec<u8>, value: &Option<Vec<u8>>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
+    -> (p: Ghost<int>)
     requires
-        old(store).ok(), !old(store).failed, t@.block == b, shape(t@, 0, lo@, hi@), is_on(old(store).live(), t@, 0),
-        inside(key@, lo@, hi@), key@.len() <= LONGEST_KEY, value matches Some(v) ==> v@.len() <= LONGEST_VALUE,
+        fits(pairs(old(v)@)), ordered(pairs(old(v)@), 0, lo@, hi@), inside(key@, lo@, hi@),
+        key@.len() <= LONGEST_KEY, value matches Some(v) ==> v@.len() <= LONGEST_VALUE,
     ensures
-        final(store).ok(), is_later(*final(store), *old(store)),
-        r matches Err(p) ==> error_ok(p, *final(store)),
-        r matches Ok((out, ts)) ==> changed(*final(store), *old(store), t@, 0, lo@, hi@, key@, wanted(value), out, ts@),
+        is_place(pairs(old(v)@), key@, p@), pairs(final(v)@) == leaf_after(pairs(old(v)@), key@, p@, wanted(value)),
+        ordered(pairs(final(v)@), 0, lo@, hi@), are_short(pairs(final(v)@)), 2 + total(pairs(final(v)@)) <= BLOCK + LARGEST,
 {
-    let ghost e = t@.entries;
-    let mut v = load(store, b, Ghost(e))?;
-    let ghost s1 = *store;
-    let p = place_of(&v, key, lo, hi);
+    let ghost e = pairs(v@);
+    let p = place_of(v, key, lo, hi);
     let found = p < v.len() && is_same(&v[p].key, key);
     assert(found == is_there(e, key@, p as int));
     let ghost n = leaf_after(e, key@, p as int, wanted(value));
@@ -1303,6 +1380,28 @@ fn change_leaf<D: Device>(store: &mut Store<D>, b: u64, key: &Vec<u8>, value: &O
             }
         }
     }
+    Ghost(p as int)
+}
+
+/// Put the entry at the bottom.
+fn change_leaf<D: Device>(store: &mut Store<D>, ptr: Ptr, key: &Vec<u8>, value: &Option<Vec<u8>>,
+    t: Ghost<Tree>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
+    -> (r: Result<(Out, Ghost<Seq<Tree>>), Problem>)
+    requires
+        old(store).ok(), !old(store).failed, begins_at(t@, ptr), shape(t@, 0, lo@, hi@), is_on(old(store).live(), t@, 0),
+        inside(key@, lo@, hi@), key@.len() <= LONGEST_KEY, value matches Some(v) ==> v@.len() <= LONGEST_VALUE,
+    ensures
+        final(store).ok(), is_later(*final(store), *old(store)),
+        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Ok((out, ts)) ==> changed(*final(store), *old(store), t@, 0, lo@, hi@, key@, wanted(value), out, ts@),
+{
+    let ghost e = t@.entries;
+    let b = ptr.block;
+    let mut v = load(store, ptr, Ghost(e))?;
+    let ghost s1 = *store;
+    let p = change_entries(&mut v, key, value, lo, hi);
+    let ghost p = p@;
+    let ghost n = leaf_after(e, key@, p, wanted(value));
     let ghost ts0: Seq<Tree> = seq![];
     if v.len() == 0 {
         store.release(b);
@@ -1311,7 +1410,7 @@ fn change_leaf<D: Device>(store: &mut Store<D>, b: u64, key: &Vec<u8>, value: &O
             assert forall|k: Key| inside(k, lo@, hi@) implies
                 #[trigger] find_in(ts0, seq![], 0, k) == if k == key@ { wanted(value) } else { find(t@, 0, k) }
             by {
-                lemma_leaf_look(e, t@.kids, lo@, hi@, key@, p as int, wanted(value), k);
+                lemma_leaf_look(e, t@.kids, lo@, hi@, key@, p, wanted(value), k);
                 lemma_look_nothing(n, t@.kids, k);
             }
             assert(all_on(store.live(), ts0, 0));
@@ -1338,7 +1437,7 @@ fn change_leaf<D: Device>(store: &mut Store<D>, b: u64, key: &Vec<u8>, value: &O
         lemma_all_stay(s2.live(), store.live(), ts@, 0);
         assert forall|k: Key| inside(k, lo@, hi@) implies
             #[trigger] find_in(ts@, out.second(), 0, k) == if k == key@ { wanted(value) } else { find(t@, 0, k) }
-        by { lemma_leaf_look(e, t@.kids, lo@, hi@, key@, p as int, wanted(value), k); }
+        by { lemma_leaf_look(e, t@.kids, lo@, hi@, key@, p, wanted(value), k); }
     }
     Ok((out, ts))
 }
@@ -1607,11 +1706,11 @@ fn drop_node<D: Device>(store: &mut Store<D>, b: u64, t: Ghost<Tree>, h: Ghost<n
 }
 
 /// Change the entry for this key: `None` removes it.
-fn change<D: Device>(store: &mut Store<D>, b: u64, h: u64, key: &Vec<u8>, value: &Option<Vec<u8>>,
+fn change<D: Device>(store: &mut Store<D>, ptr: Ptr, h: u64, key: &Vec<u8>, value: &Option<Vec<u8>>,
     t: Ghost<Tree>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
     -> (r: Result<(Out, Ghost<Seq<Tree>>), Problem>)
     requires
-        old(store).ok(), !old(store).failed, t@.block == b, shape(t@, h as nat, lo@, hi@),
+        old(store).ok(), !old(store).failed, begins_at(t@, ptr), shape(t@, h as nat, lo@, hi@),
         is_on(old(store).live(), t@, h as nat),
         inside(key@, lo@, hi@), key@.len() <= LONGEST_KEY, value matches Some(v) ==> v@.len() <= LONGEST_VALUE,
     ensures
@@ -1624,9 +1723,10 @@ fn change<D: Device>(store: &mut Store<D>, b: u64, h: u64, key: &Vec<u8>, value:
     hide(is_later);
     hide(Store::ok);
     hide(less);
-    if h == 0 { return change_leaf(store, b, key, value, t, lo, hi); }
+    if h == 0 { return change_leaf(store, ptr, key, value, t, lo, hi); }
     let ghost (s0, e, kids, g) = (*old(store), t@.entries, t@.kids, (h - 1) as nat);
-    let mut v = load(store, b, Ghost(e))?;
+    let b = ptr.block;
+    let mut v = load(store, ptr, Ghost(e))?;
     let ghost s1 = *store;
     let i = route_to(&v, key);
     let ghost (low, high) = (low(e, i as int, lo@), high(e, i as int, hi@));
@@ -1813,10 +1913,10 @@ proof fn lemma_first_above(e: Seq<Pair>, kids: Seq<Tree>, h: nat, lo: Key, hi: O
     }
 }
 
-fn first_from<D: Device>(store: &mut Store<D>, b: u64, h: u64, key: &Vec<u8>, t: Ghost<Tree>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
+fn first_from<D: Device>(store: &mut Store<D>, ptr: Ptr, h: u64, key: &Vec<u8>, t: Ghost<Tree>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
     -> (r: Result<Option<Entry>, Problem>)
     requires
-        old(store).ok(), !old(store).failed, t@.block == b, shape(t@, h as nat, lo@, hi@),
+        old(store).ok(), !old(store).failed, begins_at(t@, ptr), shape(t@, h as nat, lo@, hi@),
         is_on(old(store).live(), t@, h as nat),
     ensures
         final(store).ok(), is_later(*final(store), *old(store)), final(store).live() == old(store).live(),
@@ -1826,7 +1926,7 @@ fn first_from<D: Device>(store: &mut Store<D>, b: u64, h: u64, key: &Vec<u8>, t:
     decreases h,
 {
     let ghost (e, kids, g) = (t@.entries, t@.kids, (h - 1) as nat);
-    let mut v = load(store, b, Ghost(e))?;
+    let mut v = load(store, ptr, Ghost(e))?;
     if h == 0 {
         let p = place_of(&v, key, lo, hi);
         proof { lemma_first_at_bottom(e, kids, lo@, hi@, key@, p as int); }
@@ -1877,7 +1977,7 @@ fn first_from<D: Device>(store: &mut Store<D>, b: u64, h: u64, key: &Vec<u8>, t:
 
 pub struct Table<D: Device> {
     pub store: Store<D>,
-    pub top: u64,
+    pub top: Ptr,
     pub height: u64,
     pub tree: Ghost<Tree>,
     /// The same, as it was after the last commit.
@@ -1887,7 +1987,7 @@ pub struct Table<D: Device> {
 /// This is what comes back after a power failure.
 pub open spec fn holds(s: Saved, t: Tree) -> bool {
     let h = s.root.height as nat;
-    s.root.height <= HIGHEST && t.block == s.root.top && whole(t, h) && is_on(s.blocks, t, h)
+    s.root.height <= HIGHEST && begins_at(t, s.root.top) && whole(t, h) && is_on(s.blocks, t, h)
 }
 
 /// Trees are never as high as this.
@@ -1899,7 +1999,7 @@ impl<D: Device> Table<D> {
     pub open spec fn ok(self) -> bool {
         &&& self.store.ok()
         &&& !self.store.failed ==> {
-            &&& self.height <= HIGHEST && self.tree@.block == self.top && whole(self.tree@, self.height as nat)
+            &&& self.height <= HIGHEST && begins_at(self.tree@, self.top) && whole(self.tree@, self.height as nat)
             &&& is_on(self.store.live(), self.tree@, self.height as nat)
             &&& holds(self.store.saved@, self.saved@)
         }
@@ -2026,10 +2126,10 @@ proof fn lemma_new_top(e: Seq<Pair>, ts: Seq<Tree>, second: Key, h: nat)
 }
 
 /// Change the tree, and give it a new top if that is necessary.
-fn change_top<D: Device>(store: &mut Store<D>, top: u64, height: u64, key: &Vec<u8>, value: &Option<Vec<u8>>, t: Ghost<Tree>)
-    -> (r: Result<(u64, u64, Ghost<Tree>), Problem>)
+fn change_top<D: Device>(store: &mut Store<D>, top: Ptr, height: u64, key: &Vec<u8>, value: &Option<Vec<u8>>, t: Ghost<Tree>)
+    -> (r: Result<(Ptr, u64, Ghost<Tree>), Problem>)
     requires
-        old(store).ok(), !old(store).failed, t@.block == top, whole(t@, height as nat), height <= HIGHEST,
+        old(store).ok(), !old(store).failed, begins_at(t@, top), whole(t@, height as nat), height <= HIGHEST,
         is_on(old(store).live(), t@, height as nat),
         key@.len() <= LONGEST_KEY, value matches Some(v) ==> v@.len() <= LONGEST_VALUE,
     ensures
@@ -2037,7 +2137,7 @@ fn change_top<D: Device>(store: &mut Store<D>, top: u64, height: u64, key: &Vec<
         r matches Err(p) ==> error_ok(p, *final(store)),
         r matches Ok((top2, height2, u)) ==> {
             let (h, g) = (height as nat, height2 as nat);
-            &&& !final(store).failed && height2 <= HIGHEST && u@.block == top2 && whole(u@, g) && is_on(final(store).live(), u@, g)
+            &&& !final(store).failed && height2 <= HIGHEST && begins_at(u@, top2) && whole(u@, g) && is_on(final(store).live(), u@, g)
             &&& forall|k: Key| #[trigger] find(u@, g, k) == if k == key@ { wanted(value) } else { find(t@, h, k) }
             &&& forall|x: int| #[trigger] has_block(u@, g, x) ==> has_block(t@, h, x) || !old(store).uses(x)
             &&& forall|x: int| #[trigger] final(store).live().contains_key(x) <==>
@@ -2078,7 +2178,7 @@ fn change_top<D: Device>(store: &mut Store<D>, top: u64, height: u64, key: &Vec<
             };
             proof {
                 lemma_later(*store, s1, s0);
-                lemma_new_blocks(*store, s1, s0, b as int);
+                lemma_new_blocks(*store, s1, s0, b.block as int);
                 assert forall|k: Key| #[trigger] find(u@, 0, k) == if k == key@ { wanted(value) } else { find(t@, h, k) } by {
                     lemma_look_nothing(u@.entries, u@.kids, k);
                     assert(find_in(ts@, out.second(), h, k) is None);
@@ -2107,8 +2207,8 @@ fn change_top<D: Device>(store: &mut Store<D>, top: u64, height: u64, key: &Vec<
             };
             proof {
                 lemma_later(*store, s1, s0);
-                lemma_new_blocks(*store, s1, s0, d as int);
-                assert forall|x: int| #[trigger] has_block(u@, h + 1, x) <==> x == d || any_has(ts@, h, x) by {}
+                lemma_new_blocks(*store, s1, s0, d.block as int);
+                assert forall|x: int| #[trigger] has_block(u@, h + 1, x) <==> x == d.block || any_has(ts@, h, x) by {}
                 assert forall|x: int| #[trigger] any_has(ts@, h, x) implies s1.live().contains_key(x) by {
                     lemma_all_have(s1.live(), ts@, h, x);
                 }
@@ -2207,30 +2307,31 @@ fn check_room(v: &Vec<Entry>) -> (r: bool)
 }
 
 /// If there is a proper tree, then it is this one.
-pub open spec fn is_wanted(want: Option<Tree>, m: Map<int, Block>, b: int, h: nat, lo: Key, hi: Option<Key>, used: Bits) -> bool {
-    want matches Some(w) ==> w.block == b && shape(w, h, lo, hi) && is_on(m, w, h)
+pub open spec fn is_wanted(want: Option<Tree>, m: Map<int, Block>, p: Ptr, h: nat, lo: Key, hi: Option<Key>, used: Bits) -> bool {
+    want matches Some(w) ==> begins_at(w, p) && shape(w, h, lo, hi) && is_on(m, w, h)
         && forall|x: int| #[trigger] has_block(w, h, x) ==> !used.has(x)
 }
 
 /// Go through a tree on a disk, check everything, and mark its blocks as used. Whatever is on the
 /// disk, this ends without harm. `want` is for the proof: if a tree is there, we find it.
-fn walk<D: Device>(disk: &mut D, used: &mut Bits, b: u64, h: u64, lo: &Vec<u8>, hi: &Option<Vec<u8>>, want: Ghost<Option<Tree>>)
+fn walk<D: Device>(disk: &mut D, used: &mut Bits, ptr: Ptr, h: u64, lo: &Vec<u8>, hi: &Option<Vec<u8>>, want: Ghost<Option<Tree>>)
     -> (r: Result<Ghost<Tree>, Problem>)
     requires
         old(disk).ok(), old(used).ok(), old(used).size == old(disk).history().last().now.len(),
-        is_wanted(want@, blocks_of(old(disk).history().last().now), b as int, h as nat, lo@, wanted(hi), *old(used)),
+        is_wanted(want@, blocks_of(old(disk).history().last().now), ptr, h as nat, lo@, wanted(hi), *old(used)),
     ensures
         final(disk).ok(), final(disk).history() == old(disk).history(), final(used).ok(), final(used).size == old(used).size,
         r matches Err(p) ==> p != Problem::Full && (p == Problem::Format ==> want@ is None),
         r matches Ok(t) ==> {
             let m = blocks_of(old(disk).history().last().now);
-            &&& t@.block == b && shape(t@, h as nat, lo@, wanted(hi)) && is_on(m, t@, h as nat)
+            &&& begins_at(t@, ptr) && shape(t@, h as nat, lo@, wanted(hi)) && is_on(m, t@, h as nat)
             &&& forall|x: int| #[trigger] final(used).has(x) <==> old(used).has(x) || has_block(t@, h as nat, x)
             &&& forall|x: int| #[trigger] has_block(t@, h as nat, x) ==> !old(used).has(x)
             &&& want@ matches Some(w) ==> w == t@
         },
     decreases h,
 {
+    let b = ptr.block;
     let ghost (s, u0) = (disk.history().last().now, *used);
     let ghost m = blocks_of(s);
     proof {
@@ -2241,13 +2342,14 @@ fn walk<D: Device>(disk: &mut D, used: &mut Bits, b: u64, h: u64, lo: &Vec<u8>, 
     if b >= used.size || used.get(b) { return Err(Problem::Format); }
     let mut block = [0u8; BLOCK];
     if !disk.read(b, &mut block) { return Err(Problem::Disk); }
+    if checksum(&block) != ptr.sum { return Err(Problem::Format); }
     let Some(v) = read_node(&block) else { return Err(Problem::Format) };
     let ghost e = pairs(v@);
     if !check_room(&v) || !check_order(&v, if h == 0 { 0 } else { 1 }, lo, hi) { return Err(Problem::Format); }
     used.set(b, true);
     let ghost mut kids: Seq<Tree> = seq![];
     if h == 0 {
-        let ghost t = Tree { block: b as int, entries: e, kids };
+        let ghost t = Tree { block: b as int, sum: ptr.sum, entries: e, kids };
         proof { if let Some(w) = want@ { assert(w.kids =~= kids); } }
         return Ok(Ghost(t));
     }
@@ -2256,21 +2358,21 @@ fn walk<D: Device>(disk: &mut D, used: &mut Bits, b: u64, h: u64, lo: &Vec<u8>, 
     let mut i: usize = 0;
     while i < v.len()
         invariant
-            h > 0, g == h - 1, u0 == *old(used), i <= v@.len(), e == pairs(v@), v@.len() > 0, s == disk.history().last().now, m == blocks_of(s),
+            h > 0, g == h - 1, b == ptr.block, u0 == *old(used), i <= v@.len(), e == pairs(v@), v@.len() > 0, s == disk.history().last().now, m == blocks_of(s),
             disk.ok(), disk.history() == old(disk).history(), used.ok(), used.size == u0.size, u0.size == s.len(), !u0.has(b as int),
             kids.len() == i, all_on(m, kids, g),
             forall|j: int| 0 <= j < i ==> #[trigger] points_to(e[j].1, kids[j]),
             forall|j: int| 0 <= j < i ==> shape(#[trigger] kids[j], g, low(e, j, lo@), high(e, j, wanted(hi))),
             forall|x: int| #[trigger] used.has(x) <==> u0.has(x) || x == b || any_has(kids, g, x),
             forall|x: int| #[trigger] any_has(kids, g, x) ==> !u0.has(x) && x != b,
-            is_wanted(want@, m, b as int, h as nat, lo@, wanted(hi), u0),
+            is_wanted(want@, m, ptr, h as nat, lo@, wanted(hi), u0),
             want@ matches Some(w) ==> w.entries == e && w.kids.len() == e.len() && forall|j: int| 0 <= j < i ==> #[trigger] kids[j] == w.kids[j],
         decreases v@.len() - i,
     {
         let ghost before = *used;
         assert(e[i as int] == v@[i as int].pair());
         proof { if let Some(w) = want@ { assert(points_to(w.entries[i as int].1, w.kids[i as int])); } }
-        if v[i].value.len() != 8 { return Err(Problem::Format); }
+        if v[i].value.len() != 16 { return Err(Problem::Format); }
         let kid = read_pointer(&v[i].value);
         let next = if i + 1 < v.len() { Some(copy_of(v[i + 1].key.as_slice(), 0, v[i + 1].key.len())) } else {
             match hi { Some(k) => Some(copy_of(k.as_slice(), 0, k.len())), None => None }
@@ -2321,7 +2423,7 @@ fn walk<D: Device>(disk: &mut D, used: &mut Bits, b: u64, h: u64, lo: &Vec<u8>, 
         }
         i += 1;
     }
-    let ghost t = Tree { block: b as int, entries: e, kids };
+    let ghost t = Tree { block: b as int, sum: ptr.sum, entries: e, kids };
     proof {
         if let Some(w) = want@ { assert(w.kids =~= kids); }
         assert(in_order(e, kids, h as nat, lo@, wanted(hi)));
@@ -2409,11 +2511,12 @@ impl<D: Device> Table<D> {
         let block = write_node(&v, 0, 0);
         if !disk.write(2, &block) { return Err(Problem::Disk); }
         proof { disk.is_ok(); }
-        let root = Root { number: 1, top: 2, height: 0, next };
+        let top = Ptr { block: 2, sum: checksum(&block) };
+        let root = Root { number: 1, top, height: 0, next };
         format(&mut disk, root)?;
         proof { disk.is_ok(); }
         let ghost d = disk.history().last();
-        let ghost t = Tree { block: 2, entries: seq![], kids: seq![] };
+        let ghost t = Tree { block: 2, sum: top.sum, entries: seq![], kids: seq![] };
         let ghost blocks = Map::<int, Block>::empty().insert(2, block@);
         proof {
             assert(is_on(blocks, t, 0));
@@ -2428,7 +2531,7 @@ impl<D: Device> Table<D> {
         proof {
             assert forall|k: Key| #[trigger] find(t, 0, k) is None by { lemma_look_nothing(t.entries, t.kids, k); }
         }
-        Ok(Table { store, top: 2, height: 0, tree: Ghost(t), saved: Ghost(t) })
+        Ok(Table { store, top, height: 0, tree: Ghost(t), saved: Ghost(t) })
     }
 
     /// What a commit makes valid.

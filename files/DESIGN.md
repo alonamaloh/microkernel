@@ -50,11 +50,29 @@ cover a power failure at any moment, also in the middle of a function.
   much, the table can take more room than it needs. This keeps the code and the proof small.
 - If the disk is full in the middle of a change, we go back to before it. That is easy, as nothing has
   been overwritten.
-- Opening a disk checks everything, so nonsense there does no harm. But there are no checksums yet: if
-  the disk returns wrong contents that look right, we do not notice.
+- Opening a disk checks everything, so nonsense there does no harm.
+- Everything that says where a block is also has a checksum of what is in it, up to the root, which has
+  its own. If a disk returns something else than what we wrote, we notice, and write nothing more.
+  This is against broken disks, not against people who change them on purpose.
 - Names are bytes. Large and small letters are different.
 - Which blocks are free follows from the tree. At first we compute this when the system starts, by
   going through the tree once. That is a stopgap: with a very large disk, it takes too long.
+
+## Folders and files in the table
+
+This is the plan for layer 4.
+
+- Every folder and file has a number that is never used again. The keys are "folder, name" for an entry,
+  with the number and the length as its value, and "file, position" for 1 KB of contents.
+- The contents are in the table itself, not in blocks of their own. So the proof of this layer is only
+  about a table, and needs to know nothing about blocks. The price is speed, as every piece goes
+  through the tree. A cache for blocks that are not on the disk yet should make up for most of that,
+  and it belongs in layer 3, where it changes nothing for the others.
+- A new file is written under a number that no folder mentions, with a note that it is unfinished. One
+  last change gives it a name, and takes that from the old file, if there is one.
+- What nobody needs any more gets such a note too, and is removed afterwards, bit by bit. If the power
+  fails before that is done, we go on with it at the next start. So no space is lost.
+- Some blocks have to be kept in reserve, since removing something also needs room at first.
 
 ## What to do with FAT32
 

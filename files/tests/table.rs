@@ -240,7 +240,6 @@ fn nonsense_on_the_disk() {
     table.commit(1).good();
     let good = disk.0.borrow().now.clone();
     let used: Vec<usize> = (0..300).filter(|b| table.store.used.get(*b as u64)).collect();
-    let mut noticed = 0;
     for _ in 0..6000 {
         let disk = Disk::new(0);
         disk.0.borrow_mut().now = good.clone();
@@ -248,11 +247,22 @@ fn nonsense_on_the_disk() {
         for _ in 0..random.next(3) + 1 {
             disk.0.borrow_mut().now[b][random.next(BLOCK)] = random.next(256) as u8;
         }
-        // It may find something else, but it must not panic or run for ever.
+        let is_same = disk.0.borrow().now[b] == good[b];
         match Table::open(disk, nothing()) {
-            Ok(mut t) => { all_of(&mut t).good(); }
-            Err(e) => { assert!(e == Problem::Format); noticed += 1; }
+            // Without the newest root, the one before that counts, if all of it is still there.
+            Ok(mut t) => { assert!(is_same || b < 2, "block {b}"); all_of(&mut t).good(); }
+            Err(e) => assert!(e == Problem::Format && !is_same),
         }
     }
-    assert!(noticed > 200, "{noticed}");
+    // The same while the table is open. Then we stop, and write nothing any more.
+    for _ in 0..300 {
+        let disk = Disk::new(0);
+        disk.0.borrow_mut().now = good.clone();
+        let mut table = Table::open(disk.clone(), nothing()).ok().unwrap();
+        let b = used[random.next(used.len() - 2) + 2];
+        let bit = random.next(8 * BLOCK);
+        disk.0.borrow_mut().now[b][bit / 8] ^= 1 << (bit % 8);
+        assert!(all_of(&mut table).is_err() && table.commit(1).is_err());
+        assert!(disk.0.borrow().maybe.is_empty());
+    }
 }

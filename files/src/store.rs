@@ -17,14 +17,21 @@ verus! {
 // --------------------------------------------------------------- The root
 
 /// Our format, and its version.
-pub const MAGIC: u64 = 0x3153_454c_4946_5556;
+pub const MAGIC: u64 = 0x3253_454c_4946_5556;
+
+/// Where a block is, and the checksum of what it should have.
+#[derive(Clone, Copy)]
+pub struct Ptr {
+    pub block: u64,
+    pub sum: u64,
+}
 
 #[derive(Clone, Copy)]
 pub struct Root {
     /// Each root has a higher number than the one before.
     pub number: u64,
-    /// For whoever uses this: where to begin.
-    pub top: u64,
+    /// For whoever uses this: where to begin, with the checksum of that block.
+    pub top: Ptr,
     pub height: u64,
     pub next: u64,
 }
@@ -34,10 +41,26 @@ pub open spec fn word(s: Seq<u8>, at: int) -> u64 {
         | (s[at + 4] as u64) << 32 | (s[at + 5] as u64) << 40 | (s[at + 6] as u64) << 48 | (s[at + 7] as u64) << 56
 }
 
-/// What this block says, if it is a root.
+/// A checksum notices when a disk returns something else than what we have written. It is not made
+/// against people who change the disk on purpose.
+pub open spec fn mix(h: u64, w: u64) -> u64 { (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) }
+
+/// The checksum of the first `n` words.
+pub open spec fn sum_from(c: Block, n: nat) -> u64
+    decreases n,
+{
+    if n == 0 { 1 } else { mix(sum_from(c, (n - 1) as nat), word(c, 8 * (n - 1))) }
+}
+
+#[verifier::opaque]
+pub open spec fn sum_of(c: Block) -> u64 { sum_from(c, 512) }
+
+/// What this block says, if it is a root. It has a checksum too, of the first 7 words.
 pub open spec fn root_in(c: Block) -> Option<Root> {
-    if word(c, 0) == MAGIC {
-        Some(Root { number: word(c, 8), top: word(c, 16), height: word(c, 24), next: word(c, 32) })
+    if word(c, 0) == MAGIC && word(c, 56) == sum_from(c, 7) {
+        Some(Root {
+            number: word(c, 8), top: Ptr { block: word(c, 16), sum: word(c, 24) }, height: word(c, 32), next: word(c, 40),
+        })
     } else {
         None
     }
@@ -182,6 +205,16 @@ proof fn lemma_root_in_first(c: Block, x: Block)
         assert(sector(c, 0)[i] == c[i]);
         assert(sector(x, 0)[i] == x[i]);
     }
+    lemma_same_sum(c, x, 7);
+}
+
+/// The checksum only depends on these words.
+proof fn lemma_same_sum(c: Block, x: Block, n: nat)
+    requires c.len() == BLOCK, x.len() == BLOCK, n <= 512, forall|i: int| 0 <= i < 8 * n ==> c[i] == x[i],
+    ensures sum_from(c, n) == sum_from(x, n),
+    decreases n,
+{
+    if n > 0 { lemma_same_sum(c, x, (n - 1) as nat); }
 }
 
 proof fn lemma_safe_remains(d: Disk, after: Seq<Block>, b: int, c: Block)
@@ -442,6 +475,29 @@ proof fn lemma_push(start: Set<int>, log: Seq<Event>, e: Event)
     lemma_released_push(log, e);
 }
 
+/// The checksum of the first `n` words.
+fn sum_words(s: &[u8; BLOCK], n: usize) -> (h: u64)
+    requires n <= 512,
+    ensures h == sum_from(s@, n as nat),
+{
+    let (mut h, mut i) = (1u64, 0usize);
+    while i < n
+        invariant i <= n <= 512, h == sum_from(s@, i as nat),
+        decreases n - i,
+    {
+        h = (h ^ get(s, 8 * i)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+        i += 1;
+    }
+    h
+}
+
+pub fn checksum(s: &[u8; BLOCK]) -> (h: u64)
+    ensures h == sum_of(s@),
+{
+    reveal(sum_of);
+    sum_words(s, 512)
+}
+
 /// The block for a root.
 fn block_for(root: Root) -> (block: [u8; BLOCK])
     ensures root_in(block@) == Some(root),
@@ -449,17 +505,23 @@ fn block_for(root: Root) -> (block: [u8; BLOCK])
     let mut block = [0u8; BLOCK];
     put(&mut block, 0, MAGIC);
     put(&mut block, 8, root.number);
-    put(&mut block, 16, root.top);
-    put(&mut block, 24, root.height);
-    put(&mut block, 32, root.next);
+    put(&mut block, 16, root.top.block);
+    put(&mut block, 24, root.top.sum);
+    put(&mut block, 32, root.height);
+    put(&mut block, 40, root.next);
+    let sum = sum_words(&block, 7);
+    let ghost before = block@;
+    put(&mut block, 56, sum);
+    proof { lemma_same_sum(before, block@, 7); }
     block
 }
 
 fn read_root(block: &[u8; BLOCK]) -> (r: Option<Root>)
     ensures r == root_in(block@),
 {
-    if get(block, 0) != MAGIC { return None; }
-    Some(Root { number: get(block, 8), top: get(block, 16), height: get(block, 24), next: get(block, 32) })
+    if get(block, 0) != MAGIC || get(block, 56) != sum_words(block, 7) { return None; }
+    let top = Ptr { block: get(block, 16), sum: get(block, 24) };
+    Some(Root { number: get(block, 8), top, height: get(block, 32), next: get(block, 40) })
 }
 
 /// The machine has started. Which root is the current one, and where is it? The first `flush` is
@@ -817,7 +879,7 @@ impl<D: Device> Store<D> {
     }
 
     /// Make all changes valid at once. From now on, they survive a power failure.
-    pub fn commit(&mut self, top: u64, height: u64, next: u64) -> (r: Result<(), Problem>)
+    pub fn commit(&mut self, top: Ptr, height: u64, next: u64) -> (r: Result<(), Problem>)
         requires old(self).ok(), old(self).root.number < u64::MAX,
         ensures
             final(self).ok(),
