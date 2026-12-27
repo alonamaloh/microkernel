@@ -171,7 +171,7 @@ fn check_reading(disk: Thread, queue: &mut Queue, data: Memory, expected: &[u8])
 
 #[no_mangle]
 extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, device: u64,
-    first: usize, reason: u64) -> ! {
+    first: usize, reason: u64, demo: u64) -> ! {
     if is_there == 0 {
         // Tell everybody who asks.
         let mut next = CLIENTS.receive_into(CLIENT);
@@ -245,7 +245,9 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
     lend_queue(disk);
     let mut queue = Queue::new(&r, common, notify, notify_step, reason);
     check_reading(disk, &mut queue, data, &start);
-    println!("the disk has {} MB, and can only access what I lend it", sectors >> 11);
+    if demo != 0 {
+        println!("the disk has {} MB, and can only access what I lend it", sectors >> 11);
+    }
     data.take_back(true).unwrap();
 
     lend(disk, INPUT, 2, INPUT_AT, true, true);

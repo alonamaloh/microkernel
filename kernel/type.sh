@@ -1,8 +1,15 @@
 #!/bin/bash
-# Boot the last kernel built, type at its shell, and check the answers. This
-# exercises device interrupts, which nothing else does.
+# Boot the kernel with the demo, which tests many things by itself, type at its shell, and
+# check the answers. This skips the proofs: use ./check.sh too.
 #   ./type.sh [hvf|tcg] [kernel file]
 cd "$(dirname "$0")"
+kernel="$2"
+if [ -z "$kernel" ]; then
+    ../user/build.sh || exit 1
+    bin=$(rustup run 1.100.1 rustc --print sysroot)/bin
+    PATH="$bin:$PATH" cargo build -q --features demo --target-dir target/demo || exit 1
+    kernel=target/demo/aarch64-unknown-none-softfloat/debug/kernel
+fi
 
 # More than 200 lines. A lost interrupt or character would make an answer wrong,
 # or make us wait until the time limit. Most of it is typed much faster than a
@@ -52,30 +59,55 @@ cp target/disk.img "$disk"
     printf 'write new/note.txt it has changed\rshow new/note.txt\r'
     printf 'copy programs/hello new/A long name.program\rremove new\rremove new/note.txt\rlist new\r'
     wait_for 'A long name.program$'
-    printf 'run programs/sleeper\r'
-    wait_for 'but not change them'
-    sleep 0.3
-    printf 'run programs/primes\r'
+    # This one has arguments, and tests what programs can do.
+    printf 'check one two\r'
+    wait_for 'everything works'
+    # A program that reads what we type.
+    printf 'guess\r'
+    low=1 high=100
+    while [ $low -le $high ] && ! grep -q 'is right, after' "$log"; do
+        guess=$(((low + high) / 2))
+        printf '%s\r' $guess
+        wait_for "^\[3\] $guess is \(too\|right\)"
+        if grep -q "^\[3\] $guess is too small" "$log"; then low=$((guess + 1)); else high=$((guess - 1)); fi
+    done
+    # Several programs at once, in the background, in front, and in the background again.
+    printf 'primes &\rprimes 100000 3\rprimes &\rprograms\r'
     wait_for 'prime number 1000 is 7919'
-    printf '\003list programs\rrun programs/hello\r\004'
-} | DISK="$disk" KEEP=1 tests/limit 60 ./boot.sh "$@" >"$log" 2>&1
+    printf 'stop 0\rfront\r'
+    sleep 0.5
+    printf '\032programs\rstop\rprograms\r'
+    printf 'hello &\r'
+    wait_for 'hello has ended'
+    printf 'primes\r'
+    sleep 0.5
+    # Ctrl-C stops it. What comes after that is for the shell again.
+    printf '\003list programs\rrun hello\r\004'
+} | DISK="$disk" KEEP=1 tests/limit 60 ./boot.sh "${1:-hvf}" "$kernel" >"$log" 2>&1
 output=$(<"$log")
 answers=$(sed -n 's/.*its square is \([0-9]*\).*/\1/p' <<<"$output")
 [ "$(grep -cE 'destroyed 1000 programs|crashed, and I noticed|stopped 100 programs|found 3001134 primes|answered 100 times|only access what I lend it|a team of 8 threads .* found 33860 primes' \
     <<<"$output")" = 7 ] || answers="no children"
 # The sender prints twice using a page that the console server lends to it.
 grep -q 'numbers came through the queue, all in order' <<<"$output" || answers="no queue"
+missing=
 for line in 'Welcome! This text is a file on the disk.' 'there is no such file' \
     'this is not a program' 'hello from a program that was loaded from the disk' 'stopped' \
-    'all alarms came' 'I can read files, but not change them' 'goodbye' 'this is a note' 'it has changed' \
+    'my arguments are "one two"' 'all alarms came' 'I can read files, but not change them' \
+    'I can borrow memory' '4 helpers worked in my memory' 'everything works' \
+    '9592 prime numbers below 100000, found by 3 threads in [0-9]* ms' \
+    '\[1\] primes  *[0-9]* KB  *1 threads' '\[1\] primes continues in the background' \
+    '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' \
     'this is not the right kind of file' ' *[0-9]*  A long name.program' \
     ' *[0-9]*  hello'; do
-    grep -q "^\[3\] $line\$" <<<"$output" || answers="no line: $line"
+    grep -q "^\[3\] $line\$" <<<"$output" || missing="$missing no line: $line."
 done
+[ -z "$missing" ] || answers="$missing"
 # All it may say: that we did not count how much is free.
 /sbin/fsck_msdos -n "$disk" 2>&1 | grep -v 'Free space in FSInfo block is unset\|KiB free' |
-    grep -q 'Warning\|Error\|BAD' && answers="macOS finds errors on the disk"
-[ "$(mount_and_compare)" = same ] || answers="macOS reads something else on the disk"
+    grep -q 'Warning\|Error\|BAD' && answers="$missing macOS finds errors on the disk"
+[ "$(mount_and_compare)" = same ] || answers="$missing macOS reads something else on the disk"
+[ "$MEMORY" != 4G ] || grep -q 'a program used 3074 MB' <<<"$output" || answers="no 3 GB program"
 pages=$(grep -c '^\[1\] .* page' <<<"$output")
 if [ "$answers" = "${expected%$'\n'}" ] && [ "$pages" = 2 ] && grep -q 'powering off' <<<"$output"
 then echo "typing test: passed"

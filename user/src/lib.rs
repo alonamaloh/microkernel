@@ -594,6 +594,24 @@ impl Thread {
         check(result)
     }
 
+    /// The same for an endpoint that we own, with another badge on the copy. So whoever
+    /// receives there can tell our clients apart.
+    pub fn give_with_badge(self, gift: Gift, badge: u64, slot: u64) -> Result<(), Error> {
+        let result: u64;
+        unsafe {
+            asm!("svc #0", in("x7") 12u64, in("x4") gift.slot + 1, in("x5") gift.rights | 16,
+                 in("x2") badge, in("x6") slot + 1, inout("x0") self.0 => result,
+                 options(nostack));
+        }
+        check(result)
+    }
+
+    /// Does it not run, nor wait for anything? This empties its last slot, so it cannot
+    /// signal its end any more after that.
+    pub fn has_ended(self) -> bool {
+        self.drop_slot(LAST_WORDS) != Err(Error::NoCapability)
+    }
+
     /// Empty one of its slots. It may not own what is there.
     pub fn drop_slot(self, slot: u64) -> Result<(), Error> {
         page_call_for(self.0 + 1, 9, slot, 0, 0)
@@ -751,6 +769,31 @@ fn tables_for(pages: usize) -> usize {
         1..LARGE => 4,
         _ => 6 + pages / (LARGE * LARGE),
     }
+}
+
+/// How many pages `Thread::load` needs for this image, at most, or `None` if it makes no
+/// sense: then it is no program.
+pub fn pages_for(image: &[u8]) -> Option<usize> {
+    let word = |i: usize| {
+        let bytes = image.get(8 * i..8 * i + 8)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?) as usize)
+    };
+    let [entry, text, rodata, data, bottom, top, file] =
+        [word(0)?, word(1)?, word(2)?, word(3)?, word(4)?, word(5)?, word(6)?];
+    let is_good = WINDOW <= entry && entry < text && text <= rodata && rodata <= data
+        && data < bottom && bottom < top && top < WINDOW + PLACES * PAGE_SIZE
+        && WINDOW <= file && file <= data && image.len() <= data - WINDOW
+        && [text, rodata, data, bottom, top].iter().all(|a| a % PAGE_SIZE == 0);
+    if !is_good {
+        return None;
+    }
+    let parts = [(WINDOW, text), (text, rodata), (rodata, data), (bottom, top)];
+    // Two page tables at the top, and one page because `load` always leaves some.
+    Some(3 + parts.iter().map(|(start, end)| {
+        let pages = (end - start) / PAGE_SIZE;
+        // Large pages may need a gap before them.
+        pages + tables_for(pages) + if pages >= LARGE { LARGE } else { 0 }
+    }).sum::<usize>())
 }
 
 /// The memory that a program is using, and what is left.
@@ -942,6 +985,11 @@ pub fn print_text(text: fmt::Arguments) {
     // that our text is out when we continue.
     let _ = CONSOLE.send(0);
     let _ = CONSOLE.send(0);
+}
+
+/// For the shell: the program with this badge gets the keys now, so it shares lines with us.
+pub fn share_lines_with(badge: u64) {
+    let _ = Sender(0).send(0xff << 56 | badge);
 }
 
 /// Prints whole pages. The console server lends us a page to write in. To print
@@ -1395,6 +1443,28 @@ unsafe extern "C" fn run_job<F: Fn(usize)>(job: *const Job<F>) {
 /// The largest `Job`. It does not depend on `F`, which it only points to.
 const JOB_SIZE: usize = 64;
 
+/// It is at the top of the stack that begins at this place.
+fn job_at<F>(place: usize) -> *mut Job<F> {
+    const { assert!(core::mem::size_of::<Job<F>>() <= JOB_SIZE) };
+    (WINDOW + (place + STACK_PAGES) * PAGE_SIZE - JOB_SIZE) as *mut Job<F>
+}
+
+impl<F: Fn(usize) + Sync> Job<F> {
+    /// # Safety
+    /// There has to be a stack, which nobody uses, and `work` must exist until they end.
+    unsafe fn write(job: *mut Job<F>, number: usize, work: &F) {
+        job.write(Job {
+            stack: job as u64, run: run_job::<F>, number, work, is_done: AtomicU64::new(0),
+        });
+    }
+
+    /// # Safety
+    /// `write` must have been there before.
+    unsafe fn is_done(job: *const Job<F>) -> bool {
+        (*job).is_done.load(SeqCst) == 1
+    }
+}
+
 impl Team {
     /// We need `STACK_PAGES` of memory for each of the threads, more than 16 `slots` for each,
     /// one more free slot of our own than there are threads, from `first_slot` on, and room in our address space
@@ -1440,8 +1510,7 @@ impl Team {
     }
 
     fn job<F>(&self, i: usize) -> *mut Job<F> {
-        const { assert!(core::mem::size_of::<Job<F>>() <= JOB_SIZE) };
-        (WINDOW + (self.place_of(i) + STACK_PAGES) * PAGE_SIZE - JOB_SIZE) as *mut Job<F>
+        job_at(self.place_of(i))
     }
 
     /// Have every member do `work`, which gets the member's number, from 0. Returns when all
@@ -1462,12 +1531,12 @@ impl Team {
             let thread = self.threads.get(i);
             // This works only when the thread has ended. When one ends, it signals, but that
             // does not say which one: so just try again.
-            while result.is_ok() && thread.drop_slot(LAST_WORDS) == Err(Error::NoCapability) {
+            while result.is_ok() && !thread.has_ended() {
                 result = self.ends.receive().map(|_| ());
             }
             thread.stop().expect("a member of the team that we cannot stop");
             let _ = thread.drop_slot(LAST_WORDS);
-            failed |= unsafe { (*self.job::<F>(i)).is_done.load(SeqCst) } != 1;
+            failed |= !unsafe { Job::is_done(self.job::<F>(i)) };
             result = result.and(thread.unequip()).and(thread.go_back());
         }
         result?;
@@ -1480,11 +1549,7 @@ impl Team {
             fn team_member_start();
         }
         let (thread, job) = (self.threads.get(i), self.job::<F>(i));
-        unsafe {
-            job.write(Job {
-                stack: job as u64, run: run_job::<F>, number: i, work, is_done: AtomicU64::new(0),
-            });
-        }
+        unsafe { Job::write(job, i, work) };
         thread.join_us()?;
         self.equip_member(i)?;
         thread.give(Gift { slot: self.ends.0, rights: SEND }, LAST_WORDS)?;
@@ -1517,5 +1582,318 @@ impl Team {
             all = self.stack_of(i).merge(all)?;
         }
         Ok(all)
+    }
+}
+
+/// What programs from the disk can ask of the shell, which starts them. It gives them slots
+/// with some capabilities, and lends them more memory and threads on request. When a program
+/// ends, the shell takes everything back.
+pub mod session {
+    use super::*;
+
+    // What a program finds in its slots. (The console is in slot 0, and 11 to 15 are for the
+    // program's own memory and its last words.)
+    pub const CLOCK: Clock = Clock { server: Sender(1), reply: OWN };
+    /// An endpoint of its own.
+    pub const OWN: Receiver = Receiver(2);
+    pub const FILE_SERVER: Sender = Sender(3);
+    pub const SHELL: Sender = Sender(4);
+    pub const FILE_BUFFER: u64 = 5;
+    pub const NETWORK_SERVER: Sender = Sender(6);
+    pub const NETWORK_BUFFER: u64 = 7;
+    /// These are empty, for whatever the program likes: up to 10, and from 16 on.
+    pub const FIRST_FREE: u64 = 8;
+    /// How many slots it has.
+    pub const ALL_SLOTS: u64 = 32;
+
+    // Requests have their kind in the upper 8 bits.
+    /// More of a line that the user types. The answer has up to 7 characters, and in the
+    /// upper 8 bits their number, and one of the flags below.
+    pub const LINE: u64 = 1;
+    /// A single key, at once.
+    pub const KEY: u64 = 2;
+    /// So many pages of memory. They come with the answer.
+    pub const MEMORY: u64 = 3;
+    /// Helpers begin at this address.
+    pub const ENTRY: u64 = 4;
+    /// Start a helper: another thread in our address space, with this argument. The answer
+    /// is its number.
+    pub const HELPER: u64 = 5;
+    /// The answer comes when this helper has ended.
+    pub const WAIT: u64 = 6;
+    /// More of what comes after the program's name, from this character on.
+    pub const ARGUMENTS: u64 = 7;
+
+    pub const FAILED: u64 = u64::MAX;
+    pub const LAST_PART: u64 = 0x80 << 56;
+    pub const END_OF_INPUT: u64 = 0x40 << 56;
+
+    fn ask(kind: u64, value: u64) -> Result<u64, Error> {
+        match SHELL.call(kind << 56 | value, OWN)? {
+            FAILED => Err(Error::InUse),
+            answer => Ok(answer),
+        }
+    }
+
+    /// Put the characters of an answer into the buffer. Returns how many there are now.
+    fn add_part(buffer: &mut [u8], at: usize, answer: u64) -> usize {
+        let count = ((answer >> 56 & 7) as usize).min(buffer.len() - at);
+        buffer[at..at + count].copy_from_slice(&answer.to_le_bytes()[..count]);
+        at + count
+    }
+
+    /// What the user types until Enter, or `None` if there is nothing more to come.
+    pub fn read_line(buffer: &mut [u8]) -> Option<&str> {
+        let mut length = 0;
+        loop {
+            let answer = ask(LINE, 0).ok()?;
+            if answer & END_OF_INPUT != 0 {
+                return None;
+            }
+            length = add_part(buffer, length, answer);
+            if answer & LAST_PART != 0 {
+                return Some(core::str::from_utf8(&buffer[..length]).unwrap_or(""));
+            }
+        }
+    }
+
+    /// The next key, without waiting for Enter, and without showing it.
+    pub fn read_key() -> Option<u8> {
+        ask(KEY, 0).ok().filter(|a| a & END_OF_INPUT == 0).map(|a| a as u8)
+    }
+
+    /// What the user typed after the name of our program.
+    pub fn arguments(buffer: &mut [u8]) -> &str {
+        let mut length = 0;
+        while let Ok(answer) = ask(ARGUMENTS, length as u64) {
+            let before = length;
+            length = add_part(buffer, length, answer);
+            if answer & LAST_PART != 0 || length == before {
+                break;
+            }
+        }
+        core::str::from_utf8(&buffer[..length]).unwrap_or("")
+    }
+
+    pub fn files() -> Result<Files, FileError> {
+        Files::connect(FILE_SERVER, OWN, FILE_BUFFER, 1 << 20)
+    }
+
+    pub fn network() -> Result<network::Network, network::NetError> {
+        network::Network::meet(NETWORK_SERVER, OWN, NETWORK_BUFFER, (1 << 20) + 64)
+    }
+
+    /// Borrow more memory, until we end. It comes into this slot.
+    pub fn memory(pages: usize, slot: u64) -> Result<Memory, Error> {
+        match SHELL.call_into(MEMORY << 56 | pages as u64, OWN, slot)? {
+            Message { value: FAILED, .. } => Err(Error::InUse),
+            // The answer says which page is the first one, so we know where large ones fit.
+            m => Ok(super::Memory { slot, pages, first: m.value as usize }),
+        }
+    }
+
+    /// Do `work` on so many other threads at the same time. Each gets a number, from 0. When
+    /// this returns, all have finished, so they can use our variables: see `Team`.
+    ///
+    /// This uses as many of our slots from `first_slot` on, and room in our address space from
+    /// `place` on, `STACK_PAGES + 1` for each.
+    pub struct Helpers {
+        size: usize,
+        place: usize,
+    }
+
+    impl Helpers {
+        pub fn new(size: usize, first_slot: u64, place: usize) -> Result<Helpers, Error> {
+            let helpers = Helpers { size, place };
+            for i in 0..size {
+                memory(STACK_PAGES, first_slot + i as u64)?.map(helpers.place_of(i), 1)?;
+            }
+            extern "C" {
+                fn team_member_start();
+            }
+            ask(ENTRY, team_member_start as *const () as u64)?;
+            Ok(helpers)
+        }
+
+        fn place_of(&self, i: usize) -> usize {
+            self.place + i * (STACK_PAGES + 1) + 1
+        }
+
+        pub fn run<F: Fn(usize) + Sync>(&mut self, work: F) -> Result<(), Error> {
+            let job = |i: usize| job_at::<F>(self.place_of(i));
+            let mut numbers = [0; ALL_SLOTS as usize];
+            let mut started = 0;
+            let mut result = Ok(());
+            while started < self.size {
+                unsafe { Job::write(job(started), started, &work) };
+                match ask(HELPER, job(started) as u64) {
+                    Ok(number) => numbers[started] = number,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+                started += 1;
+            }
+            let mut failed = false;
+            for i in 0..started {
+                // If the shell does not answer, then we cannot know whether it still runs.
+                ask(WAIT, numbers[i]).expect("a helper that we cannot wait for");
+                failed |= !unsafe { Job::is_done(job(i)) };
+            }
+            assert!(!failed, "a helper has failed");
+            result
+        }
+    }
+}
+
+/// Connections to other computers, through the network server. As with files, the server
+/// lends us a buffer, which has our requests and its answers.
+pub mod network {
+    use super::*;
+
+    // Values of messages:
+    pub const MEET: u64 = 0;
+    pub const REQUEST: u64 = 1;
+    /// In the upper 8 bits, and only for the shell: the client with this badge has gone.
+    pub const FORGET: u64 = 2;
+
+    // What a request asks for. Then come two numbers, with 8 bytes each.
+    /// A port, and the length of the host's name, which comes after that. The answer is the
+    /// number of the connection.
+    pub const CONNECT: u64 = 0;
+    /// Others can connect to this port.
+    pub const LISTEN: u64 = 1;
+    /// Wait until somebody has connected to this port: the number of the connection.
+    pub const ACCEPT: u64 = 2;
+    /// A connection, and how many bytes come after that. Answers how many it has taken.
+    pub const SEND_DATA: u64 = 3;
+    /// A connection, and how much there is room for. Waits until something has arrived. The
+    /// answer is 0 when the other side has closed the connection.
+    pub const RECEIVE_DATA: u64 = 4;
+    pub const CLOSE: u64 = 5;
+    /// Our address: 4 bytes.
+    pub const ADDRESS: u64 = 6;
+    pub const DATA_AT: usize = 24;
+
+    /// Larger answers are errors: this and the numbers in `NetError`.
+    pub const FAILED: u64 = 1 << 63;
+    pub const BUFFER_PAGES: usize = 16;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NetError {
+        /// There is no network card, or nobody has given us an address yet.
+        NoNetwork = 1,
+        UnknownHost = 2,
+        /// The other computer does not answer, or does not want us.
+        Unreachable = 3,
+        Closed = 4,
+        /// There are too many connections already.
+        TooMany = 5,
+        BadRequest = 6,
+    }
+
+    impl fmt::Display for NetError {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str(match self {
+                NetError::NoNetwork => "there is no network",
+                NetError::UnknownHost => "nobody knows this name",
+                NetError::Unreachable => "the other computer does not accept this connection",
+                NetError::Closed => "the connection is closed",
+                NetError::TooMany => "there are too many connections",
+                NetError::BadRequest => "the network server does not understand this",
+            })
+        }
+    }
+
+    pub struct Network {
+        server: Sender,
+        reply: Receiver,
+        buffer: Memory,
+        place: usize,
+    }
+
+    /// The number of a connection.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Connection(u64);
+
+    impl Network {
+        /// Meet the server. Our buffer will be in this slot, and visible at `place`.
+        pub fn meet(server: Sender, reply: Receiver, slot: u64, place: usize) -> Result<Network, NetError> {
+            let buffer = Memory { slot, pages: BUFFER_PAGES, first: 0 };
+            match server.call_into(MEET, reply, slot) {
+                Ok(m) if m.value == 0 && m.gift => Ok(Network { server, reply, buffer, place }),
+                _ => Err(NetError::NoNetwork),
+            }
+        }
+
+        fn ask(&mut self, what: u64, a: u64, b: u64, data: &[u8]) -> Result<usize, NetError> {
+            {
+                let mut view = self.buffer.write(self.place).map_err(|_| NetError::NoNetwork)?;
+                for (i, word) in [what, a, b].into_iter().enumerate() {
+                    view[8 * i..][..8].copy_from_slice(&word.to_le_bytes());
+                }
+                view[DATA_AT..][..data.len()].copy_from_slice(data);
+            }
+            match self.server.call_into(REQUEST, self.reply, self.buffer.slot) {
+                Ok(m) if m.value < FAILED => Ok(m.value as usize),
+                Ok(m) => Err(match m.value - FAILED {
+                    2 => NetError::UnknownHost,
+                    3 => NetError::Unreachable,
+                    4 => NetError::Closed,
+                    5 => NetError::TooMany,
+                    6 => NetError::BadRequest,
+                    _ => NetError::NoNetwork,
+                }),
+                Err(_) => Err(NetError::NoNetwork),
+            }
+        }
+
+        /// Connect to a port of another computer, by its name or its address.
+        pub fn connect(&mut self, host: &str, port: u16) -> Result<Connection, NetError> {
+            if host.len() > 255 {
+                return Err(NetError::UnknownHost);
+            }
+            let n = self.ask(CONNECT, port as u64, host.len() as u64, host.as_bytes())?;
+            Ok(Connection(n as u64))
+        }
+
+        /// Let others connect to this port of ours. Nobody else can have it then.
+        pub fn listen(&mut self, port: u16) -> Result<(), NetError> {
+            self.ask(LISTEN, port as u64, 0, &[]).map(|_| ())
+        }
+
+        /// Wait until somebody does.
+        pub fn accept(&mut self, port: u16) -> Result<Connection, NetError> {
+            self.ask(ACCEPT, port as u64, 0, &[]).map(|n| Connection(n as u64))
+        }
+
+        pub fn send(&mut self, c: Connection, mut data: &[u8]) -> Result<(), NetError> {
+            while !data.is_empty() {
+                let n = data.len().min(BUFFER_PAGES * PAGE_SIZE - DATA_AT);
+                let sent = self.ask(SEND_DATA, c.0, n as u64, &data[..n])?;
+                data = &data[sent.min(n)..];
+            }
+            Ok(())
+        }
+
+        /// Wait for data. Returns how much there is, or 0 when the other side has finished.
+        pub fn receive(&mut self, c: Connection, buffer: &mut [u8]) -> Result<usize, NetError> {
+            let n = self.ask(RECEIVE_DATA, c.0, buffer.len() as u64, &[])?.min(buffer.len());
+            let view = self.buffer.read(self.place).map_err(|_| NetError::NoNetwork)?;
+            buffer[..n].copy_from_slice(&view[..n]);
+            Ok(n)
+        }
+
+        /// We have nothing more to say. What we have sent still arrives.
+        pub fn close(&mut self, c: Connection) -> Result<(), NetError> {
+            self.ask(CLOSE, c.0, 0, &[]).map(|_| ())
+        }
+
+        pub fn address(&mut self) -> Result<[u8; 4], NetError> {
+            self.ask(ADDRESS, 0, 0, &[])?;
+            let view = self.buffer.read(self.place).map_err(|_| NetError::NoNetwork)?;
+            Ok(view[..4].try_into().unwrap())
+        }
     }
 }

@@ -38,7 +38,8 @@ pub struct Regs {
 //     SEND, TRY_SEND and CALL can pass on a capability:
 //                x4 0 for none, or 1 + the number of its slot
 //                x5 what the copy allows: 1 send + 2 receive + 4 grant,
-//                   or 8 to move a page: we no longer have it then
+//                   or 8 to move a page: we no longer have it then. For an endpoint
+//                   that we own, + 16 gives the copy the badge in x2
 //     RECEIVE and CALL can accept one:
 //                x6 0 for no, or 1 + the slot to put it in. That replaces a
 //                   capability for an endpoint, but never one for a page
@@ -126,6 +127,7 @@ pub struct Pass {
     pub receive: bool,
     pub grant: bool,
     pub whole: bool,  // move it instead
+    pub badge: Option<u64>,  // give the copy this badge instead of ours
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +167,7 @@ pub open spec fn pass(r: Regs) -> Option<Pass> {
             receive: r.x[5] & 2 != 0,
             grant: r.x[5] & 4 != 0,
             whole: r.x[5] & 8 != 0,
+            badge: if r.x[5] & 16 != 0 { Some(r.x[2]) } else { None },
         })
     }
 }
@@ -315,6 +318,7 @@ impl Context {
                 receive: rights & 2 != 0,
                 grant: rights & 4 != 0,
                 whole: rights & 8 != 0,
+                badge: if rights & 16 != 0 { Some(self.x[2]) } else { None },
             })
         };
         let into = if self.x[6] == 0 { None } else { Some(self.x[6] - 1) };

@@ -5,6 +5,7 @@
 #   MEMORY=4G ./boot.sh  with another amount of memory
 #   KEEP=1 ./boot.sh     keep what programs write to the disk
 #   DISK=file ./boot.sh  with another disk image than the one from ../disk
+#   PORT=8080 ./boot.sh  let programs on this Mac reach our port 80, at localhost:8080
 #   CORES=8 ./boot.sh    with another number of cores, normally 4
 # Optional further arguments: another kernel file, then extra QEMU options.
 cd "$(dirname "$0")"
@@ -27,6 +28,8 @@ disk="${DISK:-target/disk.img}"
 [ -n "$DISK" ] || ./make-disk.sh || exit 1
 [ -n "$KEEP" ] && snapshot=off || snapshot=on
 exec qemu-system-aarch64 -machine virt,gic-version=3,iommu=smmuv3 -accel "$accel" -cpu "$cpu" \
-    -smp "${CORES:-4}" -m "${MEMORY:-512M}" -nographic -kernel "$kernel" -nic none \
+    -smp "${CORES:-4}" -m "${MEMORY:-512M}" -nographic -kernel "$kernel" \
+    -netdev user,id=net"${PORT:+,hostfwd=tcp:127.0.0.1:$PORT-:80}" \
+    -device virtio-net-pci,netdev=net,disable-legacy=on,iommu_platform=on \
     -drive if=none,id=disk,format=raw,file="$disk",snapshot=$snapshot \
     -device virtio-blk-pci,drive=disk,disable-legacy=on,iommu_platform=on "$@"

@@ -2,3 +2,12 @@ Welcome! This text is a file on the disk.
 
 The disk is made from the folder disk/ of the project, with the programs that
 user/build.sh builds for it. macOS makes it, so it is an ordinary FAT32 disk.
+
+Some things to try:
+    guess                   a game
+    primes 3000000 4        count prime numbers with 4 threads
+    primes &                the same without end, in the background
+    programs                see what is running
+    stop                    stop it
+    fetch http://example.com/   show a web page
+    serve                   show this disk to a browser: see README.md

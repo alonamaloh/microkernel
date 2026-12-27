@@ -15,7 +15,11 @@ use user::{serial_port, stop, LiveView, Memory, Receiver, Sender, NEWS, PAGE_SIZ
 
 const CLIENTS: Receiver = Receiver(0);
 const REPLY: Sender = Sender(1); // to whoever wants to use its page
-const MAX_BADGE: usize = 5;
+/// The clients from the boot table can print pages.
+const PAGE_CLIENTS: usize = 5;
+/// Others have badges from here on: the shell chooses them. See `session` in the library.
+const MAX_BADGE: usize = 400;
+const SHELL: usize = 3;
 
 /// The kernel's messages: see kernel/src/log.rs. We print them as client 0.
 const KERNEL_LOG: Memory = Memory::page(7);
@@ -38,6 +42,11 @@ struct Text {
 struct Screen {
     at_line_start: bool,
     last_client: usize,
+    /// The program that gets the keys. It shares its lines with the shell, which shows there
+    /// what the user types.
+    front: usize,
+    /// Show who has printed what.
+    shows_clients: bool,
 }
 
 fn put(byte: u8) {
@@ -46,6 +55,7 @@ fn put(byte: u8) {
 
 impl Screen {
     fn print(&mut self, client: usize, bytes: impl Iterator<Item = u8>) {
+        let client = if client == self.front { SHELL } else { client };
         for byte in bytes {
             if client != self.last_client && !self.at_line_start {
                 put(b'\n'); // somebody else's line is unfinished
@@ -53,8 +63,10 @@ impl Screen {
             }
             self.last_client = client;
             if self.at_line_start {
-                if client != KERNEL {
-                    for b in [b'[', b'0' + client as u8, b']', b' '] {
+                if client != KERNEL && self.shows_clients {
+                    // Programs that the shell has started look like the shell.
+                    let shown = if client > PAGE_CLIENTS { SHELL } else { client };
+                    for b in [b'[', b'0' + shown as u8, b']', b' '] {
                         put(b);
                     }
                 }
@@ -119,11 +131,12 @@ fn dirty_registers() {
 }
 
 #[no_mangle]
-extern "C" fn main() -> ! {
-    let mut screen = Screen { at_line_start: true, last_client: 0 };
+extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo: u64) -> ! {
+    let mut screen = Screen { at_line_start: true, last_client: 0, front: SHELL, shows_clients: demo != 0 };
     let log = KERNEL_LOG.live(1, false).unwrap();
     let mut printed = 0;
-    let mut texts = [Text { bytes: [0; 128], length: 0 }; MAX_BADGE + 1];
+    static mut TEXTS: [Text; MAX_BADGE + 1] = [Text { bytes: [0; 128], length: 0 }; MAX_BADGE + 1];
+    let texts = unsafe { &mut *(&raw mut TEXTS) };
     loop {
         dirty_registers();
 
@@ -139,8 +152,16 @@ extern "C" fn main() -> ! {
         if client == KERNEL || client > MAX_BADGE {
             continue; // the boot table gives nobody such a badge
         }
+        if message.gift && client > PAGE_CLIENTS {
+            continue;
+        }
         if message.gift {
             print_page(&mut screen, client, message.value as usize);
+            continue;
+        }
+        // No text has such a byte.
+        if client == SHELL && message.value >> 56 == 0xff {
+            screen.front = (message.value & 0xffff) as usize;
             continue;
         }
         let text = &mut texts[client];

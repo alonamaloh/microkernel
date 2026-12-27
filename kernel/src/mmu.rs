@@ -1,8 +1,9 @@
 //! Unverified glue between the verified page tables and the real MMU.
 
-use crate::image::{Image, Part};
+use crate::image::Part;
 use crate::machine::{self, Access};
 use crate::println;
+use crate::programs::{List, MOST_PROGRAMS};
 use core::cell::UnsafeCell;
 use kernel::space::{Perms, Range, Space, ALL_PAGES};
 use kernel::spaces::Spaces;
@@ -18,8 +19,8 @@ unsafe impl<const N: usize> Sync for Tables<N> {}
 /// how much it can map at a time, unless large pages fit.
 const FOR_PROGRAM: usize = 64;
 static TEST: Tables<16> = Tables(UnsafeCell::new([[0; 512]; 16]));
-static PROGRAMS: [Tables<FOR_PROGRAM>; crate::PROGRAMS] =
-    [const { Tables(UnsafeCell::new([[0; 512]; FOR_PROGRAM])) }; crate::PROGRAMS];
+static PROGRAMS: [Tables<FOR_PROGRAM>; MOST_PROGRAMS] =
+    [const { Tables(UnsafeCell::new([[0; 512]; FOR_PROGRAM])) }; MOST_PROGRAMS];
 
 #[derive(Clone, Copy)]
 #[repr(C, align(4096))]
@@ -40,12 +41,6 @@ fn new_space_in(pages: &'static mut [[u64; 512]]) -> Space {
     let base = pages.as_ptr() as u64 - machine::HIGH;
     assert!(base % 4096 == 0);
     Space::new(pages, base)
-}
-
-/// The memory a user program gets: its image, and perhaps a device.
-pub struct Memory {
-    pub image: Image,
-    pub serial_port: bool,
 }
 
 /// The TTBR0 value for a user address space. The top bits are its ID, which marks its
@@ -129,7 +124,7 @@ const USER_UART: u64 = 0x1f_0000;
 /// The address spaces of the programs that are there from the start. The other
 /// threads get theirs from whoever creates a program on them.
 pub fn user_spaces(
-    programs: &[Memory], list: &'static mut [Option<Space>], kernel_end: u64) -> Spaces {
+    programs: &List, list: &'static mut [Option<Space>], kernel_end: u64) -> Spaces {
     let l = machine::layout();
     let spaces = Spaces {
         list,
@@ -137,12 +132,12 @@ pub fn user_spaces(
         kernel_hi: kernel_end,
         ram: crate::device_tree::RAM,
     };
-    for (i, memory) in programs.iter().enumerate() {
+    for (i, program) in programs.iter() {
         let mut s = new_space(&PROGRAMS[i]);
-        for Part { start, end, write, exec } in memory.image.parts() {
-            map(&mut s, start, end, memory.image.physical(start), user(write, exec));
+        for Part { start, end, write, exec } in program.image.parts() {
+            map(&mut s, start, end, program.image.physical(start), user(write, exec));
         }
-        if memory.serial_port {
+        if program.serial_port {
             let perms = Perms { device: true, ..user(true, false) };
             map(&mut s, USER_UART, USER_UART + 4096, machine::UART, perms);
         }

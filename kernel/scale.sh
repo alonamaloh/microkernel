@@ -9,4 +9,4 @@ bin=$(rustup run 1.100.1 rustc --print sysroot)/bin
 PATH="$bin:$PATH" cargo build -q --features scale --target-dir target/scale || exit 1
 printf '\004' | tests/limit 100 ./boot.sh hvf \
     target/scale/aarch64-unknown-none-softfloat/debug/kernel 2>&1 |
-    sed -n 's/^\[4\] //p; /kernel: [^crMs]/p; /panicked/p'
+    sed -n 's/^\[4\] //p; /panicked/p'

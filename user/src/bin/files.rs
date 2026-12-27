@@ -20,7 +20,7 @@ const CLIENT: Sender = Sender(7);
 /// From here on, a buffer for each client. Badges count from 1. (Slot 15 is special: see
 /// `LAST_WORDS`.)
 const FIRST_BUFFER: u64 = 16;
-const MAX_CLIENTS: usize = 7;
+const MAX_CLIENTS: usize = 64;
 /// The client that may also change something, which is the shell. Others can only read.
 const WRITER: usize = 0;
 
@@ -146,14 +146,21 @@ fn handle(volume: &mut Volume<TheDisk>, last: &mut Last, buffer: &mut [u8]) -> R
 }
 
 #[no_mangle]
-extern "C" fn main() -> ! {
-    let mut memory = Memory { slot: MEMORY, pages: 8 * FILE_BUFFER_PAGES, first: 0 };
+extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo: u64) -> ! {
+    // With the demo, there is less memory left for us: see kernel/src/programs.rs.
+    let clients = if demo != 0 { 7 } else { MAX_CLIENTS };
+    let mut memory = Memory { slot: MEMORY, pages: (clients + 1) * FILE_BUFFER_PAGES, first: 0 };
     let buffers: [Memory; MAX_CLIENTS] = core::array::from_fn(|i| {
+        if i >= clients {
+            return memory; // never used
+        }
         let (piece, rest) = memory.split(FILE_BUFFER_PAGES, FIRST_BUFFER + i as u64).unwrap();
         memory = rest;
         piece
     });
-    let mut last = [const { Last { path: [0; LONGEST_PATH], length: 0, entry: None } }; MAX_CLIENTS];
+    static mut LAST: [Last; MAX_CLIENTS] =
+        [const { Last { path: [0; LONGEST_PATH], length: 0, entry: None } }; MAX_CLIENTS];
+    let last = unsafe { &mut *(&raw mut LAST) };
     let mut volume = match Disk::connect(DRIVER, DRIVER_REPLY, DISK_BUFFERS, 0) {
         Ok(disk) => Volume::open(TheDisk(disk)),
         Err(_) => Err(Error::Disk),
@@ -167,7 +174,7 @@ extern "C" fn main() -> ! {
     loop {
         let Ok(request) = next else { stop() };
         let client = (request.badge as usize).wrapping_sub(1);
-        if client >= MAX_CLIENTS || !request.gift {
+        if client >= clients || !request.gift {
             next = CLIENTS.receive_into(CLIENT);
             continue;
         }
@@ -190,6 +197,7 @@ extern "C" fn main() -> ! {
             } else {
                 // A new client must not see what an older one left there.
                 view.fill(0);
+                last[client].entry = None;
                 0
             }
         };

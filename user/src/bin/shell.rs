@@ -1,111 +1,711 @@
-//! The shell. It squares numbers, shows files from the disk, and runs programs from there.
+//! The shell. It knows a few commands, and runs programs from the disk, any number at a time.
+//!
+//! It also manages these programs: it gives them threads, memory, and capabilities, and takes
+//! everything back when they end. See `session` in the library for what they can ask for.
+//!
+//! We wait at one endpoint for everything: keys, requests from programs, and news that some
+//! thread has ended. Badges say who it is.
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use user::{exit, print, println, stop, FileError, Files, Gift, Memory, Receiver, Sender, Slots};
-use user::{Threads, GRANT, LAST_WORDS, NEWS, PAGE_SIZE, RECEIVE, SEND, SLOTS};
+use core::str::from_utf8;
+use user::session::{
+    ALL_SLOTS, ARGUMENTS, END_OF_INPUT, ENTRY, FAILED, HELPER, KEY, LAST_PART, LINE, MEMORY, WAIT,
+};
+use user::{exit, give_up, print, println, revoke, share_lines_with, stop, Endpoints, Error, FileError, Files, Gift};
+use user::{Loaded, Memory, Message, Receiver, Sender, Slots, Thread, Threads};
+use user::{GRANT, LAST_WORDS, NEWS, PAGE_SIZE, RECEIVE, SEND};
 
 // Our slots:
 const CONSOLE: u64 = 0;
-/// Keys arrive here, and the news that a program has ended.
-const KEYS: Receiver = Receiver(1);
-const SQUARE: Sender = Sender(2);
-const SQUARE_REPLY: Receiver = Receiver(3);
-const FILE_SERVER: Sender = Sender(4);
-const FILE_REPLY: Receiver = Receiver(5);
-/// For the programs that we start, one at a time.
-const THREADS: Threads = Threads { slot: 6, count: 1 };
-const THEIR_SLOTS: Slots = Slots { slot: 7, count: SLOTS as usize };
-const MEMORY: Memory = Memory { slot: 8, pages: 0x2000, first: 0 };
-const FILE_BUFFER: u64 = 9;
-const IMAGE: u64 = 10;
-/// For the programs that we start too: the clock, an endpoint of their own, and files.
-const CLOCK: u64 = 11;
-const THEIR_ENDPOINT: u64 = 12;
-const THEIR_FILES: u64 = 13;
-const EMPTY_SLOTS: [u64; 9] = [16, 17, 18, 19, 20, 21, 22, 23, 24];
+const EVENTS: Receiver = Receiver(1);
+const THREADS: u64 = 2;
+const OUR_MEMORY: u64 = 3;
+const ENDPOINTS: u64 = 4;
+const SPARE_SLOTS: u64 = 5;
+const SQUARE: Sender = Sender(6);
+const SQUARE_REPLY: Receiver = Receiver(7);
+const FILE_SERVER: Sender = Sender(8);
+const FILE_REPLY: Receiver = Receiver(9);
+const CLOCK: u64 = 10;
+const FILE_BUFFER: u64 = 11;
+const NETWORK: Sender = Sender(12);
+/// Acknowledging this "device" switches the machine off.
+const POWER: Receiver = Receiver(14);
+/// From here on, `FOR_EACH` for every thread: see `Shell::slot`. The others come after that.
+const FIRST: u64 = 16;
+const FOR_EACH: u64 = 12;
+
+// Who sends us something, by badge.
+const FROM_KEYBOARD: u64 = 1;
+const FROM_BUSY: u64 = 2;
+const FROM_PROGRAMS: u64 = 100;
+
+/// The file server and the network know their clients by numbers up to this. We are 1.
+const FILE_CLIENTS: usize = 64;
+
+// These are the sizes of our tables. What we really have depends on the machine.
+const MOST_THREADS: usize = 256;
+const MOST_PIECES: usize = 512;
+const MOST_SPARE: usize = 1024;
 
 // Where we map things, as page numbers.
 const FILE_BUFFER_AT: usize = 0;
-const IMAGE_AT: usize = 0x1_0000;
-const LOADING_AT: usize = 0x2_0000;
+const IMAGE_AT: usize = 0x10_0000;
+const LOADING_AT: usize = 0x20_0000;
 
 const CTRL_C: u8 = 3;
 const CTRL_D: u8 = 4;
+const CTRL_Z: u8 = 26;
 const BACKSPACE: u8 = 8;
 const DELETE: u8 = 127; // what a Mac sends for backspace
 
 const MAX_DIGITS: usize = 9; // so that the square fits in 64 bits
 
-/// Was there a Ctrl-D while a program was running?
-static INPUT_ENDED: AtomicBool = AtomicBool::new(false);
+// ------------------------------------------------------------ Lines and keys
 
-/// The next key, unless some news arrives.
-fn read_key() -> Option<u8> {
-    match KEYS.receive() {
-        Ok(message) if message.badge == NEWS => None,
-        Ok(message) => Some(message.value as u8),
-        Err(_) => stop(),
-    }
-}
-
-struct Line {
+#[derive(Clone, Copy)]
+struct Text {
     bytes: [u8; 100],
     length: usize,
 }
 
-impl Line {
-    fn text(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.length]).unwrap_or("")
+impl Text {
+    const EMPTY: Text = Text { bytes: [0; 100], length: 0 };
+
+    fn new(s: &str) -> Text {
+        let mut t = Self::EMPTY;
+        t.length = s.len().min(t.bytes.len());
+        t.bytes[..t.length].copy_from_slice(&s.as_bytes()[..t.length]);
+        t
+    }
+
+    fn as_str(&self) -> &str {
+        from_utf8(&self.bytes[..self.length]).unwrap_or("")
     }
 
     fn is_number(&self) -> bool {
         self.length > 0 && self.bytes[..self.length].iter().all(u8::is_ascii_digit)
     }
-}
 
-/// Read a line, or `None` at the end of the input. Keys that mean nothing are ignored.
-fn read_line() -> Option<Line> {
-    let mut line = Line { bytes: [0; 100], length: 0 };
-    if INPUT_ENDED.load(Relaxed) {
-        return None;
-    }
-    loop {
-        let Some(key) = read_key() else { continue };
+    /// Change the line that the user types, and what is on the screen. Returns whether it is
+    /// complete. Keys that mean nothing are ignored.
+    fn edit(&mut self, key: u8) -> bool {
         match key {
-            CTRL_D => return None,
-            CTRL_C => {
-                println!();
-                line.length = 0;
-                return Some(line);
-            }
             b'\r' => {
                 println!();
-                return Some(line);
+                return true;
             }
-            BACKSPACE | DELETE if line.length > 0 => {
-                line.length -= 1;
+            BACKSPACE | DELETE if self.length > 0 => {
+                self.length -= 1;
                 print!("\x08 \x08"); // back, overwrite, back
             }
-            b'0'..=b'9' if line.is_number() && line.length == MAX_DIGITS => {}
-            b' '..=b'~' if line.length < line.bytes.len() => {
-                line.bytes[line.length] = key;
-                line.length += 1;
+            b' '..=b'~' if self.length < self.bytes.len() => {
+                self.bytes[self.length] = key;
+                self.length += 1;
                 print!("{}", key as char);
             }
             _ => {}
         }
+        false
+    }
+
+    /// Up to 7 characters from here on, as an answer to a program.
+    fn part(&self, from: usize) -> u64 {
+        let rest = &self.bytes[from.min(self.length)..self.length];
+        let mut word = [0; 8];
+        let n = rest.len().min(7);
+        word[..n].copy_from_slice(&rest[..n]);
+        word[7] = n as u8;
+        u64::from_le_bytes(word) | if n == rest.len() { LAST_PART } else { 0 }
     }
 }
 
-fn list(files: &mut Files, path: &str) -> Result<(), FileError> {
-    files.list(path, |name, size| match size {
-        // macOS puts many files there that say things about others.
-        _ if name.starts_with('.') => {}
-        Some(size) => println!("{size:>10}  {name}"),
-        None => println!("            {name}/"),
-    })
+/// Keys that nobody has read yet.
+struct Typed {
+    keys: [u8; 256],
+    first: usize,
+    count: usize,
+    /// There was a Ctrl-D: nothing more will come.
+    has_ended: bool,
+}
+
+impl Typed {
+    fn add(&mut self, key: u8) {
+        if key == CTRL_D {
+            self.has_ended = true;
+        } else if self.count < self.keys.len() {
+            self.keys[(self.first + self.count) % self.keys.len()] = key;
+            self.count += 1;
+        }
+    }
+
+    fn take(&mut self) -> Option<u8> {
+        if self.count == 0 {
+            return None;
+        }
+        let key = self.keys[self.first];
+        self.first = (self.first + 1) % self.keys.len();
+        self.count -= 1;
+        Some(key)
+    }
+
+    fn is_at_end(&self) -> bool {
+        self.count == 0 && self.has_ended
+    }
+}
+
+// ------------------------------------------------------------------- Supplies
+
+/// Slots of ours that are empty.
+struct Spare {
+    list: [u64; MOST_SPARE],
+    count: usize,
+}
+
+impl Spare {
+    fn take(&mut self) -> Option<u64> {
+        self.count = self.count.checked_sub(1)?;
+        Some(self.list[self.count])
+    }
+
+    fn put_back(&mut self, slot: u64) {
+        self.list[self.count] = slot;
+        self.count += 1;
+    }
+}
+
+/// The memory that no program has: pieces in the order of their addresses. No two of them
+/// touch, as we join those.
+struct FreeMemory {
+    pieces: [Memory; MOST_PIECES],
+    count: usize,
+}
+
+impl FreeMemory {
+    fn take(&mut self, pages: usize, spare: &mut Spare) -> Option<Memory> {
+        let i = self.pieces[..self.count].iter().position(|p| p.pages >= pages && pages > 0)?;
+        let piece = self.pieces[i];
+        if piece.pages == pages {
+            self.pieces.copy_within(i + 1..self.count, i);
+            self.count -= 1;
+            return Some(piece);
+        }
+        let slot = spare.take()?;
+        let (taken, rest) = piece.split(pages, slot).expect("memory that we cannot divide");
+        self.pieces[i] = rest;
+        Some(taken)
+    }
+
+    fn put_back(&mut self, memory: Memory, spare: &mut Spare) {
+        let i = self.pieces[..self.count].iter().position(|p| p.first > memory.first)
+            .unwrap_or(self.count);
+        assert!(self.count < MOST_PIECES, "too many pieces of memory");
+        self.pieces.copy_within(i..self.count, i + 1);
+        self.pieces[i] = memory;
+        self.count += 1;
+        // Join it with the next one, and with the one before.
+        for i in [i + 1, i] {
+            if i > 0 && i < self.count {
+                let (a, b) = (self.pieces[i - 1], self.pieces[i]);
+                if a.first + a.pages == b.first {
+                    self.pieces[i - 1] = a.merge(b).expect("memory that we cannot join");
+                    self.pieces.copy_within(i + 1..self.count, i);
+                    self.count -= 1;
+                    spare.put_back(b.slot);
+                }
+            }
+        }
+    }
+
+    fn pages(&self) -> usize {
+        self.pieces[..self.count].iter().map(|p| p.pages).sum()
+    }
+}
+
+// ------------------------------------------------------------------- Programs
+
+/// What one of our threads does.
+enum Job {
+    Nothing,
+    Program(Program),
+    /// It helps the program on this thread.
+    Helper { of: usize },
+}
+
+struct Program {
+    name: Text,
+    arguments: Text,
+    memory: Memory,
+    loaded: Loaded,
+    /// Where helpers begin.
+    entry: u64,
+    wants: Want,
+    /// If it wants something: our slot with the capability to answer.
+    reply: u64,
+    /// The line that it is reading, and how much of it the program has.
+    line: Text,
+    line_is_complete: bool,
+    sent: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    Nothing,
+    Line,
+    Key,
+    /// That this helper ends.
+    End(usize),
+}
+
+struct Shell {
+    threads: Threads,
+    jobs: [Job; MOST_THREADS],
+    spare: Spare,
+    free: FreeMemory,
+    /// What programs have borrowed: who, and what.
+    borrowed: [Option<(usize, Memory)>; MOST_PIECES],
+    typed: Typed,
+    /// The program that gets the keys. If there is none, then we do.
+    front: Option<usize>,
+    /// Where the next capability that comes with a message goes.
+    incoming: u64,
+    files: Option<Files>,
+    /// How many programs can have files.
+    file_clients: usize,
+}
+
+impl Shell {
+    /// Our slots for thread `t`: which of them.
+    fn slot(t: usize, which: u64) -> u64 {
+        FIRST + t as u64 * FOR_EACH + which
+    }
+    const ITS_SLOTS: u64 = 0;
+    const ITS_ENDPOINT: u64 = 1;
+    const ITS_PIECES: u64 = 2; // and 8 more
+
+    fn thread(&self, t: usize) -> Thread {
+        self.threads.get(t)
+    }
+
+    /// Give a thread its slots, and the last words.
+    fn equip(&self, t: usize) -> Result<(), Error> {
+        let thread = self.thread(t);
+        thread.equip(Slots { slot: Self::slot(t, Self::ITS_SLOTS), count: ALL_SLOTS as usize })?;
+        // Whatever ends, we look at all threads. So this badge does not matter.
+        thread.give(Gift { slot: EVENTS.0, rights: SEND }, LAST_WORDS)
+    }
+
+    /// Start a program from this file.
+    fn run(&mut self, path: &str, arguments: &str, in_front: bool) -> Result<(), FileError> {
+        let Some(t) = (0..self.threads.count).find(|t| matches!(self.jobs[*t], Job::Nothing)) else {
+            println!("there are too many programs already");
+            return Ok(());
+        };
+        let files = self.files.as_mut().ok_or(FileError::NoServer)?;
+        let size = files.size(path)?.ok_or(FileError::WrongKind)?;
+        let Some(file) = self.free.take(size.div_ceil(PAGE_SIZE), &mut self.spare) else {
+            println!("this cannot be a program");
+            return Ok(());
+        };
+        let result = {
+            let mut view = file.write(file.good_place(IMAGE_AT)).unwrap();
+            match files.read(path, 0, &mut view[..size]) {
+                Ok(n) if n == size => self.start(t, path, arguments, &view[..size], in_front),
+                Ok(_) => Err(FileError::Disk),
+                Err(e) => Err(e),
+            }
+        };
+        self.free.put_back(file, &mut self.spare);
+        result.map(|_| ())
+    }
+
+    fn start(&mut self, t: usize, path: &str, arguments: &str, image: &[u8],
+        in_front: bool) -> Result<(), FileError> {
+        let Some(pages) = user::pages_for(image) else {
+            println!("this is not a program");
+            return Ok(());
+        };
+        let Some(memory) = self.free.take(pages, &mut self.spare) else {
+            println!("there is not enough memory: it needs {} KB", pages * 4);
+            return Ok(());
+        };
+        let thread = self.thread(t);
+        self.equip(t).unwrap();
+        let badge = FROM_PROGRAMS + t as u64;
+        let to_send = |slot| Gift { slot, rights: SEND };
+        thread.give_with_badge(to_send(CONSOLE), badge, 0).unwrap();
+        thread.give_with_badge(to_send(CLOCK), badge, 1).unwrap();
+        let everything = SEND | RECEIVE | GRANT;
+        thread.give(Gift { slot: Self::slot(t, Self::ITS_ENDPOINT), rights: everything }, 2).unwrap();
+        if t + 1 < self.file_clients {
+            thread.give_with_badge(to_send(FILE_SERVER.0), t as u64 + 2, 3).unwrap();
+            // With the demo, there is no network.
+            let _ = thread.give_with_badge(to_send(NETWORK.0), t as u64 + 2, 6);
+        }
+        thread.give_with_badge(to_send(EVENTS.0), badge, 4).unwrap();
+        let pieces: [u64; 9] = core::array::from_fn(|i| Self::slot(t, Self::ITS_PIECES + i as u64));
+        // It may print something at once.
+        if in_front {
+            self.set_front(Some(t));
+        }
+        match thread.load(image, memory, &pieces, LOADING_AT, 0, 1) {
+            Ok(loaded) => {
+                let name = Text::new(path.rsplit('/').next().unwrap_or(path));
+                self.jobs[t] = Job::Program(Program {
+                    name, arguments: Text::new(arguments), memory, loaded, entry: 0,
+                    wants: Want::Nothing, reply: 0, line: Text::EMPTY, line_is_complete: false,
+                    sent: 0,
+                });
+                Ok(())
+            }
+            // `pages_for` has checked everything that can go wrong.
+            Err(e) => panic!("cannot load a program: {e:?}"),
+        }
+    }
+
+    /// Take everything back from the program on thread `t`, and from its helpers.
+    fn clean_up(&mut self, t: usize) {
+        for h in 0..self.threads.count {
+            if matches!(self.jobs[h], Job::Helper { of } if of == t) {
+                self.end_helper(h);
+            }
+        }
+        let Job::Program(p) = core::mem::replace(&mut self.jobs[t], Job::Nothing) else { return };
+        let thread = self.thread(t);
+        thread.stop().unwrap();
+        if p.wants != Want::Nothing {
+            let _ = give_up(p.reply);
+            self.spare.put_back(p.reply);
+        }
+        for place in 0..self.borrowed.len() {
+            if let Some((_, memory)) = self.borrowed[place].filter(|(who, _)| *who == t) {
+                memory.take_back(true).unwrap();
+                self.free.put_back(memory, &mut self.spare);
+                self.borrowed[place] = None;
+            }
+        }
+        for slot in user::SLOTS..ALL_SLOTS {
+            let _ = thread.drop_slot(slot);
+        }
+        let memory = thread.clean_up(p.loaded).unwrap();
+        assert!(memory.pages == p.memory.pages);
+        self.free.put_back(memory, &mut self.spare);
+        // Its connections end too. (This fails if there is no network server.)
+        let _ = NETWORK.send(user::network::FORGET << 56 | (t as u64 + 2));
+        // Nobody else may still send there, when the next program uses it.
+        revoke(Self::slot(t, Self::ITS_ENDPOINT)).unwrap();
+        if self.front == Some(t) {
+            self.set_front(None);
+        }
+    }
+
+    fn set_front(&mut self, front: Option<usize>) {
+        self.front = front;
+        share_lines_with(front.map_or(0, |t| FROM_PROGRAMS + t as u64));
+    }
+
+    fn end_helper(&mut self, h: usize) {
+        let thread = self.thread(h);
+        thread.stop().unwrap();
+        let _ = thread.drop_slot(LAST_WORDS);
+        thread.unequip().unwrap();
+        thread.go_back().unwrap();
+        self.jobs[h] = Job::Nothing;
+    }
+
+    /// Some thread has ended, or several. The news does not say which.
+    fn look_for_ends(&mut self) {
+        for t in 0..self.threads.count {
+            match self.jobs[t] {
+                Job::Nothing => {}
+                _ if !self.thread(t).has_ended() => {}
+                Job::Helper { of } => {
+                    self.end_helper(t);
+                    if let Job::Program(p) = &self.jobs[of] {
+                        if p.wants == Want::End(t) {
+                            self.answer(of, 0, None);
+                        }
+                    }
+                }
+                Job::Program(ref p) => {
+                    if self.front != Some(t) {
+                        println!("[{t}] {} has ended", p.name.as_str());
+                    }
+                    self.clean_up(t);
+                }
+            }
+        }
+    }
+
+    // --------------------------------------------- What programs ask for
+
+    /// Answer the program on thread `t`, which waits for that.
+    fn answer(&mut self, t: usize, value: u64, gift: Option<Gift>) {
+        if let Job::Program(p) = &mut self.jobs[t] {
+            let reply = Sender(p.reply);
+            // If it does not wait, contrary to what it should, then that is its problem.
+            let _ = match gift {
+                Some(gift) => reply.try_send_with(value, gift),
+                None => reply.try_send(value),
+            };
+            let _ = give_up(p.reply);
+            self.spare.put_back(p.reply);
+            p.wants = Want::Nothing;
+        }
+    }
+
+    fn request(&mut self, t: usize, message: Message) {
+        // The capability to answer is in the slot for incoming ones. It stays there until we
+        // answer, so the next one needs another slot.
+        let (kind, value) = (message.value >> 56, message.value & 0xff_ffff_ffff_ffff);
+        let is_new = matches!(&self.jobs[t], Job::Program(p) if p.wants == Want::Nothing);
+        if !message.gift || !is_new {
+            return;
+        }
+        let Some(next) = self.spare.take() else { return };
+        let Job::Program(p) = &mut self.jobs[t] else { return };
+        p.reply = core::mem::replace(&mut self.incoming, next);
+        p.wants = Want::Line; // or anything else: we wait for nothing only without a reply
+        match kind {
+            LINE => self.serve_keys(),
+            KEY => {
+                p.wants = Want::Key;
+                self.serve_keys();
+            }
+            ARGUMENTS => {
+                let part = p.arguments.part(value as usize);
+                self.answer(t, part, None);
+            }
+            ENTRY => {
+                p.entry = value;
+                self.answer(t, 0, None);
+            }
+            MEMORY => self.lend_memory(t, value as usize),
+            HELPER => {
+                let entry = p.entry;
+                let answer = self.start_helper(t, entry, value).map_or(FAILED, |h| h as u64);
+                self.answer(t, answer, None);
+            }
+            WAIT => {
+                let h = value as usize;
+                match self.jobs.get(h) {
+                    Some(Job::Helper { of }) if *of == t => {
+                        if let Job::Program(p) = &mut self.jobs[t] {
+                            p.wants = Want::End(h);
+                        }
+                    }
+                    // It has ended already.
+                    _ => self.answer(t, 0, None),
+                }
+            }
+            _ => self.answer(t, FAILED, None),
+        }
+    }
+
+    fn lend_memory(&mut self, t: usize, pages: usize) {
+        let place = self.borrowed.iter().position(|b| b.is_none());
+        let memory = place.and_then(|_| self.free.take(pages, &mut self.spare));
+        let (Some(place), Some(memory)) = (place, memory) else {
+            return self.answer(t, FAILED, None);
+        };
+        // Nobody may see what others have left there.
+        memory.write(memory.good_place(IMAGE_AT)).unwrap().fill(0);
+        self.borrowed[place] = Some((t, memory));
+        self.answer(t, memory.first as u64, Some(memory.lend_to_write()));
+    }
+
+    fn start_helper(&mut self, t: usize, entry: u64, argument: u64) -> Option<usize> {
+        // From the end, as only the first threads can have files.
+        let h = (0..self.threads.count).rev().find(|h| matches!(self.jobs[*h], Job::Nothing))?;
+        let helper = self.thread(h);
+        helper.join(self.thread(t)).ok()?;
+        self.equip(h).unwrap();
+        helper.start(entry, argument, 1).unwrap();
+        self.jobs[h] = Job::Helper { of: t };
+        Some(h)
+    }
+
+    // -------------------------------------------------------------- Keys
+
+    /// If the program in front waits for keys, and there are some, give them to it.
+    fn serve_keys(&mut self) {
+        let Some(t) = self.front else { return };
+        loop {
+            let Job::Program(p) = &mut self.jobs[t] else { return };
+            let answer = match p.wants {
+                Want::Key => match self.typed.take() {
+                    Some(key) => key as u64,
+                    None if self.typed.is_at_end() => END_OF_INPUT,
+                    None => return,
+                },
+                Want::Line if p.line_is_complete => {
+                    let part = p.line.part(p.sent);
+                    p.sent += 7;
+                    if part & LAST_PART != 0 {
+                        (p.line, p.line_is_complete, p.sent) = (Text::EMPTY, false, 0);
+                    }
+                    part
+                }
+                Want::Line => match self.typed.take() {
+                    Some(key) => {
+                        p.line_is_complete = p.line.edit(key);
+                        continue;
+                    }
+                    None if self.typed.is_at_end() => END_OF_INPUT,
+                    None => return,
+                },
+                _ => return,
+            };
+            return self.answer(t, answer, None);
+        }
+    }
+
+    /// Wait until something happens, and deal with it.
+    fn next_event(&mut self) {
+        let Ok(message) = EVENTS.receive_into(Sender(self.incoming)) else { stop() };
+        match (message.badge, message.value as u8, self.front) {
+            (NEWS, _, _) => self.look_for_ends(),
+            (FROM_KEYBOARD, CTRL_C, Some(t)) => {
+                self.clean_up(t);
+                println!("\nstopped");
+            }
+            (FROM_KEYBOARD, CTRL_Z, Some(t)) => {
+                if let Job::Program(p) = &self.jobs[t] {
+                    println!("\n[{t}] {} continues in the background", p.name.as_str());
+                }
+                self.set_front(None);
+            }
+            (FROM_KEYBOARD, key, _) => {
+                self.typed.add(key);
+                self.serve_keys();
+            }
+            (badge, _, _) if badge >= FROM_PROGRAMS && badge < FROM_PROGRAMS + MOST_THREADS as u64 => {
+                self.request((badge - FROM_PROGRAMS) as usize, message);
+            }
+            _ => {}
+        }
+    }
+
+    /// Wait for a line for ourselves. `None` at the end of the input.
+    fn read_line(&mut self) -> Option<Text> {
+        let mut line = Text::EMPTY;
+        loop {
+            match self.typed.take() {
+                Some(CTRL_C) => {
+                    println!();
+                    return Some(Text::EMPTY);
+                }
+                // Numbers have to stay small enough.
+                Some(b'0'..=b'9') if line.is_number() && line.length == MAX_DIGITS => {}
+                Some(key) => {
+                    if line.edit(key) {
+                        return Some(line);
+                    }
+                }
+                None if self.typed.is_at_end() => return None,
+                None => self.next_event(),
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- Commands
+
+    fn command(&mut self, line: &str) -> Result<(), FileError> {
+        let (command, argument) = line.split_once(' ').unwrap_or((line, ""));
+        let argument = argument.trim();
+        match (command, argument) {
+            ("", _) => Ok(()),
+            ("help", _) => Ok(help()),
+            ("programs", _) => Ok(self.show_programs()),
+            ("stop", n) => Ok(match self.program(n) {
+                Some(t) => self.clean_up(t),
+                None => println!("there is no such program: see `programs`"),
+            }),
+            ("front", n) => {
+                match self.program(n) {
+                    Some(t) => {
+                        self.set_front(Some(t));
+                        self.serve_keys();
+                    }
+                    None => println!("there is no such program: see `programs`"),
+                }
+                Ok(())
+            }
+            ("list", path) => self.files()?.list(path, |name, size| match size {
+                // macOS puts many files there that say things about others.
+                _ if name.starts_with('.') => {}
+                Some(size) => println!("{size:>10}  {name}"),
+                None => println!("            {name}/"),
+            }),
+            ("show", path) if path != "" => show(self.files()?, path),
+            ("write", rest) if rest != "" => write(self.files()?, rest),
+            ("copy", rest) if rest != "" => copy(self.files()?, rest),
+            ("folder", path) if path != "" => self.files()?.make_folder(path),
+            ("remove", path) if path != "" => self.files()?.remove(path),
+            ("run", rest) if rest != "" => self.run_line(rest),
+            // Everything else may be the name of a program.
+            _ => match self.run_line(line) {
+                Err(FileError::NotFound) => {
+                    println!("I do not know this. Try `help`, or `list programs`");
+                    Ok(())
+                }
+                other => other,
+            },
+        }
+    }
+
+    /// `PROGRAM ARGUMENTS`, and perhaps `&` at the end, to go on while it runs.
+    fn run_line(&mut self, line: &str) -> Result<(), FileError> {
+        let (line, in_front) = match line.strip_suffix('&') {
+            Some(rest) => (rest.trim_end(), false),
+            None => (line, true),
+        };
+        let (name, arguments) = line.split_once(' ').unwrap_or((line, ""));
+        self.files()?;
+        // Without a folder, it is in the usual one.
+        if !name.contains('/') {
+            let mut path = Text::new("programs/");
+            let n = name.len().min(path.bytes.len() - path.length);
+            path.bytes[path.length..][..n].copy_from_slice(&name.as_bytes()[..n]);
+            path.length += n;
+            match self.run(path.as_str(), arguments, in_front) {
+                Err(FileError::NotFound) => {}
+                other => return other,
+            }
+        }
+        self.run(name, arguments, in_front)
+    }
+
+    fn files(&mut self) -> Result<&mut Files, FileError> {
+        if self.files.is_none() {
+            self.files = Some(Files::connect(FILE_SERVER, FILE_REPLY, FILE_BUFFER, FILE_BUFFER_AT)?);
+        }
+        self.files.as_mut().ok_or(FileError::NoServer)
+    }
+
+    /// The program with this number, or the only one there is.
+    fn program(&self, number: &str) -> Option<usize> {
+        let mut all = (0..self.threads.count).filter(|t| matches!(self.jobs[*t], Job::Program(_)));
+        if number != "" {
+            return all.find(|t| number.parse() == Ok(*t));
+        }
+        all.next().filter(|_| all.next().is_none())
+    }
+
+    fn show_programs(&self) {
+        for t in 0..self.threads.count {
+            if let Job::Program(p) = &self.jobs[t] {
+                let borrowed: usize = self.borrowed.iter().flatten().filter(|b| b.0 == t)
+                    .map(|b| b.1.pages).sum();
+                let helpers = self.jobs.iter().filter(|j| matches!(j, Job::Helper { of } if *of == t))
+                    .count();
+                println!("[{t}] {:<12} {:>8} KB {:>3} threads", p.name.as_str(),
+                    (p.memory.pages + borrowed) * 4, 1 + helpers);
+            }
+        }
+        println!("{} MB of memory are free", self.free.pages() / 256);
+    }
 }
 
 fn show(files: &mut Files, path: &str) -> Result<(), FileError> {
@@ -148,139 +748,83 @@ fn copy(files: &mut Files, argument: &str) -> Result<(), FileError> {
     }
 }
 
-fn remove(files: &mut Files, path: &str) -> Result<(), FileError> {
-    files.remove(path)
-}
-
-fn folder(files: &mut Files, path: &str) -> Result<(), FileError> {
-    files.make_folder(path)
-}
-
-/// Load a program, and wait until it ends.
-fn run(files: &mut Files, path: &str) -> Result<(), FileError> {
-    let Some(size) = files.size(path)? else { return Err(FileError::WrongKind) };
-    let pages = size.div_ceil(PAGE_SIZE);
-    if pages == 0 || pages > MEMORY.pages / 2 {
-        println!("this cannot be a program");
-        return Ok(());
-    }
-    let (image, rest) = MEMORY.split(pages, IMAGE).unwrap();
-    let thread = THREADS.get(0);
-    let mut loaded = None;
-    let mut result = Ok(());
-    {
-        let mut view = image.write(image.good_place(IMAGE_AT)).unwrap();
-        match files.read(path, 0, &mut view[..size]) {
-            Err(e) => result = Err(e),
-            Ok(n) if n < size || !is_program(&view[..size]) => println!("this is not a program"),
-            Ok(_) => {
-                thread.equip(THEIR_SLOTS).unwrap();
-                thread.give(Gift { slot: CONSOLE, rights: SEND }, 0).unwrap();
-                thread.give(Gift { slot: CLOCK, rights: SEND }, 1).unwrap();
-                let all = SEND | RECEIVE | GRANT;
-                thread.give(Gift { slot: THEIR_ENDPOINT, rights: all }, 2).unwrap();
-                thread.give(Gift { slot: THEIR_FILES, rights: SEND }, 3).unwrap();
-                thread.give(Gift { slot: KEYS.0, rights: SEND }, LAST_WORDS).unwrap();
-                match thread.load(&view[..size], rest, &EMPTY_SLOTS, LOADING_AT, 0, 1) {
-                    Ok(l) => loaded = Some(l),
-                    Err(e) => println!("cannot load it: {e:?}"),
-                }
-            }
-        }
-    }
-    if let Some(l) = loaded {
-        loop {
-            match read_key() {
-                None => break, // it has ended
-                Some(CTRL_C) => {
-                    thread.stop().unwrap();
-                    println!("\nstopped");
-                    break;
-                }
-                Some(CTRL_D) => INPUT_ENDED.store(true, Relaxed),
-                Some(_) => {} // it cannot read keys yet
-            }
-        }
-        thread.clean_up(l).unwrap();
-        // Nobody else may still send there, when the next program uses it.
-        user::revoke(THEIR_ENDPOINT).unwrap();
-    }
-    image.merge(rest).unwrap();
-    result
-}
-
-/// Does this look like something that `Thread::load` understands? All our programs start
-/// like that: see child.ld.
-fn is_program(image: &[u8]) -> bool {
-    let word = |i: usize| {
-        image.get(8 * i..8 * i + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
-    };
-    const START: u64 = 0x4000_0000;
-    let [entry, text, rodata, data, bottom, top, file] = [0, 1, 2, 3, 4, 5, 6].map(word);
-    let limit = START + (MEMORY.pages / 2 * PAGE_SIZE) as u64;
-    let page = PAGE_SIZE as u64;
-    START <= entry && entry < text && text <= rodata && rodata <= data && data < bottom
-        && bottom < top && top < limit && START <= file && file <= data
-        && [text, rodata, data, bottom, top].iter().all(|a| a % page == 0)
-        && image.len() as u64 <= data - START
-}
-
 fn help() {
-    println!("a number        shows its square");
-    println!("list [folder]   shows what is on the disk");
+    println!("NAME ...        runs this program. With & at the end, in the background");
+    println!("                Ctrl-C stops it, and Ctrl-Z puts it in the background");
+    println!("programs        shows which programs are running");
+    println!("front [NUMBER]  brings one of them to the front, so that it gets the keys");
+    println!("stop [NUMBER]   stops one of them");
+    println!("list [FOLDER]   shows what is on the disk: programs are in `programs`");
     println!("show FILE       shows a text");
-    println!("run FILE        runs a program. Ctrl-C stops it");
     println!("write FILE TEXT makes a file with this line");
     println!("copy FILE NEW   copies a file");
     println!("folder NAME     makes a folder");
     println!("remove FILE     deletes a file or an empty folder");
+    println!("a number        shows its square");
 }
 
 #[no_mangle]
-extern "C" fn main() -> ! {
-    // The busy program sends us a 0 when it is done, so that its output comes first.
-    while read_key() != Some(0) {}
+extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize, slots: usize,
+    our_slots: usize, _cores: usize, demo: u64) -> ! {
+    // In the hostile tests, there is nothing for us.
+    if threads == 0 {
+        EVENTS.wait_forever();
+    }
+    static mut SHELL: Shell = Shell {
+        threads: Threads { slot: THREADS, count: 0 },
+        jobs: [const { Job::Nothing }; MOST_THREADS],
+        spare: Spare { list: [0; MOST_SPARE], count: 0 },
+        free: FreeMemory { pieces: [Memory { slot: 0, pages: 0, first: 0 }; MOST_PIECES], count: 1 },
+        borrowed: [None; MOST_PIECES],
+        typed: Typed { keys: [0; 256], first: 0, count: 0, has_ended: false },
+        front: None, incoming: 0, files: None, file_clients: 0,
+    };
+    let shell = unsafe { &mut *(&raw mut SHELL) };
+    // Each thread needs slots, both of its own and of ours, and an endpoint.
+    let count = threads.min(MOST_THREADS).min((slots - 1) / ALL_SLOTS as usize).min(endpoints - 1)
+        .min((our_slots - FIRST as usize) / 2 / FOR_EACH as usize);
+    shell.threads.count = count;
+    shell.free.pieces[0] = Memory { slot: OUR_MEMORY, pages, first };
+    shell.file_clients = if demo != 0 { 7 } else { FILE_CLIENTS };
+    let mut supply = Slots { slot: SPARE_SLOTS, count: slots };
+    let mut endpoints = Endpoints { slot: ENDPOINTS, count: endpoints };
+    for t in 0..count {
+        supply.take(ALL_SLOTS as usize, Shell::slot(t, Shell::ITS_SLOTS)).unwrap();
+        endpoints.open(Shell::slot(t, Shell::ITS_ENDPOINT), 0).unwrap();
+    }
+    for slot in (Shell::slot(count, 0)..our_slots as u64).take(MOST_SPARE) {
+        shell.spare.put_back(slot);
+    }
+    shell.incoming = shell.spare.take().unwrap();
+
+    if demo != 0 {
+        // The busy program sends us a 0 when it is done, so that its output comes first.
+        while EVENTS.receive().unwrap().badge != FROM_BUSY {}
+    } else {
+        println!("Welcome! `help` shows what you can do.");
+    }
     println!("Type a number and press Enter to get its square, or help. Ctrl-D ends.");
-    let mut files = None;
     loop {
+        while shell.front.is_some() {
+            shell.next_event();
+        }
         print!("> ");
-        let Some(line) = read_line() else { break };
-        let text = line.text().trim();
-        let (command, argument) = text.split_once(' ').unwrap_or((text, ""));
-        let argument = argument.trim();
+        let Some(line) = shell.read_line() else { break };
+        let text = line.as_str().trim();
         if line.is_number() {
-            let n = text.parse().unwrap_or(0);
-            match SQUARE.call(n, SQUARE_REPLY) {
+            match SQUARE.call(text.parse().unwrap_or(0), SQUARE_REPLY) {
                 Ok(square) => println!("its square is {square}"),
                 Err(e) => println!("the square server did not answer: {e:?}"),
             }
-            continue;
-        }
-        let what: fn(&mut Files, &str) -> Result<(), FileError> = match command {
-            "" => continue,
-            "list" => list,
-            "show" if argument != "" => show,
-            "run" if argument != "" => run,
-            "write" if argument != "" => write,
-            "copy" if argument != "" => copy,
-            "folder" if argument != "" => folder,
-            "remove" if argument != "" => remove,
-            _ => {
-                help();
-                continue;
-            }
-        };
-        if files.is_none() {
-            files = Files::connect(FILE_SERVER, FILE_REPLY, FILE_BUFFER, FILE_BUFFER_AT).ok();
-        }
-        let result = match &mut files {
-            Some(files) => what(files, argument),
-            None => Err(FileError::NoServer),
-        };
-        if let Err(e) = result {
+        } else if let Err(e) = shell.command(text) {
             println!("{e}");
         }
     }
+    // Programs in the background would go on, with nobody to stop them.
+    for t in 0..count {
+        shell.clean_up(t);
+    }
     println!("\ngoodbye");
+    let _ = POWER.acknowledge();
     exit()
 }

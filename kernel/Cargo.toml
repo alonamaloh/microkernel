@@ -9,7 +9,8 @@ vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false }
 
 [features]
 hostile = []  # see attack.sh
-bench = []    # see bench.sh
+demo = []     # see type.sh
+bench = ["demo"]  # see bench.sh
 scale = ["bench"]  # see scale.sh
 
 [package.metadata.verus]

@@ -7,6 +7,8 @@ edition = "2021"
 [dependencies]
 queue = { path = "../queue" }
 fat = { path = "../fat" }
+smoltcp = { version = "=0.12.0", default-features = false, features = [
+    "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4", "socket-dns"] }
 
 [profile.release]
 panic = "abort"

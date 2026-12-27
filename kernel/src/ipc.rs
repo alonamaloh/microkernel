@@ -491,6 +491,8 @@ pub open spec fn compatible(c: Cap, d: Cap) -> bool {
 /// Passing on `c`: what its holder keeps, and what the other thread gets. `None`
 /// if that is not possible (now).
 ///
+/// The badge on a copy is that of `c`, unless the owner of the endpoint wants another one.
+///
 /// Lending a page that is not live works like borrowing in Rust. While somebody
 /// can write, its owner has no access at all. While somebody can read, its owner
 /// can only read. The page must not be mapped in a way that this forbids.
@@ -498,9 +500,13 @@ pub open spec fn share(c: Cap, p: Pass) -> Option<(Option<Cap>, Cap)> {
     let copy = Cap { grant: p.grant, own: false, mapped: None, ..c };
     if !c.grant { None } else {
         match c.object {
-            Object::Endpoint(_) => if p.whole { None } else {
-                Some((Some(c),
-                    Cap { send: c.send && p.send, receive: c.receive && p.receive, ..copy }))
+            Object::Endpoint(_) => if p.whole || p.badge is Some && !may_choose_badge(c, p.badge.unwrap()) {
+                None
+            } else {
+                Some((Some(c), Cap {
+                    send: c.send && p.send, receive: c.receive && p.receive,
+                    badge: match p.badge { Some(b) => b, None => c.badge }, ..copy
+                }))
             },
             Object::Range { .. } => if p.whole { Some((None, c)) } else { None },
             Object::Memory { live, .. } => if p.whole {
@@ -515,6 +521,10 @@ pub open spec fn share(c: Cap, p: Pass) -> Option<(Option<Cap>, Cap)> {
         }
     }
 }
+
+/// Owners decide about badges. So servers can tell their clients apart, and no client can
+/// pretend to be another. (Nobody can have the badge that is for news.)
+pub open spec fn may_choose_badge(c: Cap, badge: u64) -> bool { c.own && badge != NEWS_BADGE }
 
 /// Can a thread with these capabilities pass that on now?
 pub open spec fn check_pass(caps: Seq<Option<Cap>>, pass: Option<Pass>) -> u64 {
@@ -912,7 +922,7 @@ pub open spec fn hand_over_spec(
 }
 
 pub open spec fn whole(slot: u64) -> Option<Pass> {
-    Some(Pass { slot, send: false, receive: false, grant: false, whole: true })
+    Some(Pass { slot, send: false, receive: false, grant: false, whole: true, badge: None })
 }
 
 /// Thread `t`, which is off, begins at `pc`. It keeps its slots and its memory.
@@ -1693,9 +1703,11 @@ proof fn lemma_rights(caps: Seq<Option<Cap>>, slot: u64)
 pub open spec fn full(c: Cap) -> Cap { Cap { mapped: None, ..if c.own { restored(c) } else { c } } }
 
 /// Can `c` come from passing on `d`? It has at most the same rights. Owning a
-/// page can be passed on, but only by moving it.
+/// page can be passed on, but only by moving it. The badge stays the same, except that the
+/// owner of an endpoint can choose it.
 pub open spec fn weaker(c: Cap, d: Cap) -> bool {
-    &&& c.object == d.object && c.badge == d.badge
+    &&& c.object == d.object
+    &&& c.badge == d.badge || d.object is Endpoint && may_choose_badge(d, c.badge)
     &&& c.send ==> d.send
     &&& c.receive ==> d.receive
     &&& c.grant ==> d.grant
@@ -5391,6 +5403,7 @@ impl Kernel {
                     (Some(t), Some(into)) => {
                         let pass = Pass {
                             slot, send: false, receive: false, grant: false, whole: true,
+                            badge: None,
                         };
                         self.hand_over(core, t, Some(pass), a, into)
                     }
@@ -6766,8 +6779,18 @@ fn do_share(c: Cap, p: Pass) -> (r: Option<(Option<Cap>, Cap)>)
     if !c.grant { return None; }
     let copy = Cap { grant: p.grant, own: false, mapped: None, ..c };
     match c.object {
-        Object::Endpoint(_) => if p.whole { None } else {
-            Some((Some(c), Cap { send: c.send && p.send, receive: c.receive && p.receive, ..copy }))
+        Object::Endpoint(_) => {
+            if p.whole { return None; }
+            let badge = match p.badge {
+                Some(b) => {
+                    if !c.own || b == NEWS_BADGE { return None; }
+                    b
+                }
+                None => c.badge,
+            };
+            Some((Some(c), Cap {
+                send: c.send && p.send, receive: c.receive && p.receive, badge, ..copy
+            }))
         },
         Object::Range { .. } => if p.whole { Some((None, c)) } else { None },
         Object::Memory { live, .. } => if p.whole {
@@ -7851,37 +7874,140 @@ proof fn lemma_lose_all(s: Abs, o: Object, order: Seq<(int, int)>)
                 #[trigger] after.caps[t][i] == s.caps[t][i]
                     || after.caps[t][i] is None && is_copy(s.caps, t, i, o)
         // An address space changes only if one of its threads had a copy mapped.
-        &&& forall|r: int| (forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots()
-                && s.spaces[t] == r && #[trigger] is_copy(s.caps, t, i, o) ==>
-                    s.caps[t][i].unwrap().mapped is None) ==>
-                #[trigger] after.maps[r] == s.maps[r]
+        &&& forall|r: int| nothing_mapped(s, r, o) ==> #[trigger] after.maps[r] == s.maps[r]
         &&& forall|t: int| 0 <= t < threads()
                 && !(o matches Object::Endpoint(e) && waits_on(s.states[t], e as int)) ==>
                 #[trigger] after.states[t] == s.states[t] && after.regs[t] == s.regs[t]
         &&& forall|f: int| 0 <= f < endpoints() && o != Object::Endpoint(f as usize) ==>
                 #[trigger] after.endpoints[f] == s.endpoints[f]
     }),
+{
+    lemma_only_lost(s, o, order);
+    reveal(only_lost);
+}
+
+/// What is different when some copies of `o` are gone, and what is not.
+#[verifier::opaque]
+spec fn only_lost(s: Abs, after: Abs, o: Object) -> bool {
+    &&& memory_lost(s, after, o)
+    &&& threads_lost(s, after, o)
+}
+
+spec fn memory_lost(s: Abs, after: Abs, o: Object) -> bool {
+    &&& after.maps.dom() =~= s.maps.dom()
+    &&& forall|r: int, p: int| #[trigger] after.maps[r].contains_key(p) ==>
+            s.maps[r].contains_key(p) && after.maps[r][p] == s.maps[r][p]
+    &&& forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() ==>
+            #[trigger] after.caps[t][i] == s.caps[t][i]
+                || after.caps[t][i] is None && is_copy(s.caps, t, i, o)
+    &&& forall|r: int| nothing_mapped(s, r, o) ==> #[trigger] after.maps[r] == s.maps[r]
+}
+
+spec fn threads_lost(s: Abs, after: Abs, o: Object) -> bool {
+    &&& after == (Abs {
+            caps: after.caps, maps: after.maps, states: after.states, regs: after.regs,
+            stopping: after.stopping, ready: after.ready, endpoints: after.endpoints, ..s
+        })
+    &&& forall|u: int| 0 <= u < threads() && #[trigger] after.stopping[u] ==> s.stopping[u]
+    &&& forall|t: int| 0 <= t < threads()
+            && !(o matches Object::Endpoint(e) && waits_on(s.states[t], e as int)) ==>
+            #[trigger] after.states[t] == s.states[t] && after.regs[t] == s.regs[t]
+    &&& forall|f: int| 0 <= f < endpoints() && o != Object::Endpoint(f as usize) ==>
+            #[trigger] after.endpoints[f] == s.endpoints[f]
+}
+
+proof fn lemma_only_lost(s: Abs, o: Object, order: Seq<(int, int)>)
+    requires s.inv(),
+    ensures
+        lose_all_spec(s, o, order).inv(),
+        only_lost(s, lose_all_spec(s, o, order), o),
     decreases order.len(),
 {
-    if order.len() > 0 {
+    if order.len() == 0 {
+        reveal(only_lost);
+    } else {
         let before = lose_all_spec(s, o, order.drop_last());
-        lemma_lose_all(s, o, order.drop_last());
+        lemma_only_lost(s, o, order.drop_last());
         let (t, i) = order.last();
-        if is_copy_at(before, t, i, o) {
-            assert(before.caps[t][i] == s.caps[t][i]);
-            assert(is_copy(s.caps, t, i, o));
-            assert(caps_ok(s.caps[t]) && caps_ok(before.caps[t]));
-            lemma_lose(before, t, i);
-            let after = lose_all_spec(s, o, order);
-            assert(after == lose_spec(before, t, i));
-            assert forall|u: int, j: int| 0 <= u < threads() && 0 <= j < slots() implies
-                #[trigger] after.caps[u][j] == s.caps[u][j]
-                    || after.caps[u][j] is None && is_copy(s.caps, u, j, o) by {
-                assert(before.caps[u][j] == s.caps[u][j]
-                    || before.caps[u][j] is None && is_copy(s.caps, u, j, o));
-            }
-        }
+        if is_copy_at(before, t, i, o) { lemma_lose_one_more(s, before, o, t, i); }
     }
+}
+
+proof fn lemma_lose_one_more(s: Abs, before: Abs, o: Object, t: int, i: int)
+    requires s.inv(), before.inv(), only_lost(s, before, o), is_copy_at(before, t, i, o),
+    ensures lose_spec(before, t, i).inv(), only_lost(s, lose_spec(before, t, i), o),
+{
+    reveal(only_lost);
+    assert(before.caps[t][i] == s.caps[t][i] && is_copy(s.caps, t, i, o));
+    assert(caps_ok(s.caps[t]) && caps_ok(before.caps[t]));
+    assert forall|u: int| 0 <= u < threads() implies
+        (#[trigger] before.caps[u]).len() == slots() by { assert(caps_ok(before.caps[u])); }
+    lemma_lose(before, t, i);
+    let after = lose_spec(before, t, i);
+    lemma_lose_memory(s, before, after, o, t, i);
+    lemma_lose_threads(s, before, after, o, t, i);
+}
+
+proof fn lemma_lose_threads(s: Abs, before: Abs, after: Abs, o: Object, t: int, i: int)
+    requires
+        0 <= t < threads(), 0 <= i < slots(), is_copy(s.caps, t, i, o), threads_lost(s, before, o),
+        before.caps[t][i] == s.caps[t][i],
+        after == (Abs {
+            caps: after.caps, maps: after.maps, states: after.states, regs: after.regs,
+            stopping: after.stopping, ready: after.ready, endpoints: after.endpoints, ..before
+        }),
+        forall|u: int| 0 <= u < threads() && #[trigger] after.stopping[u] ==> before.stopping[u],
+        forall|u: int| 0 <= u < threads() && !(u == t && is_wait_with(before, t, i)) ==>
+            #[trigger] after.states[u] == before.states[u] && after.regs[u] == before.regs[u],
+        forall|f: int| 0 <= f < endpoints()
+            && s.caps[t][i].unwrap().object != Object::Endpoint(f as usize) ==>
+                #[trigger] after.endpoints[f] == before.endpoints[f],
+    ensures threads_lost(s, after, o),
+{
+    assert forall|u: int| 0 <= u < threads()
+        && !(o matches Object::Endpoint(e) && waits_on(s.states[u], e as int)) implies
+        #[trigger] after.states[u] == s.states[u] && after.regs[u] == s.regs[u] by {
+        assert(before.states[u] == s.states[u] && before.regs[u] == s.regs[u]);
+    }
+    assert forall|f: int| 0 <= f < endpoints() && o != Object::Endpoint(f as usize) implies
+        #[trigger] after.endpoints[f] == s.endpoints[f] by {
+        assert(before.endpoints[f] == s.endpoints[f]);
+    }
+}
+
+proof fn lemma_lose_memory(s: Abs, before: Abs, after: Abs, o: Object, t: int, i: int)
+    requires
+        0 <= t < threads(), 0 <= i < slots(), is_copy(s.caps, t, i, o), before.spaces == s.spaces,
+        before.caps[t][i] == s.caps[t][i], after.caps == with_cap(before.caps, t, i, None),
+        before.caps.len() == threads(),
+        forall|u: int| 0 <= u < threads() ==> (#[trigger] before.caps[u]).len() == slots(),
+        memory_lost(s, before, o), after.maps.dom() =~= before.maps.dom(),
+        forall|r: int, p: int| #[trigger] after.maps[r].contains_key(p) ==>
+            before.maps[r].contains_key(p) && after.maps[r][p] == before.maps[r][p],
+        forall|r: int| (r != s.spaces[t] || s.caps[t][i].unwrap().mapped is None) ==>
+            #[trigger] after.maps[r] == before.maps[r],
+    ensures memory_lost(s, after, o),
+{
+    assert forall|u: int, j: int| 0 <= u < threads() && 0 <= j < slots() implies
+        #[trigger] after.caps[u][j] == s.caps[u][j]
+            || after.caps[u][j] is None && is_copy(s.caps, u, j, o) by {
+        assert(before.caps[u][j] == s.caps[u][j]
+            || before.caps[u][j] is None && is_copy(s.caps, u, j, o));
+    }
+    assert forall|r: int, p: int| #[trigger] after.maps[r].contains_key(p) implies
+        s.maps[r].contains_key(p) && after.maps[r][p] == s.maps[r][p] by {
+        assert(before.maps[r].contains_key(p));
+    }
+    assert forall|r: int| nothing_mapped(s, r, o) implies #[trigger] after.maps[r] == s.maps[r] by {
+        assert(before.maps[r] == s.maps[r]);
+    }
+}
+
+/// Has nobody in address space `r` a copy of this mapped?
+pub open spec fn nothing_mapped(s: Abs, r: int, o: Object) -> bool {
+    forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots()
+        && s.spaces[t] == r && #[trigger] is_copy(s.caps, t, i, o) ==>
+            s.caps[t][i].unwrap().mapped is None
 }
 
 /// When there are no copies left, nobody waits there.
@@ -9076,7 +9202,7 @@ pub fn walkthrough(spaces: Spaces, tables: Tables)
     let ghost caps = k@.caps;
     k.schedule(0);
     assert(k@.current[0] == Some(a) && k@.caps == caps);
-    let pass = Pass { slot: 0, send: true, receive: true, grant: false, whole: false };
+    let pass = Pass { slot: 0, send: true, receive: true, grant: false, whole: false, badge: None };
     assert(k@.states[b as int] == State::BlockedReceiving { endpoint: 2, into: Some(3) });
     assert(k@.caps[b as int][3] is None);
     assert(share(sender, pass) is Some);
