@@ -128,6 +128,8 @@ text. It needs random numbers and the date, and refuses to connect without them.
 Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `cores.rs`, `mmu.rs`, `iommu.rs`, `pci.rs`, `programs.rs`,
 `device_tree.rs`, `image.rs`, `log.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
 
+[UNPROVED.md](UNPROVED.md) is the complete list of what we rely on without proofs, and of what is left to do.
+
 ## User programs
 
 Nobody needs to trust the programs in `user/`. They are ordinary Rust, without

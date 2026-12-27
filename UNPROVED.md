@@ -1,0 +1,109 @@
+# What is not proved yet
+
+The goal of this project is a whole system without security holes, and a formal proof of that.
+This list says what is missing. Whoever adds something without a proof adds it here, with what
+could go wrong because of it. Whoever proves something removes it.
+
+Sizes are lines without blank lines and comments, counted on 2026-12-27.
+
+## The statement that we want in the end
+
+Proved parts do not make a proved system. We want theorems about all of it, in words that a user
+understands, such as:
+
+> A program can only read or change the files that the user has named after it, and those in its
+> own folder.
+
+- [ ] For files: from the shell, through the file server and the kernel, down to the disk
+- [ ] For the network: a program only connects to what the user has named
+- [ ] For secrets: what is sent with `https` can only be read by the computer with that name
+
+So far we have only pieces: the theorems about the kernel, and the rule in `handles/`.
+
+## 1. Promises that the kernel does not make
+
+- [ ] **Secrets.** We prove who can have memory in their address space. We do not prove that
+      nothing leaks in another way: through results of system calls, or through memory that
+      somebody passes on without clearing it. (The shell clears what it lends. The kernel does
+      not clear anything for programs.)
+- [ ] **Timing.** Programs can learn something by measuring how long things take. Processors do
+      not promise enough for a complete proof, but one can make this harder.
+- [ ] **Availability.** A busy program with high priority keeps all below it from running.
+
+## 2. What the theorems about the kernel rely on
+
+If something here is wrong, then they may not be true for the real machine.
+
+- [ ] **Our unverified code in the kernel**, about 1,900 lines:
+
+  | File | Lines | If it is wrong |
+  |---|---|---|
+  | `boot.s` | 230 | Registers of one program could reach another, or anything else |
+  | `machine.rs`, `cores.rs` | 419 | Old translations stay in use, or two cores are in the kernel at once |
+  | `mmu.rs`, `image.rs` | 252 | Programs start with the wrong memory |
+  | `iommu.rs`, `pci.rs` | 216 | A device reaches memory that it should not |
+  | `device_tree.rs`, `log.rs` | 172 | We misunderstand the machine, or a message gets lost |
+  | `main.rs` | 322 | What the verified part decides is not what happens |
+  | `programs.rs` | 299 | It is the policy: somebody gets too many rights at the start |
+
+- [ ] **Our description of the hardware**, in the verified files: what the MMU does with a table,
+      and what a core or a device can do between two system calls. At every boot, we compare the
+      first with the real MMU for many addresses.
+- [ ] **The Rust compiler**, and the linker. We prove things about the source, not about the
+      machine code.
+- [ ] **Verus and Z3.** Z3 has accepted something wrong before, so we use another version, and a
+      fresh solver for each function: see `tools/solver-bug`. We also try to prove wrong things,
+      to see that this fails.
+
+## 3. Programs
+
+The kernel keeps them apart, whatever they do. But each can damage what it has been trusted with.
+
+- [ ] **The shell** (797 lines): it decides what programs may use.
+- [ ] **The file server** (268) **and `fat/`** (700): they could lose or mix up files, or give a
+      program the wrong ones. Tested against macOS, and with simulated power failures.
+- [ ] **The disk driver** (222): it sees and writes everything on the disk. The disk itself
+      can only use memory that the driver lends to it.
+- [ ] **The library for all programs**, `user/src/lib.rs` (1,607). Some of it is `unsafe`.
+- [ ] **The network server** (673) **and smoltcp** (about 41,000): they could let a program connect
+      to somewhere else, or show it the data of another. With `https`, they can only cut
+      connections, not read or change them.
+- [ ] **Console, keyboard, clock and randomness servers** (295 together). They see what is typed and
+      printed, wake others up, tell the date, and pass on the seed.
+- [ ] **How servers use verified libraries.** `queue/`, `handles/` and `random/` are proved. That
+      others call them in the right way is not.
+
+### Encryption
+
+If something here is wrong, others could read or change what we send, or pretend to be somebody else.
+
+- [ ] **`tls/`** (273): it moves the bytes for rustls. Tested with OpenSSL, which is only a part of
+      the tests, not of the system.
+- [ ] **rustls** (about 36,000): the protocol
+- [ ] **webpki** (about 7,000): certificates
+- [ ] **ring** (about 16,000 lines of Rust, more in C, and 13,000 of assembly): the ciphers. Some of
+      its arithmetic comes from fiat-crypto, which is proved.
+
+Others have verified ciphers and parts of TLS: HACL\*, libcrux, s2n-bignum, miTLS, Bertie. We have not
+looked yet at what exactly they prove, and what could run here.
+
+Known gaps, whatever the proofs say: nothing against quantum computers, no check for withdrawn
+certificates, and no new randomness while the system runs.
+
+## 4. What always remains
+
+Nobody can prove these today, or ever. This part should stay short.
+
+- The processor, other hardware, and firmware. For now also QEMU and macOS.
+- That the ciphers are hard to break.
+- That the seed for random numbers is secret, and that the date is right.
+- That the certificate authorities are honest.
+- That our definitions and theorems say what we mean. They are there to be read.
+
+## In which order?
+
+1. A verified file server and file system, up to a first theorem about the whole system: for files
+2. The kernel's missing promises: secrets, then availability
+3. Prove or remove most of the unverified code in the kernel
+4. Ciphers, TLS and certificates
+5. The machine code
