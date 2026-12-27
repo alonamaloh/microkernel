@@ -1182,7 +1182,7 @@ proof fn lemma_keeps_joined<D: Device>(c: Volume<D>, b: Volume<D>, a: Volume<D>,
     }
 }
 
-proof fn lemma_quiet_joined<D: Device>(c: Volume<D>, b: Volume<D>, a: Volume<D>)
+pub proof fn lemma_quiet_joined<D: Device>(c: Volume<D>, b: Volume<D>, a: Volume<D>)
     requires c.quiet(b), b.quiet(a), !b.failed(),
     ensures c.quiet(a),
 {
@@ -1454,7 +1454,7 @@ proof fn lemma_entry_key_len(id: u64, n: Name)
 }
 
 /// If nobody notices anything, then that also is right on the way to other files.
-proof fn lemma_quiet_is_safe<D: Device>(new: Volume<D>, old: Volume<D>)
+pub proof fn lemma_quiet_is_safe<D: Device>(new: Volume<D>, old: Volume<D>)
     requires new.quiet(old), !old.failed(),
     ensures forall|f: Files| #[trigger] always_safe(new.history(), old.history().len() as int, old.files(), f),
 {
@@ -1463,7 +1463,7 @@ proof fn lemma_quiet_is_safe<D: Device>(new: Volume<D>, old: Volume<D>)
     }
 }
 
-proof fn lemma_nothing_happened<D: Device>(v: Volume<D>)
+pub proof fn lemma_nothing_happened<D: Device>(v: Volume<D>)
     requires v.ok(),
     ensures v.same(v), v.quiet(v),
 {
@@ -1473,7 +1473,7 @@ proof fn lemma_nothing_happened<D: Device>(v: Volume<D>)
 // --------------------------------------------------------- What a request does
 
 /// The last name in a path, and where the rest ends.
-fn split(path: &[u8]) -> (r: Option<(usize, usize)>)
+pub fn split(path: &[u8]) -> (r: Option<(usize, usize)>)
     ensures match r {
         None => names_of(path@).len() == 0,
         Some((b, c)) => b < c <= path@.len() && names_of(path@) == names_of(path@.take(b as int)).push(path@.subrange(b as int, c as int)),
@@ -1527,6 +1527,7 @@ pub enum Reply {
     NotFound,
     BadName,
     WrongKind,
+    NotAllowed,
 }
 
 impl Reply {
@@ -1539,6 +1540,7 @@ impl Reply {
             Reply::NotFound => Answer::NotFound,
             Reply::BadName => Answer::BadName,
             Reply::WrongKind => Answer::WrongKind,
+            Reply::NotAllowed => Answer::NotAllowed,
         }
     }
 }
@@ -1695,6 +1697,30 @@ impl<D: Device> Volume<D> {
             r?;
         }
         Ok(Reply::Done)
+    }
+
+    /// The same, but if that does not work, the new file is gone too.
+    pub fn finish_or_forget(&mut self, new: &NewFile, path: &[u8]) -> (r: Result<Reply, Problem>)
+        requires old(self).ok(), !old(self).failed(), old(self).has_new(*new),
+        ensures
+            final(self).did(*old(self), names_of(path@), Request::Write { data: new.data@ }, r),
+            final(self).keeps(*old(self), new.id),
+    {
+        let ghost v0 = *self;
+        let r = self.finish(new, path);
+        let ghost v1 = *self;
+        match r { Ok(Reply::Done) => return r, Err(Problem::Disk) => return r, _ => {} }
+        assert(v1.has_new(*new));
+        assert(self.files() == v0.files());
+        let r2 = self.clean(new.id);
+        proof {
+            let f = serve(v0.files(), names_of(path@), Request::Write { data: new.data@ }, true).0;
+            lemma_safe_weaker(self.history(), v1.history().len() as int, v0.files(), f);
+            lemma_safe_joined(self.history(), v1.history(), v0.history(), v0.files(), f);
+            lemma_keeps_joined(*self, v1, v0, new.id);
+        }
+        r2?;
+        r
     }
 
     pub fn make_folder(&mut self, path: &[u8]) -> (r: Result<Reply, Problem>)

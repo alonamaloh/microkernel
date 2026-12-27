@@ -28,6 +28,7 @@ pub mod node;
 pub mod store;
 pub mod tree;
 pub mod volume;
+pub mod server;
 
 verus! {
 
@@ -201,7 +202,7 @@ pub open spec fn serve_by(t: Tree, h: Handle, path: Seq<u8>, r: Request, has_roo
     let full = join(h.place(), path);
     // Nobody can take away what their own handle stands for.
     let is_itself = names_of(full) == top(h);
-    if !is_plain(path) || is_change(r) && !h.changes() || is_itself && (r is Remove || r is MakeFolder) {
+    if !is_plain(path) || full.len() > LONGEST || is_change(r) && !h.changes() || is_itself && (r is Remove || r is MakeFolder) {
         (t, Answer::NotAllowed)
     } else {
         serve(t, names_of(full), r, has_room)
@@ -283,6 +284,22 @@ pub proof fn theorem_apart(v: State, i: int, j: int, t: Tree, path: Seq<u8>, r: 
 }
 
 // -------------------------------------------------------------- 4. Proofs
+
+/// Seen from a handle, names are added to its own.
+pub proof fn lemma_joined_names(place: Seq<u8>, path: Seq<u8>)
+    ensures names_of(join(place, path)) == names_of(place) + names_of(path),
+{
+    if place.len() == 0 {
+        assert(names_of(place) =~= seq![]);
+        assert(names_of(place) + names_of(path) =~= names_of(path));
+    } else if path.len() == 0 {
+        assert(names_of(path) =~= seq![]);
+        assert(names_of(place) + names_of(path) =~= names_of(place));
+    } else {
+        lemma_names_after_slash(place, path);
+        assert(names_of(place) + names_before(path).push(last_name(path)) =~= (names_of(place) + names_before(path)).push(last_name(path)));
+    }
+}
 
 /// A path begins with the path of its handle.
 proof fn lemma_join(place: Seq<u8>, path: Seq<u8>)

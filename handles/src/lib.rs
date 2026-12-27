@@ -330,8 +330,9 @@ impl Table {
     pub fn resolve(&self, i: usize, path: &[u8]) -> (r: Option<Path>)
         requires inv(self@), i < SIZE, self@.handles[i as int].live(),
         ensures
-            r matches Some(p) ==> p.ok() && p@ == join(self@.handles[i as int].place(), path@)
+            r matches Some(p) ==> p.ok() && p@.len() <= LONGEST && p@ == join(self@.handles[i as int].place(), path@)
                 && within(self@.handles[i as int].place(), p@) && is_plain(p@),
+            r is None ==> !is_plain(path@) || join(self@.handles[i as int].place(), path@).len() > LONGEST,
     {
         let start = self.handles[i].path;
         proof {
@@ -339,6 +340,8 @@ impl Table {
             lemma_join(start@, path@);
         }
         assert(start.ok()) by { assert(self@.handles[i as int].has_good_path()); }
+        assert(join(start@, path@).len() == if start@.len() == 0 { path@.len() } else if path@.len() == 0 { start@.len() }
+            else { start@.len() + 1 + path@.len() });
         if !check_plain(path) || path.len() > LONGEST { return None; }
         let mut p = start;
         if path.len() == 0 { return Some(p); }
