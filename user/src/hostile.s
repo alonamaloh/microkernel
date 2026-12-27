@@ -169,7 +169,7 @@ write_constants:
     str  x1, [x0]
     b    failed
 overflow_stack:                 // the page below it must not be ours
-    mov  x1, #0x4800            // the whole stack, and half a page more
+    ldr  x1, =0x10800           // the whole stack (see user.ld), and half a page more
 1:  str  xzr, [sp, #-16]!
     subs x1, x1, #16
     b.ne 1b

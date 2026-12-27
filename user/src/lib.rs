@@ -213,7 +213,13 @@ impl Receiver {
 
     /// We have served the device behind this endpoint: it may interrupt again.
     pub fn acknowledge(self) -> Result<(), Error> {
-        system_call(Call { number: 6, slot: self.0, ..Default::default() }).map(|_| ())
+        self.acknowledge_until(0)
+    }
+
+    /// The same for the clock: it "interrupts" at this time.
+    pub fn acknowledge_until(self, time: u64) -> Result<(), Error> {
+        system_call(Call { number: 6, slot: self.0, message: time, ..Default::default() })
+            .map(|_| ())
     }
 
     /// Never continue. There is no way to exit yet.
@@ -388,6 +394,11 @@ impl Drop for Registers {
     fn drop(&mut self) {
         let _ = page_call(8, self.0.slot, 0, 0);
     }
+}
+
+/// Give up a capability that we do not own.
+pub fn give_up(slot: u64) -> Result<(), Error> {
+    page_call(9, slot, 0, 0)
 }
 
 /// These calls all use their registers in the same way.
@@ -1111,6 +1122,16 @@ pub mod file_request {
     /// spare one, its size, with 4, and its name.
     pub const LIST: u64 = 2;
 
+    /// Start a new file, which is not in any folder yet. Each client can have one.
+    pub const BEGIN: u64 = 3;
+    /// Add so many bytes to it. They are in the place of the path.
+    pub const APPEND: u64 = 4;
+    /// Give it this path. If there is such a file already, then the new one replaces it, at
+    /// once: even if the power goes off, one of them is there.
+    pub const COMMIT: u64 = 5;
+    pub const REMOVE: u64 = 6;
+    pub const MAKE_FOLDER: u64 = 7;
+
     /// Larger answers are errors: this and the numbers in `FileError`.
     pub const FAILED: u64 = 1 << 63;
     pub const PATH_AT: usize = 32;
@@ -1130,6 +1151,10 @@ pub enum FileError {
     BadRequest = 4,
     /// There is no file server, or no disk.
     NoServer = 5,
+    Full = 6,
+    BadName = 7,
+    /// This client may only read.
+    NotAllowed = 8,
 }
 
 impl fmt::Display for FileError {
@@ -1140,6 +1165,9 @@ impl fmt::Display for FileError {
             FileError::WrongKind => "this is not the right kind of file",
             FileError::BadRequest => "the file server does not understand this",
             FileError::NoServer => "there is no disk",
+            FileError::Full => "the disk is full",
+            FileError::BadName => "this name is not allowed",
+            FileError::NotAllowed => "you may only read files",
         })
     }
 }
@@ -1157,16 +1185,20 @@ impl Files {
     }
 
     fn ask(&mut self, what: u64, a: u64, b: u64, path: &str) -> Result<u64, FileError> {
-        use file_request::*;
-        if path.len() > LONGEST_PATH {
+        if path.len() > file_request::LONGEST_PATH {
             return Err(FileError::NotFound);
         }
+        self.ask_with(what, a, b, path.as_bytes())
+    }
+
+    fn ask_with(&mut self, what: u64, a: u64, b: u64, path: &[u8]) -> Result<u64, FileError> {
+        use file_request::*;
         {
             let mut view = self.buffer.write(self.place).map_err(|_| FileError::NoServer)?;
             for (i, word) in [what, a, b, path.len() as u64].into_iter().enumerate() {
                 view[8 * i..][..8].copy_from_slice(&word.to_le_bytes());
             }
-            view[PATH_AT..][..path.len()].copy_from_slice(path.as_bytes());
+            view[PATH_AT..][..path.len()].copy_from_slice(path);
         }
         match self.server.call_into(REQUEST, self.reply, self.buffer.slot) {
             Ok(m) if m.value < FAILED => Ok(m.value),
@@ -1174,6 +1206,9 @@ impl Files {
                 2 => FileError::NotFound,
                 3 => FileError::WrongKind,
                 4 => FileError::BadRequest,
+                6 => FileError::Full,
+                7 => FileError::BadName,
+                8 => FileError::NotAllowed,
                 _ => FileError::Disk,
             }),
             Err(_) => Err(FileError::NoServer),
@@ -1209,6 +1244,39 @@ impl Files {
         Ok(done)
     }
 
+    /// Start a new file. Then come any number of `append`, and at last `commit`: before that,
+    /// nobody sees anything of it.
+    pub fn begin(&mut self) -> Result<(), FileError> {
+        self.ask(file_request::BEGIN, 0, 0, "").map(|_| ())
+    }
+
+    pub fn append(&mut self, data: &[u8]) -> Result<(), FileError> {
+        for part in data.chunks(FILE_BUFFER_PAGES * PAGE_SIZE - file_request::PATH_AT) {
+            self.ask_with(file_request::APPEND, 0, 0, part)?;
+        }
+        Ok(())
+    }
+
+    /// Give the new file its name, in place of any older file.
+    pub fn commit(&mut self, path: &str) -> Result<(), FileError> {
+        self.ask(file_request::COMMIT, 0, 0, path).map(|_| ())
+    }
+
+    pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), FileError> {
+        self.begin()?;
+        self.append(data)?;
+        self.commit(path)
+    }
+
+    /// Delete a file or an empty folder.
+    pub fn remove(&mut self, path: &str) -> Result<(), FileError> {
+        self.ask(file_request::REMOVE, 0, 0, path).map(|_| ())
+    }
+
+    pub fn make_folder(&mut self, path: &str) -> Result<(), FileError> {
+        self.ask(file_request::MAKE_FOLDER, 0, 0, path).map(|_| ())
+    }
+
     /// Call `f` with everything in a directory: its name, and its size, or `None` if it is a
     /// directory too.
     pub fn list(&mut self, path: &str, mut f: impl FnMut(&str, Option<usize>)) -> Result<(), FileError> {
@@ -1231,5 +1299,34 @@ impl Files {
             }
             number += n;
         }
+    }
+}
+
+/// Time, through the clock server. All times are in nanoseconds.
+#[derive(Clone, Copy)]
+pub struct Clock {
+    pub server: Sender,
+    pub reply: Receiver,
+}
+
+/// What a client tells the clock server: this, or how long to wait.
+pub const CLOCK_NOW: u64 = 1 << 63;
+
+impl Clock {
+    /// How long the machine has been running.
+    pub fn now(self) -> Result<u64, Error> {
+        self.server.call(CLOCK_NOW, self.reply)
+    }
+
+    /// Wait for at least so long.
+    pub fn sleep(self, time: u64) -> Result<(), Error> {
+        self.server.call(time.min(CLOCK_NOW - 1), self.reply).map(|_| ())
+    }
+
+    /// Have the clock server signal this endpoint of ours after some time. So one can wait
+    /// for a message there, but not for ever: the news that comes instead has our badge.
+    pub fn alarm(self, endpoint: Receiver, time: u64) -> Result<(), Error> {
+        let gift = Gift { slot: endpoint.0, rights: SEND };
+        self.server.send_with(time.min(CLOCK_NOW - 1), gift)
     }
 }

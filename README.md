@@ -25,8 +25,10 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
     CORES=8 ./scale.sh      # measure how much several cores get done together
 
 After booting, there is a small shell. It squares numbers, and knows the commands `list`,
-`show` and `run`, for what is on the disk: try `run programs/hello`. The disk is made from
-the folder `disk/`, so you can put files there. Ctrl-D ends the session;
+`show`, `run`, `write`, `copy`, `folder` and `remove`, for what is on the disk: try
+`run programs/hello`. The disk is made from the folder `disk/`, so you can put files there.
+Changes are lost at the end, except with `KEEP=1 ./boot.sh`. (Then they last until something
+in that folder or our programs changes, as the disk is made anew.) Ctrl-D ends the session;
 Ctrl-A followed by X stops QEMU at any time.
 
 ## What is verified
@@ -85,7 +87,7 @@ Its theorems say that every item arrives, in order, and that neither side sleeps
 through a wake-up, if both use this library. If one side does not, the other may
 receive nonsense, but it never goes out of bounds.
 
-`fat/` reads disks with the FAT32 file system. It is tested, but not verified, and it need
+`fat/` reads and writes disks with the FAT32 file system. It is tested, but not verified, and it need
 not be trusted either: only the file server uses it, which is an ordinary program.
 
 Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `cores.rs`, `mmu.rs`, `iommu.rs`, `pci.rs`,
@@ -104,5 +106,9 @@ a badge of its own, up to `MAX_BADGE` in `console.rs`. Then use `./run.sh`.
 
 A program that others start is made in another way: add its name to `children` in
 `user/build.sh`. See `parent.rs` and `child.rs`.
+
+To put a program on the disk, add it to `programs` in `kernel/make-disk.sh` too. When the
+shell starts it, it can print, ask the clock server, read files, and has an endpoint of its
+own: see `sleeper.rs`.
 
 `trial/` is the first experiment with Verus, kept for reference.

@@ -302,24 +302,55 @@ pub fn set_up_interrupts() {
         asm!("msr icc_sre_el1, {on}", "isb", // use the registers below
              "msr icc_pmr_el1, {all}",       // accept every priority
              "msr icc_igrpen1_el1, {on}",
-             "msr cntkctl_el1, {clock}",     // user code may not touch the timer
-             "isb", on = in(reg) 1u64, all = in(reg) 0xffu64,
-             // The program that measures things may read it.
-             clock = in(reg) if cfg!(feature = "bench") { 3u64 } else { 0 });
+             "msr cntkctl_el1, xzr",         // user code may not touch the timer
+             "isb", on = in(reg) 1u64, all = in(reg) 0xffu64);
+    }
+}
+
+fn clock() -> u64 {
+    let now: u64;
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) now) };
+    now
+}
+
+/// This core has one timer, for two purposes: let it interrupt at the earlier time.
+fn set_timer() {
+    let core = this_core();
+    let next = core.slice_end.load(Ordering::Relaxed).min(core.alarm.load(Ordering::Relaxed));
+    unsafe {
+        asm!("msr cntv_cval_el0, {t}", "msr cntv_ctl_el0, {on}", "isb",
+             t = in(reg) next, on = in(reg) (next != u64::MAX) as u64);
     }
 }
 
 /// Interrupt this core one time slice from now.
 pub fn start_time_slice() {
-    unsafe {
-        asm!("mrs {t}, cntfrq_el0", "udiv {t}, {t}, {per_second}",
-             "msr cntv_tval_el0, {t}", "msr cntv_ctl_el0, {on}", "isb",
-             t = out(reg) _, per_second = in(reg) 1000 / TIME_SLICE_MS, on = in(reg) 1u64);
-    }
+    let per_second: u64;
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) per_second) };
+    let end = clock() + per_second / (1000 / TIME_SLICE_MS);
+    this_core().slice_end.store(end, Ordering::Relaxed);
+    set_timer();
 }
 
-pub fn stop_timer() {
-    unsafe { asm!("msr cntv_ctl_el0, xzr", "isb") };
+/// This core has no thread to interrupt.
+pub fn stop_time_slice() {
+    this_core().slice_end.store(u64::MAX, Ordering::Relaxed);
+    set_timer();
+}
+
+/// Tell the clock server at this time, once. An alarm that another core still has stays.
+pub fn set_alarm(at: u64) {
+    this_core().alarm.store(at, Ordering::Relaxed);
+    set_timer();
+}
+
+/// Only the clock server may read the clock: with a clock, programs could find out much
+/// about others. (The programs that measure things may too.)
+pub fn show_clock(show: bool) {
+    let show = show || cfg!(feature = "bench");
+    if this_core().shows_clock.swap(show, Ordering::Relaxed) != show {
+        unsafe { asm!("msr cntkctl_el1, {}", "isb", in(reg) if show { 3u64 } else { 0 }) };
+    }
 }
 
 /// Make another core enter the kernel, to look at who should run.
@@ -340,7 +371,10 @@ pub fn wait_for_interrupt() {
 }
 
 pub enum Interrupt {
+    /// The time slice is over.
     Timer,
+    /// It is the time that the clock server has chosen.
+    Alarm,
     Reschedule,
     /// From the device with this number.
     Device(u64),
@@ -354,8 +388,13 @@ pub fn acknowledge_interrupt() -> Interrupt {
     unsafe { asm!("mrs {}, icc_iar1_el1", "dsb sy", out(reg) id) };
     let interrupt = match id {
         1020.. => return Interrupt::None, // it went away before we looked
+        // Setting the timer again withdraws the current request.
+        TIMER if this_core().alarm.load(Ordering::Relaxed) <= clock() => {
+            set_alarm(u64::MAX);
+            Interrupt::Alarm
+        }
         TIMER => {
-            start_time_slice(); // also withdraws the current request
+            start_time_slice();
             Interrupt::Timer
         }
         RESCHEDULE => Interrupt::Reschedule,

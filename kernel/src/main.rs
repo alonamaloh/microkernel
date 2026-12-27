@@ -71,8 +71,13 @@ const TO_FILES: usize = 15;
 #[cfg(not(feature = "hostile"))]
 const FILES_TO_SHELL: usize = 16;
 
+/// The clock server hears from its clients here, and from the kernel's clock.
+const TO_CLOCK: usize = 17;
+#[cfg(not(feature = "hostile"))]
+const FOR_PROGRAMS: usize = 18;
+
 /// The others are spare.
-const USED_ENDPOINTS: usize = 17;
+const USED_ENDPOINTS: usize = 19;
 
 const DEVICES: &[usize] = &[KEYBOARD, DISK_INTERRUPT];
 /// Which interrupts these are, or 0 if there is no such device.
@@ -154,11 +159,18 @@ const fn spare_slots(first: usize, count: usize) -> Option<Cap> {
     let object = Object::Range { of: Kind::Slots, first, count };
     Some(Cap { object, grant: true, own: true, ..NOTHING })
 }
-/// The programs that are there at boot get the first slots. The last one, which can start
-/// others, may get many.
+/// The programs that are there at boot get the first slots. The one that can start very many
+/// others gets many, and so does the clock server.
 const fn used_slots(total_slots: usize) -> usize {
-    (PROGRAMS - 1) * PROGRAM_SLOTS
-        + if cfg!(feature = "hostile") { BOOT_SLOTS } else { total_slots / 4 }
+    if cfg!(feature = "hostile") {
+        PROGRAMS * PROGRAM_SLOTS
+    } else {
+        (PROGRAMS - 2) * PROGRAM_SLOTS + total_slots / 4 + clock_slots(total_slots)
+    }
+}
+/// The clock server needs one for everybody who sleeps.
+const fn clock_slots(total_slots: usize) -> usize {
+    total_slots / 32
 }
 
 struct Program {
@@ -174,11 +186,13 @@ struct Program {
 
 /// Every user program. Servers run ahead of their clients, so that they answer
 /// at once. The busy program gets whatever time is left.
-const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 11 };
+const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 12 };
+/// It is the last one.
+const CLOCK_SPACE: usize = if cfg!(feature = "hostile") { usize::MAX } else { PROGRAMS - 1 };
 /// The disk has an address space like a thread, but no program will ever run there. The
 /// other threads come behind.
 const DISK_SPACE: usize = PROGRAMS;
-/// How many slots the programs have that are there at boot, except for the last one.
+/// How many slots the programs have that are there at boot, except for two of them.
 const PROGRAM_SLOTS: usize = if cfg!(feature = "hostile") { BOOT_SLOTS } else { 2 * BOOT_SLOTS };
 /// How many pages some of them own, at the end of memory: the disk driver, its two buffers,
 /// the file server, and the shell, which needs them for the programs that it starts.
@@ -258,6 +272,17 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
                 spare_slots(used_slots(total_slots) + BOOT_SLOTS, BOOT_SLOTS),
                 #[cfg(not(feature = "hostile"))]
                 part(free, 4, false),
+                #[cfg(not(feature = "hostile"))]
+                None,
+                #[cfg(not(feature = "hostile"))]
+                None,
+                // These are for the programs that it starts too.
+                #[cfg(not(feature = "hostile"))]
+                Some(Cap { grant: true, ..send(TO_CLOCK, 1).unwrap() }),
+                #[cfg(not(feature = "hostile"))]
+                reply(FOR_PROGRAMS),
+                #[cfg(not(feature = "hostile"))]
+                Some(Cap { grant: true, ..send(TO_FILES, 2).unwrap() }),
             ]),
             slots: PROGRAM_SLOTS,
             priority: 2,
@@ -395,6 +420,15 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
             ]),
             slots: PROGRAM_SLOTS,
             priority: 1,
+        },
+        #[cfg(not(feature = "hostile"))]
+        Program { // clock server
+            image: image!("clock"),
+            serial_port: false,
+            disk: false,
+            caps: slots([receive(TO_CLOCK)]),
+            slots: clock_slots(total_slots),
+            priority: 3,
         },
         #[cfg(feature = "hostile")]
         Program { // borrows a page, and does not want to give it back
@@ -626,6 +660,7 @@ extern "C" fn handle_interrupt(ctx: &mut Context) {
 fn which_event() -> Event {
     match machine::acknowledge_interrupt() {
         machine::Interrupt::Timer => Event::TimeUp,
+        machine::Interrupt::Alarm => Event::Interrupt { endpoint: TO_CLOCK },
         machine::Interrupt::Device(number) => {
             let which = INTERRUPTS.iter().position(|n| n.load(Ordering::Relaxed) == number);
             Event::Interrupt { endpoint: DEVICES[which.expect("unknown device")] }
@@ -646,6 +681,7 @@ fn enter(ctx: &mut Context, mut event: Event) {
         // From here on, this core does not look at any program's page tables. So
         // they can be given back while it is still busy with something else.
         machine::set_low_tables(None);
+        let argument = ctx.x[1];
         let next = lock
             .enter(&machine::Hardware, core, ctx, event)
             .expect("event without a thread");
@@ -658,6 +694,9 @@ fn enter(ctx: &mut Context, mut event: Event) {
                 machine::allow_interrupt(number);
             }
         }
+        if next.rearm == Some(TO_CLOCK) {
+            machine::set_alarm(argument); // when the clock server wants to hear from us
+        }
         changed |= next.changed;
         if let Some(space) = next.space {
             this.running.store(space, Ordering::Relaxed);
@@ -669,19 +708,26 @@ fn enter(ctx: &mut Context, mut event: Event) {
             continue;
         }
         if let Some(space) = next.space {
+            machine::show_clock(space == CLOCK_SPACE);
             machine::set_low_tables(next.root.map(|root| mmu::ttbr0(space, root)));
             if changed {
                 machine::start_time_slice(); // whoever is next gets a full one
             }
             return;
         }
-        machine::stop_timer();
-        if next.finished {
+        machine::stop_time_slice();
+        // A thread can also wait for an alarm.
+        if next.finished && !is_alarm_set() {
             finish();
         }
         machine::wait_for_interrupt();
         event = which_event();
     }
+}
+
+fn is_alarm_set() -> bool {
+    (0..CORES.load(Ordering::Relaxed))
+        .any(|i| cores::core(i).alarm.load(Ordering::Relaxed) != u64::MAX)
 }
 
 struct Entries;

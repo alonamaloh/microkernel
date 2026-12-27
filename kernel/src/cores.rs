@@ -23,6 +23,12 @@ pub struct Core {
     pub entries: AtomicU64,
     /// The address space that it runs, or ran last.
     pub running: AtomicUsize,
+    /// When the time slice of its thread ends, and when the clock server wants to hear from
+    /// it: on the machine's clock, or `u64::MAX` for never.
+    pub slice_end: AtomicU64,
+    pub alarm: AtomicU64,
+    /// Can the program that it runs read the clock?
+    pub shows_clock: AtomicBool,
     is_up: AtomicBool,
 }
 const _: () = assert!(core::mem::size_of::<Core>() <= 4096);
@@ -68,6 +74,9 @@ fn set_up(index: usize, hardware_id: u64, kernel_tables: u64) {
         interrupts: AtomicU64::new(0),
         entries: AtomicU64::new(0),
         running: AtomicUsize::new(usize::MAX),
+        slice_end: AtomicU64::new(u64::MAX),
+        alarm: AtomicU64::new(u64::MAX),
+        shows_clock: AtomicBool::new(false),
         is_up: AtomicBool::new(false),
     };
     unsafe { ((machine::HIGH + address(index)) as *mut Core).write(core) };

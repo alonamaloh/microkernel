@@ -2,8 +2,9 @@
 #![no_std]
 #![no_main]
 
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use user::{exit, print, println, stop, FileError, Files, Gift, Memory, Receiver, Sender, Slots};
-use user::{Threads, LAST_WORDS, NEWS, PAGE_SIZE, SEND, SLOTS};
+use user::{Threads, GRANT, LAST_WORDS, NEWS, PAGE_SIZE, RECEIVE, SEND, SLOTS};
 
 // Our slots:
 const CONSOLE: u64 = 0;
@@ -19,6 +20,10 @@ const THEIR_SLOTS: Slots = Slots { slot: 7, count: SLOTS as usize };
 const MEMORY: Memory = Memory { slot: 8, pages: 0x2000, first: 0 };
 const FILE_BUFFER: u64 = 9;
 const IMAGE: u64 = 10;
+/// For the programs that we start too: the clock, an endpoint of their own, and files.
+const CLOCK: u64 = 11;
+const THEIR_ENDPOINT: u64 = 12;
+const THEIR_FILES: u64 = 13;
 const EMPTY_SLOTS: [u64; 9] = [16, 17, 18, 19, 20, 21, 22, 23, 24];
 
 // Where we map things, as page numbers.
@@ -32,6 +37,9 @@ const BACKSPACE: u8 = 8;
 const DELETE: u8 = 127; // what a Mac sends for backspace
 
 const MAX_DIGITS: usize = 9; // so that the square fits in 64 bits
+
+/// Was there a Ctrl-D while a program was running?
+static INPUT_ENDED: AtomicBool = AtomicBool::new(false);
 
 /// The next key, unless some news arrives.
 fn read_key() -> Option<u8> {
@@ -60,6 +68,9 @@ impl Line {
 /// Read a line, or `None` at the end of the input. Keys that mean nothing are ignored.
 fn read_line() -> Option<Line> {
     let mut line = Line { bytes: [0; 100], length: 0 };
+    if INPUT_ENDED.load(Relaxed) {
+        return None;
+    }
     loop {
         let Some(key) = read_key() else { continue };
         match key {
@@ -112,6 +123,39 @@ fn show(files: &mut Files, path: &str) -> Result<(), FileError> {
     }
 }
 
+/// `write FILE TEXT`
+fn write(files: &mut Files, argument: &str) -> Result<(), FileError> {
+    let (path, text) = argument.split_once(' ').unwrap_or((argument, ""));
+    files.begin()?;
+    files.append(text.trim().as_bytes())?;
+    files.append(b"\n")?;
+    files.commit(path)
+}
+
+/// `copy FROM TO`
+fn copy(files: &mut Files, argument: &str) -> Result<(), FileError> {
+    let Some((from, to)) = argument.split_once(' ') else { return Err(FileError::NotFound) };
+    let mut buffer = [0; 4 * PAGE_SIZE];
+    let mut at = 0;
+    files.begin()?;
+    loop {
+        let n = files.read(from, at, &mut buffer)?;
+        files.append(&buffer[..n])?;
+        at += n;
+        if n < buffer.len() {
+            return files.commit(to.trim());
+        }
+    }
+}
+
+fn remove(files: &mut Files, path: &str) -> Result<(), FileError> {
+    files.remove(path)
+}
+
+fn folder(files: &mut Files, path: &str) -> Result<(), FileError> {
+    files.make_folder(path)
+}
+
 /// Load a program, and wait until it ends.
 fn run(files: &mut Files, path: &str) -> Result<(), FileError> {
     let Some(size) = files.size(path)? else { return Err(FileError::WrongKind) };
@@ -132,6 +176,10 @@ fn run(files: &mut Files, path: &str) -> Result<(), FileError> {
             Ok(_) => {
                 thread.equip(THEIR_SLOTS).unwrap();
                 thread.give(Gift { slot: CONSOLE, rights: SEND }, 0).unwrap();
+                thread.give(Gift { slot: CLOCK, rights: SEND }, 1).unwrap();
+                let all = SEND | RECEIVE | GRANT;
+                thread.give(Gift { slot: THEIR_ENDPOINT, rights: all }, 2).unwrap();
+                thread.give(Gift { slot: THEIR_FILES, rights: SEND }, 3).unwrap();
                 thread.give(Gift { slot: KEYS.0, rights: SEND }, LAST_WORDS).unwrap();
                 match thread.load(&view[..size], rest, &EMPTY_SLOTS, LOADING_AT, 0, 1) {
                     Ok(l) => loaded = Some(l),
@@ -149,10 +197,13 @@ fn run(files: &mut Files, path: &str) -> Result<(), FileError> {
                     println!("\nstopped");
                     break;
                 }
+                Some(CTRL_D) => INPUT_ENDED.store(true, Relaxed),
                 Some(_) => {} // it cannot read keys yet
             }
         }
         thread.clean_up(l).unwrap();
+        // Nobody else may still send there, when the next program uses it.
+        user::revoke(THEIR_ENDPOINT).unwrap();
     }
     image.merge(rest).unwrap();
     result
@@ -179,6 +230,10 @@ fn help() {
     println!("list [folder]   shows what is on the disk");
     println!("show FILE       shows a text");
     println!("run FILE        runs a program. Ctrl-C stops it");
+    println!("write FILE TEXT makes a file with this line");
+    println!("copy FILE NEW   copies a file");
+    println!("folder NAME     makes a folder");
+    println!("remove FILE     deletes a file or an empty folder");
 }
 
 #[no_mangle]
@@ -206,6 +261,10 @@ extern "C" fn main() -> ! {
             "list" => list,
             "show" if argument != "" => show,
             "run" if argument != "" => run,
+            "write" if argument != "" => write,
+            "copy" if argument != "" => copy,
+            "folder" if argument != "" => folder,
+            "remove" if argument != "" => remove,
             _ => {
                 help();
                 continue;

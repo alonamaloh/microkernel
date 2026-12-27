@@ -16,7 +16,7 @@ make_image() { # from this folder, the program with this name
     else mv "target/images/$2.new" "target/images/$2"; fi
 }
 # Programs that others start go first: their parents include them.
-children="child sieve giant echo load hello primes"
+children="child sieve giant echo load hello primes sleeper"
 for name in $children; do
     RUSTFLAGS="-C link-arg=-Tchild.ld" \
         cargo build -q --release --bin "$name" --target-dir target/children

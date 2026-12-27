@@ -3,6 +3,7 @@
 #   ./boot.sh        on the Mac's own cores (hvf)
 #   ./boot.sh tcg    emulated: slower, better for debugging
 #   MEMORY=4G ./boot.sh  with another amount of memory
+#   KEEP=1 ./boot.sh     keep what programs write to the disk
 #   DISK=file ./boot.sh  with another disk image than the one from ../disk
 #   CORES=8 ./boot.sh    with another number of cores, normally 4
 # Optional further arguments: another kernel file, then extra QEMU options.
@@ -21,10 +22,11 @@ if [ "$kernel" = "$default" ] &&
     [ -n "$(find src kernel.ld Cargo.toml .cargo ../user/src ../user/user.ld ../queue/src -newer "$kernel" -type f)" ]; then
     echo "note: sources have changed since this kernel was built" >&2
 fi
-# A disk, behind an IOMMU. What is written to it is lost at the end.
+# A disk, behind an IOMMU. Normally, what is written to it is lost at the end.
 disk="${DISK:-target/disk.img}"
 [ -n "$DISK" ] || ./make-disk.sh || exit 1
+[ -n "$KEEP" ] && snapshot=off || snapshot=on
 exec qemu-system-aarch64 -machine virt,gic-version=3,iommu=smmuv3 -accel "$accel" -cpu "$cpu" \
     -smp "${CORES:-4}" -m "${MEMORY:-512M}" -nographic -kernel "$kernel" -nic none \
-    -drive if=none,id=disk,format=raw,file="$disk",snapshot=on \
+    -drive if=none,id=disk,format=raw,file="$disk",snapshot=$snapshot \
     -device virtio-blk-pci,drive=disk,disable-legacy=on,iommu_platform=on "$@"

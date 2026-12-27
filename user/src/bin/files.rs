@@ -1,12 +1,12 @@
-//! The file server: the only client of the disk driver. It reads files from a disk with the
-//! FAT32 file system for all other programs: see `Files` in the library.
+//! The file server: the only client of the disk driver. It reads and writes files on a disk
+//! with the FAT32 file system for all other programs: see `Files` in the library.
 //!
 //! Each client has a buffer, which belongs to us. We take it back before we look at a request.
 //! So no client can change it, or make it go away, while we use it.
 #![no_std]
 #![no_main]
 
-use fat::{Entry, Error, Sectors, Volume};
+use fat::{Entry, Error, NewFile, Sectors, Volume};
 use user::file_request::*;
 use user::{println, stop, Disk, FileError, Memory, Receiver, Sender, FILE_BUFFER_PAGES};
 
@@ -21,12 +21,22 @@ const CLIENT: Sender = Sender(7);
 /// `LAST_WORDS`.)
 const FIRST_BUFFER: u64 = 16;
 const MAX_CLIENTS: usize = 7;
+/// The client that may also change something, which is the shell. Others can only read.
+const WRITER: usize = 0;
 
 struct TheDisk(Disk);
 
 impl Sectors for TheDisk {
     fn read(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), Error> {
         if self.0.read(first, buffer) { Ok(()) } else { Err(Error::Disk) }
+    }
+
+    fn write(&mut self, first: u64, buffer: &[u8]) -> Result<(), Error> {
+        if self.0.write(first, buffer) { Ok(()) } else { Err(Error::Disk) }
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        if self.0.flush() { Ok(()) } else { Err(Error::Disk) }
     }
 }
 
@@ -43,7 +53,41 @@ fn number(e: Error) -> u64 {
         Error::Disk | Error::WrongFormat | Error::Damaged => FileError::Disk,
         Error::NotFound => FileError::NotFound,
         Error::WrongKind => FileError::WrongKind,
+        Error::Full => FileError::Full,
+        Error::BadName => FileError::BadName,
     } as u64
+}
+
+/// The same for requests that change something.
+fn change(volume: &mut Volume<TheDisk>, new: &mut Option<NewFile>, buffer: &[u8]) -> Result<u64, Error> {
+    const BAD: Result<u64, Error> = Ok(FAILED + FileError::BadRequest as u64);
+    let word = |i: usize| u64::from_le_bytes(buffer[8 * i..][..8].try_into().unwrap());
+    let Some(data) = buffer[PATH_AT..].get(..word(3) as usize) else { return BAD };
+    let path = core::str::from_utf8(data);
+    match (word(0), path, new.take()) {
+        (BEGIN, _, old) => {
+            *new = Some(volume.new_file());
+            old.map_or(Ok(()), |old| volume.abandon(old))
+        }
+        (APPEND, _, Some(mut file)) => {
+            let result = volume.append(&mut file, data);
+            *new = Some(file);
+            result
+        }
+        (COMMIT, Ok(path), Some(file)) => {
+            let result = volume.commit(file, path);
+            // If the disk has failed, then we do not know whether the file is in use. Better
+            // lose some space than a file.
+            if matches!(result, Err(e) if e != Error::Disk && e != Error::Damaged) {
+                volume.abandon(file)?;
+            }
+            result
+        }
+        (REMOVE, Ok(path), _) => volume.remove(path),
+        (MAKE_FOLDER, Ok(path), _) => volume.make_directory(path),
+        _ => return BAD,
+    }
+    .map(|_| 0)
 }
 
 /// Do what the request in this buffer says, and leave there what the client wants to know.
@@ -118,6 +162,7 @@ extern "C" fn main() -> ! {
         println!("there is no FAT32 file system on the disk");
     }
 
+    let mut new = None;
     let mut next = CLIENTS.receive_into(CLIENT);
     loop {
         let Ok(request) = next else { stop() };
@@ -131,7 +176,14 @@ extern "C" fn main() -> ! {
         let answer = {
             let mut view = ours.write(1000).unwrap();
             if request.value == REQUEST {
+                let changes = u64::from_le_bytes(view[..8].try_into().unwrap()) >= BEGIN;
                 match &mut volume {
+                    Ok(_) if changes && client != WRITER => FAILED + FileError::NotAllowed as u64,
+                    Ok(v) if changes => {
+                        // Whatever we remember of files may be wrong afterwards.
+                        last.iter_mut().for_each(|l| l.entry = None);
+                        change(v, &mut new, &view).unwrap_or_else(number)
+                    }
                     Ok(v) => handle(v, &mut last[client], &mut view).unwrap_or_else(number),
                     Err(e) => number(*e),
                 }
