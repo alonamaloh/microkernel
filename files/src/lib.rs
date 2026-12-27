@@ -29,6 +29,7 @@ pub mod store;
 pub mod tree;
 pub mod volume;
 pub mod server;
+pub mod whole;
 
 verus! {
 
@@ -336,7 +337,7 @@ proof fn lemma_names_after_slash(p: Seq<u8>, rest: Seq<u8>)
 }
 
 /// From bytes to names: what is within a path by its bytes is in the same folder.
-proof fn lemma_names_within(p: Seq<u8>, q: Seq<u8>)
+pub proof fn lemma_names_within(p: Seq<u8>, q: Seq<u8>)
     requires within(p, q),
     ensures is_in(names_of(p), names_of(q)),
 {
@@ -357,7 +358,20 @@ proof fn lemma_names_within(p: Seq<u8>, q: Seq<u8>)
     }
 }
 
-proof fn lemma_same_part(t: Tree, u: Tree, top: Place)
+/// Two disks with the same part have the same at every place there.
+pub proof fn lemma_part_at(t: Tree, u: Tree, top: Place, q: Place)
+    requires part(t, top) == part(u, top), is_in(top, q),
+    ensures same_at(t, u, q),
+{
+    assert(part(t, top).contains_key(q) == t.contains_key(q));
+    assert(part(u, top).contains_key(q) == u.contains_key(q));
+    if t.contains_key(q) {
+        assert(part(t, top)[q] == t[q]);
+        assert(part(u, top)[q] == u[q]);
+    }
+}
+
+pub proof fn lemma_same_part(t: Tree, u: Tree, top: Place)
     requires forall|p: Place| is_in(top, p) ==> #[trigger] same_at(t, u, p),
     ensures part(t, top) == part(u, top),
 {
@@ -370,7 +384,7 @@ proof fn lemma_same_part(t: Tree, u: Tree, top: Place)
     assert(part(t, top) =~= part(u, top));
 }
 
-proof fn lemma_serve_keeps_tree(t: Tree, p: Place, r: Request, has_room: bool)
+pub proof fn lemma_serve_keeps_tree(t: Tree, p: Place, r: Request, has_room: bool)
     requires is_tree(t),
     ensures
         is_tree(serve(t, p, r, has_room).0),
