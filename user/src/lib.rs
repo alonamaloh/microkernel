@@ -1237,9 +1237,10 @@ pub mod file_request {
     pub const LOOK: u64 = 0;
     /// From this offset, at most so many bytes. Answers with how many there were.
     pub const READ: u64 = 1;
-    /// What is in a directory, from this number on. Answers with how many of them are in the
-    /// buffer. For each, there is the kind, with 1 byte, the length of its name, with 2, a
-    /// spare one, its size, with 4, and its name.
+    /// What is in a directory: if the first number is 1, then after a certain name, which comes
+    /// right after the path. The second number is its length. Answers with how many of them are in
+    /// the buffer. For each, there is the kind, with 1 byte, the length of its name, with 2, a
+    /// spare one, its size, with 8, and its name.
     pub const LIST: u64 = 2;
 
     /// Start a new file, which is not in any folder yet. Each client can have one.
@@ -1355,10 +1356,15 @@ impl Files {
     }
 
     fn ask_with(&mut self, what: u64, a: u64, b: u64, path: &[u8]) -> Result<u64, FileError> {
+        self.ask_for(what, a, b, path.len(), path)
+    }
+
+    /// The path has this length, and more can come after it.
+    fn ask_for(&mut self, what: u64, a: u64, b: u64, length: usize, path: &[u8]) -> Result<u64, FileError> {
         use file_request::*;
         {
             let mut view = self.buffer.write(self.place).map_err(|_| FileError::NoServer)?;
-            for (i, word) in [what, a, b, path.len() as u64].into_iter().enumerate() {
+            for (i, word) in [what, a, b, length as u64].into_iter().enumerate() {
                 view[8 * i..][..8].copy_from_slice(&word.to_le_bytes());
             }
             view[PATH_AT..][..path.len()].copy_from_slice(path);
@@ -1435,24 +1441,30 @@ impl Files {
     /// Call `f` with everything in a directory: its name, and its size, or `None` if it is a
     /// directory too.
     pub fn list(&mut self, path: &str, mut f: impl FnMut(&str, Option<usize>)) -> Result<(), FileError> {
-        let mut number = 0;
+        // The path, and then the last name that we have seen.
+        let mut both = [0; 2 * file_request::LONGEST_PATH];
+        let length = path.len();
+        both.get_mut(..length).ok_or(FileError::NotFound)?.copy_from_slice(path.as_bytes());
+        let mut last = None;
         loop {
-            let n = self.ask(file_request::LIST, number, 0, path)?;
+            let end = length + last.unwrap_or(0);
+            let n = self.ask_for(file_request::LIST, last.is_some() as u64, last.unwrap_or(0) as u64, length, &both[..end])?;
             if n == 0 {
                 return Ok(());
             }
             let view = self.view()?;
             let mut rest = &view[..];
             for _ in 0..n {
-                let ([is_directory, length_low, length_high, _, a, b, c, d], after) =
-                    rest.split_first_chunk().ok_or(FileError::Disk)?;
-                let length = u16::from_le_bytes([*length_low, *length_high]) as usize;
-                let (name, after) = after.split_at_checked(length).ok_or(FileError::Disk)?;
-                let size = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+                let (head, after) = rest.split_first_chunk::<12>().ok_or(FileError::Disk)?;
+                let is_directory = &head[0];
+                let count = u16::from_le_bytes([head[1], head[2]]) as usize;
+                let (name, after) = after.split_at_checked(count).ok_or(FileError::Disk)?;
+                let size = u64::from_le_bytes(head[4..].try_into().unwrap()) as usize;
+                both.get_mut(length..length + count).ok_or(FileError::Disk)?.copy_from_slice(name);
+                last = Some(count);
                 f(core::str::from_utf8(name).unwrap_or("?"), (*is_directory == 0).then_some(size));
                 rest = after;
             }
-            number += n;
         }
     }
 }
@@ -1911,6 +1923,19 @@ pub mod session {
             let size = layout.size().max(layout.align()).max(16).checked_next_power_of_two()?;
             let list = size.trailing_zeros() as usize;
             (list < 48 && layout.align() <= PAGE_SIZE).then_some(list)
+        }
+
+        /// Use this memory too, which stays mapped at `place` for ever. Programs that are there at
+        /// boot can have a heap in this way, as they cannot borrow anything.
+        pub fn give(&self, memory: super::Memory, place: usize) -> Result<(), Error> {
+            let mut view = memory.write(memory.good_place(place))?;
+            let start = view.as_mut_ptr() as usize;
+            core::mem::forget(view);
+            self.with(|s| {
+                s.cut_rest();
+                (s.rest, s.end) = (start, start + memory.pages * PAGE_SIZE);
+            });
+            Ok(())
         }
 
         /// Have at least so many bytes that nobody has used yet.

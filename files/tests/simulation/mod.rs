@@ -1,6 +1,6 @@
 //! A disk in memory, whose power can fail.
 #![allow(dead_code)] // no test uses all of it
-use files::disk::{Device, BLOCK};
+use files::disk::{Device, Runs, BLOCK};
 use files::store::Problem;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -90,6 +90,14 @@ impl<T> Good<T> for Result<T, Problem> {
     #[track_caller]
     fn good(self) -> T {
         self.unwrap_or_else(|p| panic!("{}", match p { Problem::Disk => "disk", Problem::Full => "full", Problem::Format => "format" }))
+    }
+}
+
+impl Runs for Disk {
+    /// When the power fails, any part of it may be there: so this is like many writes.
+    fn write_run(&mut self, b: u64, data: &Vec<u8>) -> bool {
+        assert!(data.len() % BLOCK == 0 && !data.is_empty());
+        data.chunks(BLOCK).enumerate().fold(true, |ok, (i, c)| self.write(b + i as u64, c.try_into().unwrap()) && ok)
     }
 }
 

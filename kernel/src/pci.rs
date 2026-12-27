@@ -12,11 +12,19 @@ pub fn configuration() -> Option<(u64, u64)> {
     device_tree::pci().map(|p| (p.configuration, p.configuration + BUS_SIZE))
 }
 
-/// The devices that we know, by their numbers in the virtio standard.
+/// The devices that we know.
 #[derive(Clone, Copy)]
 pub enum Kind {
-    Disk = 0x1042,
-    Network = 0x1041,
+    /// The first disk is ours.
+    Disk,
+    Network,
+    /// The second one is for exchanging files with other computers.
+    Exchange,
+}
+
+impl Kind {
+    /// Their numbers in the virtio standard.
+    fn number(self) -> u32 { match self { Kind::Disk | Kind::Exchange => 0x1042, Kind::Network => 0x1041 } }
 }
 
 /// How many pages of registers each has.
@@ -24,7 +32,7 @@ const PAGES: u64 = 4;
 
 /// The registers of such a device, or where they would be if there were one.
 pub fn registers(kind: Kind) -> Option<(u64, u64)> {
-    let place = match kind { Kind::Disk => 0, Kind::Network => 1 };
+    let place = match kind { Kind::Disk => 0, Kind::Network => 1, Kind::Exchange => 2 };
     device_tree::pci().map(|p| p.registers + place * PAGES * 4096).map(|r| (r, r + PAGES * 4096))
 }
 
@@ -43,14 +51,15 @@ pub struct Device {
 
 const VIRTIO: u32 = 0x1af4;
 
-/// Find the first such device and switch it on. It may access memory from now on, so the
+/// Find such a device and switch it on. It may access memory from now on, so the
 /// IOMMU must be running.
 pub fn find(kind: Kind) -> Option<Device> {
     let (start, end) = configuration()?;
     let registers = registers(kind)?.0;
     let at = (start..end)
         .step_by(1 << 12)
-        .find(|at| device_read(*at) == (kind as u32) << 16 | VIRTIO)?;
+        .filter(|at| device_read(*at) == kind.number() << 16 | VIRTIO)
+        .nth(matches!(kind, Kind::Exchange) as usize)?;
     let byte = |offset: u64| (device_read(at + (offset & !3)) >> (8 * (offset & 3))) & 0xff;
 
     // Its list of capabilities says where in its registers things are.

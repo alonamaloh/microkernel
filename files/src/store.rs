@@ -189,6 +189,7 @@ proof fn lemma_only_one(c: Block, x: Block)
 {
     assert forall|i: int| 0 <= i < BLOCK implies c[i] == x[i] by {
         let k = i / 512;
+        assert(is_from(sector(c, k), k, set![x]));
         assert(sector(c, k) == sector(x, k));
         assert(sector(c, k)[i - 512 * k] == c[i]);
         assert(sector(x, k)[i - 512 * k] == x[i]);
@@ -260,7 +261,8 @@ proof fn lemma_survives_both(d: Disk, place: int, saved: Saved, new: Saved, befo
         lemma_safe_remains(d, after, place, d.now[place]);
         let c = after[1 - place];
         assert(is_mix(c, d.maybe[1 - place]));
-        let o = choose|o: Block| d.maybe[1 - place].contains(o) && #[trigger] sector(c, 0) == sector(o, 0);
+        assert(is_from(sector(c, 0), 0, d.maybe[1 - place]));
+        let o = choose|o: Block| #[trigger] d.maybe[1 - place].contains(o) && sector(c, 0) == sector(o, 0);
         assert(d.maybe[1 - place].contains(o) && sector(c, 0) == sector(o, 0));
         lemma_root_in_first(c, o);
         assert forall|b: int| #[trigger] saved.blocks.contains_key(b) implies

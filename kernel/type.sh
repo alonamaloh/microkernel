@@ -22,13 +22,18 @@ for ((i = 1; i <= 200; i++)); do
 done
 
 log=$(mktemp)
-# Is the program that the shell has copied the same, if macOS reads it?
+# Is what the shell has copied to the second disk the same, if macOS reads it?
 mount_and_compare() {
     folder=$(mktemp -d)
-    hdiutil attach -quiet -readonly -nobrowse -mountpoint "$folder" "$disk" &&
+    hdiutil attach -quiet -readonly -nobrowse -mountpoint "$folder" "$exchange" &&
         cmp -s "$folder/new/A long name.program" ../user/target/images/hello && echo same
     hdiutil detach -quiet "$folder"
     rmdir "$folder"
+}
+# The same for our own disk, with our program for the Mac.
+get_and_compare() {
+    ../tools/disk/target/release/disk get "$disk" "new/A long name.program" "$log.got" &&
+        cmp -s "$log.got" ../user/target/images/hello && echo same
 }
 wait_for() { # until this has been printed, but not for ever
     for ((i = 0; i < 300; i++)); do
@@ -36,11 +41,11 @@ wait_for() { # until this has been printed, but not for ever
         sleep 0.1
     done
 }
-trap 'rm -f "$log" "$disk"' EXIT
-# The system may change this one, and we look at it afterwards.
+trap 'rm -f "$log" "$disk" "$exchange" "$log.got"' EXIT
+# The system may change these, and we look at them afterwards.
 ./make-disk.sh || exit 1
-disk=$log.img
-cp target/disk.img "$disk"
+disk=$log.img exchange=$log.exchange
+cp target/disk.img "$disk" && cp target/exchange.img "$exchange"
 {
     # Wait for the shell, so that the other programs are done printing.
     wait_for 'Ctrl-D ends'
@@ -59,6 +64,10 @@ cp target/disk.img "$disk"
     printf 'write new/note.txt it has changed\rshow new/note.txt\r'
     printf 'copy programs/hello new/A long name.program\rremove new\rremove new/note.txt\rlist new\r'
     wait_for 'A long name.program$'
+    # From one disk to the other, and back.
+    printf 'folder fat:new\rcopy new/A long name.program fat:new/A long name.program\rshow fat:readme.txt\r'
+    printf 'copy fat:new/A long name.program back\rback\rremove fat:new\rlist fat:\r'
+    wait_for 'readme.txt$'
     # This one has arguments, and tests what programs can do.
     printf 'check welcome.txt +new/check.txt nothing\r'
     wait_for 'everything works'
@@ -87,7 +96,7 @@ cp target/disk.img "$disk"
     sleep 0.5
     # Ctrl-C stops it. What comes after that is for the shell again.
     printf '\003list programs\rrun hello\r\004'
-} | DISK="$disk" KEEP=1 tests/limit 60 ./boot.sh "${1:-hvf}" "$kernel" >"$log" 2>&1
+} | DISK="$disk" EXCHANGE="$exchange" KEEP=1 tests/limit 60 ./boot.sh "${1:-hvf}" "$kernel" >"$log" 2>&1
 output=$(<"$log")
 answers=$(sed -n 's/.*its square is \([0-9]*\).*/\1/p' <<<"$output")
 [ "$(grep -cE 'destroyed 1000 programs|crashed, and I noticed|stopped 100 programs|found 3001134 primes|answered 100 times|only access what I lend it|a team of 8 threads .* found 33860 primes' \
@@ -105,14 +114,16 @@ for line in 'Welcome! This text is a file on the disk.' 'there is no such file' 
     '\[1\] primes  *[0-9]* KB  *1 threads' '\[1\] primes continues in the background' \
     '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' \
     'this is not the right kind of file' ' *[0-9]*  A long name.program' \
-    ' *[0-9]*  hello'; do
+    ' *[0-9]*  hello' 'This file is on the second disk, .*' '            new/'; do
     grep -q "^\[3\] $line\$" <<<"$output" || missing="$missing no line: $line."
 done
 [ -z "$missing" ] || answers="$missing"
 # All it may say: that we did not count how much is free.
-/sbin/fsck_msdos -n "$disk" 2>&1 | grep -v 'Free space in FSInfo block is unset\|KiB free' |
+/sbin/fsck_msdos -n "$exchange" 2>&1 | grep -v 'Free space in FSInfo block is unset\|KiB free' |
     grep -q 'Warning\|Error\|BAD' && answers="$missing macOS finds errors on the disk"
-[ "$(mount_and_compare)" = same ] || answers="$missing macOS reads something else on the disk"
+[ "$(mount_and_compare)" = same ] || answers="$missing macOS reads something else on the second disk"
+[ "$(get_and_compare)" = same ] || answers="$missing our program for the Mac finds something else on the disk"
+[ "$(grep -c "hello from a program" <<<"$output")" -ge 4 ] || answers="$missing a program that was copied does not run"
 [ "$MEMORY" != 4G ] || grep -q 'a program used 3074 MB' <<<"$output" || answers="no 3 GB program"
 pages=$(grep -c '^\[1\] .* page' <<<"$output")
 if [ "$answers" = "${expected%$'\n'}" ] && [ "$pages" = 2 ] && grep -q 'powering off' <<<"$output"

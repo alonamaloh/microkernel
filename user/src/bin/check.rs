@@ -63,12 +63,33 @@ fn check_files() {
         assert_eq!(ours.size(path), Err(FileError::NotFound), "{path}");
     }
     for path in ["", "/", "//"] {
-        assert_eq!(ours.remove(path), Err(FileError::BadRequest), "{path}");
+        assert_eq!(ours.remove(path), Err(FileError::NotAllowed), "{path}");
     }
     // Somebody else's handles, which are those with small numbers, are not ours to end.
     for number in 0..5000 {
         assert_eq!(ours.withdraw(number), Err(FileError::NotAllowed), "{number}");
     }
+    // A large file, in pieces of odd sizes, and many small ones.
+    ours.begin().unwrap();
+    let mut line = [0; 777];
+    for i in 0..300 {
+        line.fill(i as u8);
+        ours.append(&line).unwrap();
+    }
+    ours.commit("large").unwrap();
+    assert_eq!(ours.size("large"), Ok(Some(300 * 777)));
+    for i in [0, 1, 131, 299] {
+        assert_eq!(ours.read("large", i * 777 + 5, &mut line), Ok(if i == 299 { 772 } else { 777 }));
+        assert!(line[..772].iter().all(|b| *b == i as u8));
+    }
+    let _ = ours.make_folder("many");
+    for i in 0..250u8 {
+        let name = [b'a' + i / 26, b'a' + i % 26];
+        ours.write(core::str::from_utf8(&name).unwrap(), &[i]).unwrap();
+    }
+    let mut count = 0;
+    ours.list("", |_, _| count += 1).unwrap();
+    assert_eq!(count, 250 + 4);
     println!("there is no way out of my own folder");
 
     // A narrower one for somebody else: only to read, and only what is inside.
@@ -81,7 +102,7 @@ fn check_files() {
     let _ = theirs.narrow("deeper", false, 10).unwrap();
     let mut third = Files::connect(Sender(10), OWN, 16, (1 << 21) + 32).unwrap();
     assert_eq!(third.size(""), Ok(Some(3)));
-    assert_eq!(third.size("x"), Err(FileError::WrongKind));
+    assert_eq!(third.size("x"), Err(FileError::NotFound));
     // Only from above can one end a handle. Then all below it end too.
     assert_eq!(theirs.withdraw(number), Err(FileError::NotAllowed));
     ours.withdraw(number).unwrap();

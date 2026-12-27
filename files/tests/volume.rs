@@ -1,4 +1,5 @@
 //! Files and folders next to a simple model of them, on a simulated disk that loses its power.
+use files::cache::Cached;
 use files::store::Problem;
 use files::volume::{NewFile, Reply, Volume};
 use std::collections::BTreeMap;
@@ -28,7 +29,7 @@ fn some_place(random: &mut Random, model: &Model) -> Vec<String> {
     place
 }
 
-fn write(v: &mut Volume<Disk>, path: &[u8], data: &[u8], random: &mut Random) -> Result<Reply, Problem> {
+fn write(v: &mut Volume<Cached<Disk>>, path: &[u8], data: &[u8], random: &mut Random) -> Result<Reply, Problem> {
     let mut new = v.begin()?;
     let mut rest = data;
     let mut result = Ok(Reply::Done);
@@ -43,7 +44,7 @@ fn write(v: &mut Volume<Disk>, path: &[u8], data: &[u8], random: &mut Random) ->
 }
 
 /// One random change, to both. Returns what the model would be then, also if that failed.
-fn change(v: &mut Volume<Disk>, model: &mut Model, random: &mut Random, most: usize) -> (Model, Result<(), Problem>) {
+fn change(v: &mut Volume<Cached<Disk>>, model: &mut Model, random: &mut Random, most: usize) -> (Model, Result<(), Problem>) {
     let place = if random.next(3) == 0 && model.len() > 1 {
         model.keys().nth(random.next(model.len())).unwrap().clone()
     } else { some_place(random, model) };
@@ -87,7 +88,7 @@ fn change(v: &mut Volume<Disk>, model: &mut Model, random: &mut Random, most: us
 }
 
 /// Everything on the disk.
-fn all_of(v: &mut Volume<Disk>) -> Model {
+fn all_of(v: &mut Volume<Cached<Disk>>) -> Model {
     let mut all = Model::new();
     let mut open = vec![vec![]];
     while let Some(place) = open.pop() {
@@ -112,7 +113,17 @@ fn all_of(v: &mut Volume<Disk>) -> Model {
     all
 }
 
-fn is_same(v: &mut Volume<Disk>, model: &Model) -> bool { all_of(v) == *model }
+fn is_same(v: &mut Volume<Cached<Disk>>, model: &Model) -> bool { all_of(v) == *model }
+
+/// The cache has a different size each time, also very small ones.
+fn cached(disk: Disk) -> Cached<Disk> {
+    let slots = [1, 7, 64, 300, 1000][disk.0.borrow().actions % 5];
+    Cached::new(disk, slots).unwrap()
+}
+
+fn create(disk: Disk) -> Result<Volume<Cached<Disk>>, Problem> { Volume::create(cached(disk)) }
+
+fn open(disk: Disk) -> Result<Volume<Cached<Disk>>, Problem> { Volume::open(cached(disk), nothing()) }
 
 fn empty() -> Model { Model::from([(vec![], None)]) }
 
@@ -120,7 +131,7 @@ fn empty() -> Model { Model::from([(vec![], None)]) }
 fn like_the_model() {
     let mut random = Random(11);
     let disk = Disk::new(8000);
-    let mut v = Volume::create(disk.clone()).ok().unwrap();
+    let mut v = create(disk.clone()).ok().unwrap();
     let mut model = empty();
     for i in 0..3000 {
         change(&mut v, &mut model, &mut random, 20_000).1.good();
@@ -134,7 +145,7 @@ fn like_the_model() {
             _ => panic!(),
         }
         if i % 100 == 0 { assert!(is_same(&mut v, &model)); }
-        if i % 500 == 0 { v = Volume::open(disk.clone(), nothing()).ok().unwrap(); }
+        if i % 500 == 0 { v = open(disk.clone()).ok().unwrap(); }
     }
     assert!(is_same(&mut v, &model) && model.len() > 30);
     // Remove everything. Then all space is free again: only the root and one block are in use.
@@ -145,7 +156,7 @@ fn like_the_model() {
     }
     // This commits what is left.
     v.make_folder(b"last").good();
-    v = Volume::open(disk, nothing()).ok().unwrap();
+    v = open(disk).ok().unwrap();
     assert_eq!((0..8000).filter(|b| v.table.store.used.get(*b)).count(), 3);
 }
 
@@ -154,7 +165,7 @@ fn like_the_model() {
 fn unfinished_files() {
     let mut random = Random(12);
     let disk = Disk::new(8000);
-    let mut v = Volume::create(disk.clone()).ok().unwrap();
+    let mut v = create(disk.clone()).ok().unwrap();
     let mut model = empty();
     let mut news: Vec<(NewFile, Vec<u8>)> = vec![];
     for i in 0..3000 {
@@ -177,19 +188,19 @@ fn unfinished_files() {
     }
     assert!(is_same(&mut v, &model));
     // Nobody finishes the others. After the next start, nothing of them is left.
-    v = Volume::open(disk.clone(), nothing()).ok().unwrap();
+    v = open(disk.clone()).ok().unwrap();
     assert!(is_same(&mut v, &model));
-    let used = |v: &Volume<Disk>| (0..8000).filter(|b| v.table.store.used.get(*b)).count();
+    let used = |v: &Volume<Cached<Disk>>| (0..8000).filter(|b| v.table.store.used.get(*b)).count();
     let bytes: usize = model.values().flatten().map(|d| d.len()).sum();
     v.make_folder(b"one more").good();
-    v = Volume::open(disk, nothing()).ok().unwrap();
+    v = open(disk).ok().unwrap();
     assert!(used(&v) < 30 + bytes / 4096 * 3, "{} blocks for {bytes} bytes", used(&v));
 }
 
 #[test]
 fn a_full_disk() {
     let mut random = Random(13);
-    let mut v = Volume::create(Disk::new(1000)).ok().unwrap();
+    let mut v = create(Disk::new(1000)).ok().unwrap();
     let mut model = empty();
     let mut full = 0;
     while full < 60 {
@@ -217,7 +228,7 @@ fn power_failures() {
     let (mut old, mut new) = (0, 0);
     for case in 0..600 {
         let disk = Disk::new(1500);
-        let mut v = Volume::create(disk.clone()).ok().unwrap();
+        let mut v = create(disk.clone()).ok().unwrap();
         let mut model = empty();
         for _ in 0..random.next(40) { change(&mut v, &mut model, &mut random, 8000).1.good(); }
         disk.0.borrow_mut().left = random.next(200);
@@ -226,11 +237,11 @@ fn power_failures() {
             if let Err(e) = r { assert!(e == Problem::Disk); break next; }
         };
         disk.power_failure(&mut random);
-        let mut v = Volume::open(disk.clone(), nothing()).ok().unwrap_or_else(|| panic!("case {case}"));
+        let mut v = open(disk.clone()).ok().unwrap_or_else(|| panic!("case {case}"));
         let found = all_of(&mut v);
         if found == model { old += 1; } else { assert!(found == next, "case {case}"); new += 1; model = next; }
         for _ in 0..5 { change(&mut v, &mut model, &mut random, 8000).1.good(); }
-        let mut v = Volume::open(disk, nothing()).ok().unwrap();
+        let mut v = open(disk).ok().unwrap();
         assert!(is_same(&mut v, &model));
     }
     assert!(old > 100 && new > 5, "{old} {new}");

@@ -23,7 +23,7 @@ use kernel::ipc::{Cap, Endpoint, Event, Kernel, Object, Tables, Thread};
 use kernel::lock::Lock;
 use kernel::space::Space;
 use programs::{Role, Supplies, MOST_PROGRAMS, USED_ENDPOINTS};
-use programs::{DISK_INTERRUPT, KEYBOARD, POWER, TO_CLOCK, TO_CONSOLE, TO_NETWORK};
+use programs::{DISK_INTERRUPT, EXCHANGE_INTERRUPT, KEYBOARD, POWER, TO_CLOCK, TO_CONSOLE, TO_NETWORK};
 
 const _: &[u8] = include_bytes!("../kernel.ld"); // rebuild when it changes
 
@@ -36,6 +36,7 @@ static CLOCK_SPACE: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Devices have address spaces like threads, but no program will ever run there.
 const DISK_SPACE: usize = MOST_PROGRAMS;
 const NETWORK_SPACE: usize = MOST_PROGRAMS + 1;
+const EXCHANGE_SPACE: usize = MOST_PROGRAMS + 2;
 
 fn is_running_console() -> bool {
     this_core().running.load(Ordering::Relaxed) == CONSOLE_SPACE.load(Ordering::Relaxed)
@@ -48,7 +49,7 @@ unsafe impl Sync for Global {}
 static KERNEL: Global = Global(UnsafeCell::new(MaybeUninit::uninit()));
 
 /// The endpoints where devices report.
-const DEVICES: &[usize] = &[KEYBOARD, DISK_INTERRUPT, TO_NETWORK];
+const DEVICES: &[usize] = &[KEYBOARD, DISK_INTERRUPT, TO_NETWORK, EXCHANGE_INTERRUPT];
 /// Which interrupts these are, or 0 if there is no such device.
 static INTERRUPTS: [AtomicU64; DEVICES.len()] = [const { AtomicU64::new(0) }; DEVICES.len()];
 
@@ -87,7 +88,7 @@ fn number_of_threads(ram: u64) -> usize {
     let each = size_of::<Thread>() + size_of::<Endpoint>() + size_of::<Option<Space>>()
         + size_of::<Segment>()
         + SLOTS_PER_THREAD * (size_of::<Option<Cap>>() + 3 * size_of::<usize>());
-    ((ram / FOR_TABLES) as usize / each).max(USED_ENDPOINTS + 2 + MOST_PROGRAMS)
+    ((ram / FOR_TABLES) as usize / each).max(USED_ENDPOINTS + 3 + MOST_PROGRAMS)
 }
 
 #[no_mangle]
@@ -126,9 +127,9 @@ extern "C" fn kmain() -> ! {
     let for_iommu = &free.table(1, |_| iommu::Tables::empty())[0];
     free.start = free.start.next_multiple_of(2 << 20); // so that large pages fit
     let list = programs::all(Supplies {
-        threads: NETWORK_SPACE + 1..threads, endpoints: USED_ENDPOINTS..threads, slots: 0..total_slots,
+        threads: EXCHANGE_SPACE + 1..threads, endpoints: USED_ENDPOINTS..threads, slots: 0..total_slots,
         memory: free.start..free.end,
-    }, DISK_SPACE, NETWORK_SPACE);
+    }, DISK_SPACE, NETWORK_SPACE, EXCHANGE_SPACE);
     let spaces = mmu::user_spaces(&list, spaces, free.start);
     unsafe { machine::use_kernel_tables(kernel_space.base) };
     println!("kernel: core 0 running at EL{}, on verified page tables, with {} MB of memory",
@@ -142,7 +143,7 @@ extern "C" fn kmain() -> ! {
     // Without an IOMMU, a disk could overwrite everything, so then we do not offer it.
     iommu::start(for_iommu);
     let find = |kind| if iommu::is_running() { pci::find(kind) } else { None };
-    let (disk, network) = (find(pci::Kind::Disk), find(pci::Kind::Network));
+    let (disk, network, exchange) = (find(pci::Kind::Disk), find(pci::Kind::Network), find(pci::Kind::Exchange));
     if let Some(d) = &disk {
         iommu::connect(d.stream, DISK_SPACE);
         println!("kernel: a disk, and an IOMMU that controls which memory it can access");
@@ -152,9 +153,14 @@ extern "C" fn kmain() -> ! {
         println!("kernel: a network card, behind the IOMMU too");
     }
 
+    if let Some(d) = &exchange {
+        iommu::connect(d.stream, EXCHANGE_SPACE);
+        println!("kernel: a second disk, to exchange files");
+    }
+
     // The system ends when nothing can happen any more. But something can always come from the
     // network, so that does not count.
-    let mut k = Kernel::new(&[KEYBOARD, DISK_INTERRUPT], spaces, tables);
+    let mut k = Kernel::new(&[KEYBOARD, DISK_INTERRUPT, EXCHANGE_INTERRUPT], spaces, tables);
     CONSOLE_SPACE.store(list.find(Role::Console).unwrap_or(usize::MAX), Ordering::Relaxed);
     CLOCK_SPACE.store(list.find(Role::Clock).unwrap_or(usize::MAX), Ordering::Relaxed);
     for (t, p) in list.iter() {
@@ -190,6 +196,7 @@ extern "C" fn kmain() -> ! {
         let device = match p.is {
             Role::DiskDriver => Some(&disk),
             Role::NetworkDriver => Some(&network),
+            Role::ExchangeDriver => Some(&exchange),
             _ => None,
         };
         if let Some(device) = device {
@@ -217,7 +224,7 @@ extern "C" fn kmain() -> ! {
     machine::find_interrupts(interrupts());
     machine::set_up_shared_interrupts();
     INTERRUPTS[0].store(machine::SERIAL_PORT, Ordering::Relaxed);
-    for (i, device) in [&disk, &network].into_iter().enumerate() {
+    for (i, device) in [&disk, &network, &exchange].into_iter().enumerate() {
         let number = device.as_ref().map_or(0, |d| d.interrupt);
         INTERRUPTS[1 + i].store(number, Ordering::Relaxed);
     }

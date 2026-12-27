@@ -1,0 +1,11 @@
+# A program for the Mac that reads and writes disks with our file system: see src/main.rs.
+[package]
+name = "disk"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+files = { path = "../../files" }
+
+[profile.release]
+strip = false

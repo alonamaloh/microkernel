@@ -38,12 +38,16 @@ pub const TO_CLOCK: usize = 17;
 /// The network driver hears from its clients here, from the card, and about the time.
 pub const TO_NETWORK: usize = 18;
 const CLOCK_TO_NETWORK: usize = 19;
-const NETWORK_TO_SHELL: usize = 20;
+// 20 is free.
 /// Whoever may receive here can switch the machine off, by acknowledging a "device".
 pub const POWER: usize = 21;
 const TO_RANDOMNESS: usize = 22;
+pub const EXCHANGE_INTERRUPT: usize = 23;
+const TO_EXCHANGE_DISK: usize = 24;
+const REPLY_TO_EXCHANGE: usize = 25;
+const TO_EXCHANGE: usize = 26;
 /// The others are spare.
-pub const USED_ENDPOINTS: usize = 23;
+pub const USED_ENDPOINTS: usize = 27;
 
 // ------------------------------------------------------------- Capabilities
 
@@ -167,6 +171,8 @@ pub enum Role {
     Console,
     /// Its arguments say where in the disk's registers what is.
     DiskDriver,
+    /// The same for the second disk.
+    ExchangeDriver,
     /// The same for the network card.
     NetworkDriver,
     /// It may read the clock.
@@ -207,7 +213,7 @@ impl List {
 /// Every program that is there at boot. Servers run ahead of their clients, so that they
 /// answer at once. The last two arguments say where devices have their address spaces: see
 /// iommu.rs.
-pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List {
+pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange_space: usize) -> List {
     let hostile = cfg!(feature = "hostile");
     let demo = cfg!(feature = "demo");
     let few = if hostile { BOOT_SLOTS } else { 2 * BOOT_SLOTS };
@@ -245,31 +251,46 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List 
     let registers = |kind| {
         pci::registers(kind).and_then(|(start, end)| memory(start, (end - start) / 4096, true))
     };
-    let caps = slots([
+    let driver = |l: &mut List, space, kind, interrupt, requests| slots([
         send(TO_CONSOLE, 5),
-        Supplies::range(Kind::Threads, disk_space..disk_space + 1),
+        Supplies::range(Kind::Threads, space..space + 1),
         l.supplies.slots(BOOT_SLOTS),
         l.supplies.memory(64, false),
-        page(free_page!(), true),
-        page(free_page!(), true),
-        registers(pci::Kind::Disk),
-        receive(DISK_INTERRUPT),
-        receive(TO_DISK),
+        l.supplies.memory(1, true),
+        l.supplies.memory(1, true),
+        registers(kind),
+        receive(interrupt),
+        receive(requests),
         l.supplies.memory(64, true),
         l.supplies.memory(64, true),
     ]);
+    let caps = driver(&mut l, disk_space, pci::Kind::Disk, DISK_INTERRUPT, TO_DISK);
     l.add(image!("disk"), 2, few, caps).is = Role::DiskDriver;
 
-    // It has a table of handles, and a buffer of 64 KB for each client. The endpoint is its
-    // own, so it decides which badges there are: one for each handle.
+    // The file server has a buffer of 64 KB for each client, and uses the rest for what it has to
+    // know about the disk. The endpoint is its own, so it decides which badges there are: one
+    // for each handle.
+    let for_files = if demo { 1152 } else { l.supplies.pages() / 32 + 65 * 16 };
     let caps = slots([
         send(TO_CONSOLE, 5),
         own(TO_FILES),
         send(TO_DISK, 1),
+        l.supplies.memory(for_files, false),
         own(REPLY_TO_FILES),
-        l.supplies.memory(80 + if demo { 8 } else { 65 } * 16, false),
     ]);
     l.add(image!("files"), 2, 8 * BOOT_SLOTS, caps);
+
+    // The same for the second disk, which has another file system. It has a table of handles.
+    let caps = driver(&mut l, exchange_space, pci::Kind::Exchange, EXCHANGE_INTERRUPT, TO_EXCHANGE_DISK);
+    l.add(image!("disk"), 2, few, caps).is = Role::ExchangeDriver;
+    let caps = slots([
+        send(TO_CONSOLE, 5),
+        own(TO_EXCHANGE),
+        send(TO_EXCHANGE_DISK, 1),
+        own(REPLY_TO_EXCHANGE),
+        l.supplies.memory(80 + if demo { 8 } else { 65 } * 16, false),
+    ]);
+    l.add(image!("exchange"), 2, 8 * BOOT_SLOTS, caps);
 
     // It needs a slot for everybody who sleeps.
     let clock_slots = l.supplies.slots.len() / 32;
@@ -328,7 +349,8 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List 
         None,
         // If nobody listened there, then the shell would wait for ever.
         if demo { None } else { Some(Cap { grant: true, ..send(TO_NETWORK, 1).unwrap() }) },
-        own(NETWORK_TO_SHELL),
+        // The same for the second disk.
+        Some(Cap { grant: true, ..send(TO_EXCHANGE, 1).unwrap() }),
         if demo { None } else { receive(POWER) },
         own_to_send(TO_RANDOMNESS, 1),
     ]);

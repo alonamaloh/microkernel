@@ -5,6 +5,7 @@
 //! `flush` makes it safe. When the power fails before that, any part of it may be missing. But
 //! a disk writes each sector of 512 bytes completely, or not at all.
 
+use alloc::vec::Vec;
 use vstd::prelude::*;
 
 verus! {
@@ -33,16 +34,32 @@ impl Disk {
         Disk { now: self.now.update(b, data), maybe: self.maybe.update(b, self.maybe[b].insert(data)) }
     }
 
+    /// Several blocks at once, beginning with block `b`. This is not one step for the disk: after a
+    /// power failure, any part of it can be there.
+    pub open spec fn write_run(self, b: int, data: Seq<u8>) -> Disk {
+        let n = data.len() / BLOCK as nat;
+        Disk {
+            now: Seq::new(self.now.len(), |i: int| if b <= i < b + n { block_in(data, i - b) } else { self.now[i] }),
+            maybe: Seq::new(self.now.len(), |i: int| if b <= i < b + n { self.maybe[i].insert(block_in(data, i - b)) } else { self.maybe[i] }),
+        }
+    }
+
     pub open spec fn flush(self) -> Disk {
         Disk { now: self.now, maybe: Seq::new(self.now.len(), |b: int| set![self.now[b]]) }
     }
 }
 
+/// The `i`th block of these bytes.
+pub open spec fn block_in(data: Seq<u8>, i: int) -> Block { data.subrange(BLOCK * i, BLOCK * (i + 1)) }
+
 pub open spec fn sector(c: Block, i: int) -> Seq<u8> { c.subrange(SECTOR * i, SECTOR * (i + 1)) }
+
+/// Is this sector `i` of one of these blocks?
+pub open spec fn is_from(part: Seq<u8>, i: int, of: Set<Block>) -> bool { exists|o: Block| #[trigger] of.contains(o) && part == sector(o, i) }
 
 /// Every sector of `c` is from one of these.
 pub open spec fn is_mix(c: Block, of: Set<Block>) -> bool {
-    c.len() == BLOCK && forall|i: int| 0 <= i < 8 ==> exists|o: Block| of.contains(o) && #[trigger] sector(c, i) == sector(o, i)
+    c.len() == BLOCK && forall|i: int| 0 <= i < 8 ==> #[trigger] is_from(sector(c, i), i, of)
 }
 
 /// The power fails now. Can this be on the disk afterwards?
@@ -94,6 +111,25 @@ pub trait Device: Sized {
             final(self).ok(),
             !done ==> final(self).history() == old(self).history(),
             done ==> final(self).history() == old(self).history().push(old(self).history().last().flush());
+}
+
+/// A disk that can also write several blocks with one request, which is much faster.
+pub trait Runs: Device {
+    fn write_run(&mut self, b: u64, data: &Vec<u8>) -> (done: bool)
+        requires
+            old(self).ok(), data@.len() % BLOCK as nat == 0, 0 < data@.len(),
+            b + data@.len() / BLOCK as nat <= old(self).history().last().now.len(),
+        ensures
+            final(self).ok(),
+            final(self).history().len() == old(self).history().len() + 1,
+            final(self).history().drop_last() == old(self).history(),
+            ({
+                let (before, after) = (old(self).history().last(), final(self).history().last());
+                let written = before.write_run(b as int, data@);
+                &&& after.maybe == written.maybe && after.now.len() == before.now.len()
+                &&& done ==> after == written
+                &&& forall|i: int| 0 <= i < after.now.len() && !(b <= i < b + data@.len() / BLOCK as nat) ==> #[trigger] after.now[i] == before.now[i]
+            });
 }
 
 } // verus!

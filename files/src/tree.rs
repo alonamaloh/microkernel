@@ -1352,7 +1352,7 @@ fn change_entries(v: &mut Vec<Entry>, key: &Vec<u8>, value: &Option<Vec<u8>>, lo
             let x = copy_of(x.as_slice(), 0, x.len());
             if found {
                 let k = copy_of(key.as_slice(), 0, key.len());
-                v.set(p, Entry { key: k, value: x });
+                v[p] = Entry { key: k, value: x };
             } else {
                 let k = copy_of(key.as_slice(), 0, key.len());
                 v.insert(p, Entry { key: k, value: x });
@@ -1604,13 +1604,15 @@ fn replace_entry(v: &mut Vec<Entry>, i: usize, out: &Out, ts: Ghost<Seq<Tree>>) 
         Out::One(c) => {
             let (c, k) = (pointer(*c), copy_of(v[i].key.as_slice(), 0, v[i].key.len()));
             proof { x = c@; assert(k@ =~= e[i as int].0); }
-            v.set(i, Entry { key: k, value: c });
+            v[i] = Entry { key: k, value: c };
         }
         Out::Two(c, k2, d) => {
             let (c, k) = (pointer(*c), copy_of(v[i].key.as_slice(), 0, v[i].key.len()));
             let (d, k2) = (pointer(*d), copy_of(k2.as_slice(), 0, k2.len()));
             proof { x = c@; y = d@; assert(k@ =~= e[i as int].0); assert(k2@ =~= out.second()); }
-            v.set(i, Entry { key: k, value: c });
+            v[i] = Entry { key: k, value: c };
+            let count = v.len();
+            assert(i < count);
             v.insert(i + 1, Entry { key: k2, value: d });
         }
     }

@@ -8,10 +8,13 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use core::str::from_utf8;
+use files::whole::grants;
 use user::network::Network;
 use user::session::{
-    network_argument,
+    network_argument, Heap,
     ALL_SLOTS, ARGUMENTS, END_OF_INPUT, ENTRY, FAILED, GIVEN, HELPER, KEY, LAST_PART, LINE, MEMORY,
     MOST_GIVEN, WAIT,
 };
@@ -33,13 +36,17 @@ const FILE_REPLY: Receiver = Receiver(9);
 const CLOCK: u64 = 10;
 const FILE_BUFFER: u64 = 11;
 const NETWORK: Sender = Sender(12);
-const NETWORK_REPLY: Receiver = Receiver(13);
+/// We only ask one server at a time, so the answers can all come to the same place.
+const NETWORK_REPLY: Receiver = FILE_REPLY;
+/// The second disk, for exchanging files with other computers.
+const EXCHANGE_SERVER: Sender = Sender(13);
 /// Acknowledging this "device" switches the machine off.
 const POWER: Receiver = Receiver(14);
 const RANDOMNESS: u64 = 15;
 /// From here on, `FOR_EACH` for every thread: see `Shell::slot`. The others come after that.
 const NETWORK_BUFFER: u64 = 16;
-const FIRST: u64 = 17;
+const EXCHANGE_BUFFER: u64 = 17;
+const FIRST: u64 = 18;
 const FOR_EACH: u64 = 12;
 
 // Who sends us something, by badge.
@@ -58,8 +65,18 @@ const MOST_SPARE: usize = 1024;
 // Where we map things, as page numbers.
 const FILE_BUFFER_AT: usize = 0;
 const NETWORK_BUFFER_AT: usize = 0x100;
+const EXCHANGE_BUFFER_AT: usize = 0x180;
 const IMAGE_AT: usize = 0x10_0000;
 const LOADING_AT: usize = 0x20_0000;
+const HEAP_AT: usize = 0x40_0000;
+
+/// How the names of files on the second disk begin.
+const EXCHANGE: &str = "fat:";
+
+/// From a small part of our memory. We need it only for a moment now and then.
+#[global_allocator]
+static HEAP: Heap = Heap::new(0, 0);
+const HEAP_PAGES: usize = 64;
 
 const CTRL_C: u8 = 3;
 const CTRL_D: u8 = 4;
@@ -264,7 +281,7 @@ struct Program {
     name: Text,
     arguments: Text,
     /// What it may use on the disk: numbers to withdraw that.
-    folders: [Option<u64>; 1 + MOST_GIVEN as usize],
+    folders: [Option<(bool, u64)>; 1 + MOST_GIVEN as usize],
     /// And in the network.
     connections: [Option<u64>; MOST_GIVEN as usize],
     memory: Memory,
@@ -302,6 +319,7 @@ struct Shell {
     /// Where the next capability that comes with a message goes.
     incoming: u64,
     files: Option<Files>,
+    exchange: Option<Files>,
     network: Option<Network>,
 }
 
@@ -332,15 +350,16 @@ impl Shell {
             println!("there are too many programs already");
             return Ok(());
         };
-        let files = self.files.as_mut().ok_or(FileError::NoServer)?;
-        let size = files.size(path)?.ok_or(FileError::WrongKind)?;
+        let (files, inner) = self.at(path)?;
+        let size = files.size(inner)?.ok_or(FileError::WrongKind)?;
         let Some(file) = self.free.take(size.div_ceil(PAGE_SIZE), &mut self.spare) else {
             println!("this cannot be a program");
             return Ok(());
         };
         let result = {
             let mut view = file.write(file.good_place(IMAGE_AT)).unwrap();
-            match files.read(path, 0, &mut view[..size]) {
+            let (files, inner) = self.at(path)?;
+            match files.read(inner, 0, &mut view[..size]) {
                 Ok(n) if n == size => self.start(t, path, arguments, &view[..size], in_front),
                 Ok(_) => Err(FileError::Disk),
                 Err(e) => Err(e),
@@ -373,7 +392,7 @@ impl Shell {
         let folders = self.give_files(thread, path, arguments);
         // The program does not need to know about these.
         let mut shown = Text::EMPTY;
-        for (i, word) in arguments.split_whitespace().enumerate() {
+        for (i, word) in words(arguments).enumerate() {
             shown.add(if i > 0 { " " } else { "" });
             shown.add(word.strip_prefix('+').filter(|w| *w != "").unwrap_or(word));
         }
@@ -402,8 +421,8 @@ impl Shell {
     /// `http://HOST/PATH` or `HOST:PORT`, or let others connect to a port, as in `:80`.
     fn give_network(&mut self, thread: Thread, arguments: &str) -> [Option<u64>; MOST_GIVEN as usize] {
         let mut connections = [None; MOST_GIVEN as usize];
-        let words = arguments.split_whitespace().take(MOST_GIVEN as usize);
-        for (i, (host, port)) in words.map(network_argument).enumerate().filter_map(|(i, n)| Some((i, n?))) {
+        let first = words(arguments).take(MOST_GIVEN as usize);
+        for (i, (host, port)) in first.map(network_argument).enumerate().filter_map(|(i, n)| Some((i, n?))) {
             if self.network.is_none() {
                 self.network = Network::meet(NETWORK, NETWORK_REPLY, NETWORK_BUFFER, NETWORK_BUFFER_AT).ok();
             }
@@ -428,42 +447,32 @@ impl Shell {
     }
 
     /// This is our policy about files. A program may use a folder of its own, and what the user
-    /// names as one of the first arguments: only to read, unless there is a `+` before it.
-    fn give_files(&mut self, thread: Thread, program: &str, arguments: &str) -> [Option<u64>; 1 + MOST_GIVEN as usize] {
+    /// names on the command line, and nothing else. The verified library `files` says what that is.
+    fn give_files(&mut self, thread: Thread, program: &str, arguments: &str) -> [Option<(bool, u64)>; 1 + MOST_GIVEN as usize] {
         let mut folders = [None; 1 + MOST_GIVEN as usize];
-        let (Some(files), Some(slot)) = (&mut self.files, self.spare.take()) else { return folders };
-        // Only programs in the usual folder have one of their own, as the names of others may be
-        // the same.
-        let own = program.strip_prefix("programs/").filter(|n| !n.contains('/')).map(|name| {
-            let mut path = Text::new(DATA);
-            path.add("/");
-            path.add(name);
-            if files.size(path.as_str()) == Err(FileError::NotFound) {
-                // If this fails, then the program has no folder.
-                let _ = files.make_folder(DATA);
-                let _ = files.make_folder(path.as_str());
+        let Some(slot) = self.spare.take() else { return folders };
+        for grant in grants(program.as_bytes(), arguments.as_bytes()) {
+            let path = from_utf8(&grant.path).unwrap_or("");
+            // Most words are no files. Those for the network are not meant to be.
+            if path == "" || grant.word.is_some() && network_argument(path).is_some() {
+                continue;
             }
-            path
-        });
-        let mut give = |path: &str, may_change: bool, to: u64| {
-            let number = files.narrow(path, may_change, slot).ok()?;
-            // It cannot pass this on.
-            thread.give(Gift { slot, rights: SEND }, to).unwrap();
-            let _ = give_up(slot);
-            Some(number)
-        };
-        for (i, word) in arguments.split_whitespace().take(MOST_GIVEN as usize).enumerate() {
-            let (name, may_change) = match word.strip_prefix('+') {
-                Some(rest) => (rest, true),
-                None => (word, false),
+            let (which, to) = match grant.word {
+                Some(i) => (1 + i, GIVEN + i as u64),
+                None => (0, 3),
             };
-            // Most arguments are no files. And `/` is everything.
-            if name != "" && network_argument(word).is_none() {
-                folders[1 + i] = give(name.trim_matches('/'), may_change, GIVEN + i as u64);
+            let Ok((files, inner)) = self.at(path) else { continue };
+            if grant.word.is_none() && files.size(inner) == Err(FileError::NotFound) {
+                // Its own folder. If this fails, then the program has none.
+                let _ = files.make_folder(DATA);
+                let _ = files.make_folder(inner);
             }
-        }
-        if let Some(path) = own {
-            folders[0] = give(path.as_str(), true, 3);
+            if let Ok(number) = files.narrow(inner, grant.may_change, slot) {
+                // It cannot pass this on.
+                thread.give(Gift { slot, rights: SEND }, to).unwrap();
+                let _ = give_up(slot);
+                folders[which] = Some((path.starts_with(EXCHANGE), number));
+            }
         }
         self.spare.put_back(slot);
         folders
@@ -497,11 +506,10 @@ impl Shell {
         assert!(memory.pages == p.memory.pages);
         self.free.put_back(memory, &mut self.spare);
         // What it was allowed to do with files ends now, even if somebody kept a copy.
-        if let Some(files) = &mut self.files {
-            for number in p.folders.into_iter().flatten() {
-                if let Err(e) = files.withdraw(number) {
-                    println!("taking back files: {e}");
-                }
+        for (is_exchange, number) in p.folders.into_iter().flatten() {
+            let files = if is_exchange { &mut self.exchange } else { &mut self.files };
+            if let Some(Err(e)) = files.as_mut().map(|f| f.withdraw(number)) {
+                println!("taking back files: {e}");
             }
         }
         // Its connections end too.
@@ -751,17 +759,17 @@ impl Shell {
                 }
                 Ok(())
             }
-            ("list", path) => self.files()?.list(path, |name, size| match size {
+            ("list", path) => self.at(path).and_then(|(files, path)| files.list(path, |name, size| match size {
                 // macOS puts many files there that say things about others.
                 _ if name.starts_with('.') => {}
                 Some(size) => println!("{size:>10}  {name}"),
                 None => println!("            {name}/"),
-            }),
-            ("show", path) if path != "" => show(self.files()?, path),
-            ("write", rest) if rest != "" => write(self.files()?, rest),
-            ("copy", rest) if rest != "" => copy(self.files()?, rest),
-            ("folder", path) if path != "" => self.files()?.make_folder(path),
-            ("remove", path) if path != "" => self.files()?.remove(path),
+            })),
+            ("show", path) if path != "" => self.at(path).and_then(|(files, path)| show(files, path)),
+            ("write", rest) if rest != "" => self.write(rest),
+            ("copy", rest) if rest != "" => self.copy(rest),
+            ("folder", path) if path != "" => self.at(path).and_then(|(files, path)| files.make_folder(path)),
+            ("remove", path) if path != "" => self.at(path).and_then(|(files, path)| files.remove(path)),
             ("run", rest) if rest != "" => self.run_line(rest),
             // Everything else may be the name of a program.
             _ => match self.run_line(line) {
@@ -781,7 +789,6 @@ impl Shell {
             None => (line, true),
         };
         let (name, arguments) = line.split_once(' ').unwrap_or((line, ""));
-        self.files()?;
         // Without a folder, it is in the usual one.
         if !name.contains('/') {
             let mut path = Text::new("programs/");
@@ -794,11 +801,45 @@ impl Shell {
         self.run(name, arguments, in_front)
     }
 
-    fn files(&mut self) -> Result<&mut Files, FileError> {
-        if self.files.is_none() {
-            self.files = Some(Files::connect(FILE_SERVER, FILE_REPLY, FILE_BUFFER, FILE_BUFFER_AT)?);
+    /// Which file server knows this file, and by what name? The buffer is for data.
+    fn at<'a, 'b>(&'a mut self, path: &'b str) -> Result<(&'a mut Files, &'b str), FileError> {
+        let (files, server, slot, place, path) = match path.strip_prefix(EXCHANGE) {
+            Some(rest) => (&mut self.exchange, EXCHANGE_SERVER, EXCHANGE_BUFFER, EXCHANGE_BUFFER_AT, rest),
+            None => (&mut self.files, FILE_SERVER, FILE_BUFFER, FILE_BUFFER_AT, path),
+        };
+        if files.is_none() {
+            *files = Some(Files::connect(server, FILE_REPLY, slot, place)?);
         }
-        self.files.as_mut().ok_or(FileError::NoServer)
+        files.as_mut().map(|f| (f, path)).ok_or(FileError::NoServer)
+    }
+
+    /// `write FILE TEXT`
+    fn write(&mut self, argument: &str) -> Result<(), FileError> {
+        let (path, text) = argument.split_once(' ').unwrap_or((argument, ""));
+        let (files, path) = self.at(path)?;
+        files.begin()?;
+        files.append(text.trim().as_bytes())?;
+        files.append(b"\n")?;
+        files.commit(path)
+    }
+
+    /// `copy FROM TO`, also from one disk to the other.
+    fn copy(&mut self, argument: &str) -> Result<(), FileError> {
+        let Some((from, to)) = argument.split_once(' ') else { return Err(FileError::NotFound) };
+        let to = to.trim();
+        let mut buffer = [0; 4 * PAGE_SIZE];
+        let mut at = 0;
+        self.at(to)?.0.begin()?;
+        loop {
+            let (files, path) = self.at(from)?;
+            let n = files.read(path, at, &mut buffer)?;
+            let (files, path) = self.at(to)?;
+            files.append(&buffer[..n])?;
+            at += n;
+            if n < buffer.len() {
+                return files.commit(path);
+            }
+        }
     }
 
     /// The program with this number, or the only one there is.
@@ -840,30 +881,8 @@ fn show(files: &mut Files, path: &str) -> Result<(), FileError> {
     }
 }
 
-/// `write FILE TEXT`
-fn write(files: &mut Files, argument: &str) -> Result<(), FileError> {
-    let (path, text) = argument.split_once(' ').unwrap_or((argument, ""));
-    files.begin()?;
-    files.append(text.trim().as_bytes())?;
-    files.append(b"\n")?;
-    files.commit(path)
-}
-
-/// `copy FROM TO`
-fn copy(files: &mut Files, argument: &str) -> Result<(), FileError> {
-    let Some((from, to)) = argument.split_once(' ') else { return Err(FileError::NotFound) };
-    let mut buffer = [0; 4 * PAGE_SIZE];
-    let mut at = 0;
-    files.begin()?;
-    loop {
-        let n = files.read(from, at, &mut buffer)?;
-        files.append(&buffer[..n])?;
-        at += n;
-        if n < buffer.len() {
-            return files.commit(to.trim());
-        }
-    }
-}
+/// The words of a command. Only spaces divide them: see `words_of` in the library `files`.
+fn words(line: &str) -> impl Iterator<Item = &str> { line.split(' ').filter(|w| *w != "") }
 
 fn help() {
     println!("NAME ...        runs this program. With & at the end, in the background");
@@ -881,6 +900,7 @@ fn help() {
     println!("copy FILE NEW   copies a file");
     println!("folder NAME     makes a folder");
     println!("remove FILE     deletes a file or an empty folder");
+    println!("fat:FILE        is on the second disk, for exchanging files with other computers");
     println!("a number        shows its square");
 }
 
@@ -898,14 +918,15 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         free: FreeMemory { pieces: [Memory { slot: 0, pages: 0, first: 0 }; MOST_PIECES], count: 1 },
         borrowed: [None; MOST_PIECES],
         typed: Typed { keys: [0; 256], first: 0, count: 0, has_ended: false },
-        front: None, incoming: 0, files: None, network: None,
+        front: None, incoming: 0, files: None, exchange: None, network: None,
     };
     let shell = unsafe { &mut *(&raw mut SHELL) };
+    let ours = Memory { slot: OUR_MEMORY, pages, first };
     // Each thread needs slots, both of its own and of ours, and an endpoint.
     let count = threads.min(MOST_THREADS).min((slots - 1) / ALL_SLOTS as usize).min(endpoints - 1)
         .min((our_slots - FIRST as usize) / 2 / FOR_EACH as usize);
     shell.threads.count = count;
-    shell.free.pieces[0] = Memory { slot: OUR_MEMORY, pages, first };
+    shell.free.pieces[0] = ours;
     let mut supply = Slots { slot: SPARE_SLOTS, count: slots };
     let mut endpoints = Endpoints { slot: ENDPOINTS, count: endpoints };
     for t in 0..count {
@@ -916,6 +937,8 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         shell.spare.put_back(slot);
     }
     shell.incoming = shell.spare.take().unwrap();
+    let heap = shell.free.take(HEAP_PAGES, &mut shell.spare).unwrap();
+    HEAP.give(heap, HEAP_AT).unwrap();
 
     if demo != 0 {
         // The busy program sends us a 0 when it is done, so that its output comes first.

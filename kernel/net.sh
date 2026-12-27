@@ -20,12 +20,10 @@ trap 'kill $server $secure 2>/dev/null; rm -rf "$work"' EXIT
 # certificate is on a copy of the disk.
 ./make-disk.sh && cp target/disk.img "$work/disk.img" || exit 1
 key="-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes"
-mkdir "$work/mounted"
 (cd "$work" && openssl req -x509 $key -keyout ca.key -out ca.pem -days 30 -subj "/CN=test authority" &&
     openssl req -x509 $key -keyout server.key -out server.pem -days 10 -subj /CN=server -CA ca.pem -CAkey ca.key \
         -addext subjectAltName=IP:10.0.2.2 -addext basicConstraints=critical,CA:FALSE) 2>"$work/openssl.log" &&
-    hdiutil attach -quiet -nobrowse -mountpoint "$work/mounted" "$work/disk.img" &&
-    cp "$work/ca.pem" "$work/mounted/" && hdiutil detach -quiet "$work/mounted" ||
+    ../tools/disk/target/release/disk put "$work/disk.img" "$work/ca.pem" ca.pem ||
     { cat "$work/openssl.log"; echo "network test: FAILED (cannot make certificates)"; exit 1; }
 export DISK=$work/disk.img
 secret=$(free_port)

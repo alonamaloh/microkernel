@@ -21,9 +21,13 @@ extern crate alloc;
 
 use vstd::prelude::*;
 
+/// For programs that are not verified, and still have to say something for the proofs.
+pub use vstd::prelude::Ghost;
+
 #[path = "../../handles/src/lib.rs"]
 pub mod handles;
 pub mod disk;
+pub mod cache;
 pub mod node;
 pub mod store;
 pub mod tree;
