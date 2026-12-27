@@ -15,8 +15,8 @@ understands, such as:
 > own folder.
 
 - [ ] For files: from the shell, through the file server and the kernel, down to the disk. The plan is in
-      `files/DESIGN.md`. The first of its seven layers is done: it says what a file system is, and
-      that handles keep programs apart. The code does not follow from that yet.
+      `files/DESIGN.md`. Of its seven layers, two are done, and half of the third. No code that runs
+      uses any of this yet.
 - [ ] For the network: a program only connects to what the user has named
 - [ ] For secrets: what is sent with `https` can only be read by the computer with that name
 
@@ -96,6 +96,8 @@ certificates, and no new randomness while the system runs.
 
 Nobody can prove these today, or ever. This part should stay short.
 
+- That disks do what `files/src/disk.rs` says, once we use that: after a flush, everything is safe, and
+  a sector is never written in part. Some cheap disks lie about this.
 - The processor, other hardware, and firmware. For now also QEMU and macOS.
 - That the ciphers are hard to break.
 - That the seed for random numbers is secret, and that the date is right.

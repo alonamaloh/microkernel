@@ -11,8 +11,8 @@ The aim is one complete chain of proofs, from what the user types down to the di
 | | What it is | What we prove | State |
 |---|---|---|---|
 | 1 | What a file system is (`src/lib.rs`) | By a handle, one learns nothing about other files, and changes nothing else | done |
-| 2 | A model of the disk | Nothing: this is what we rely on, see below | |
-| 3 | A tree of blocks on the disk, which works like a large sorted table | It holds what was put there, also after a power failure | |
+| 2 | A model of the disk (`src/disk.rs`) | Nothing: this is what we rely on, see below | done |
+| 3 | A tree of blocks on the disk, which works like a large sorted table | It holds what was put there, also after a power failure | the part for power failures is done (`src/store.rs`), the tree is next |
 | 4 | Folders and files in that table | They behave exactly as layer 1 says | |
 | 5 | The file server: requests, buffers, badges | Every answer is the one from layer 1, for the handle that belongs to the badge | |
 | 6 | The part of the shell that decides who gets which handle | It gives out what the user has named, and nothing else | |
@@ -26,6 +26,7 @@ and whether the disk is full. (And time: how long an answer takes. No theorem he
 - What it says it has read is what was written there last.
 - After a power failure, each write since the last flush has happened, or not, or in part, and
   this in any combination. What was there before the flush is safe.
+- Each sector of 512 bytes is written completely, or not at all. Only the root needs this.
 
 The driver is in between, so it has to be proved later as well. It stays on the list until then.
 
@@ -34,11 +35,12 @@ The driver is in between, so it has to be proved later as well. It stays on the 
 This is the main idea of layer 3, and what makes the proof possible. A change writes new blocks to
 free places: the data, and then all blocks of the tree that lead there. Nothing that is in use is
 touched. At the end, writing a single block, the *root*, makes all of it valid at once. There
-are two places for the root, used in turns, with a number that grows and a checksum. After a power
-failure, the newest complete one counts.
+are two places for the root, used in turns, with a number that grows. After a power failure, the one
+with the highest number counts. All of it is in one sector, so it is never there in part.
 
-So the proof needs no list of all the moments when the power can fail. There is one thing to show:
-everything that the last root leads to is still as it was.
+There is one thing to show: everything that the last root leads to is still as it was. The model
+remembers every state that the disk goes through, and the theorems are about all of them. So they
+cover a power failure at any moment, also in the middle of a function.
 
 - The table is a B-tree: finding something takes a few steps, however many files there are.
 - One table has everything. Its keys are "folder, name" for what is in a folder, and "file, position" for
