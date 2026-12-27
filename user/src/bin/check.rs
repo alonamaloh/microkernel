@@ -3,12 +3,18 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use user::network::NetError;
-use user::session::{self, Helpers, CLOCK, OWN, RANDOMNESS};
+use user::session::{self, Heap, Helpers, CLOCK, OWN, RANDOMNESS};
 use user::{exit, println, FileError, Files, Sender, NEWS};
 
 const MS: u64 = 1_000_000;
+
+#[global_allocator]
+static HEAP: Heap = Heap::new(24, 10);
 
 fn check_clock() {
     println!("the system started {} ms ago", CLOCK.now().unwrap() / MS);
@@ -178,6 +184,39 @@ fn check_helpers() {
     println!("4 helpers worked in my memory");
 }
 
+/// Several threads get pieces of memory of many sizes, and give them back in any order. Nobody
+/// may ever find something else in a piece than what they have written there.
+fn check_heap() {
+    let mut helpers = Helpers::new(4, 34, 1 << 23).unwrap();
+    let seed = RANDOMNESS.next().unwrap() as usize;
+    // At most 50 pieces of 8 KB for each, and one that is on its way. More than 2 MB, so that
+    // large pages have to fit.
+    HEAP.reserve(3 << 20).unwrap();
+    helpers.run(|i| {
+        let mut pieces: Vec<Vec<usize>> = Vec::new();
+        let mut random = seed ^ i;
+        for round in 0..20_000 {
+            random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            let (size, which) = (1 << ((random >> 60) % 13), random >> 33);
+            let mark = round * 4 + i;
+            if pieces.len() < 50 {
+                let piece: Vec<usize> = (0..size / 8 + 1).map(|k| mark + k).collect();
+                pieces.push(piece);
+            } else {
+                let piece = pieces.swap_remove(which % 50);
+                assert!(piece.iter().enumerate().all(|(k, n)| *n == piece[0] + k));
+                assert!(piece[0] % 4 == i, "this belongs to another thread");
+            }
+        }
+    })
+    .unwrap();
+    // More than we have so far, and what does not exist.
+    let mut large: Vec<u8> = Vec::with_capacity(5 << 20);
+    large.resize(5 << 20, 1);
+    assert!(Vec::<u8>::new().try_reserve(1 << 45).is_err());
+    println!("4 threads shared a heap");
+}
+
 #[no_mangle]
 extern "C" fn main() -> ! {
     let mut buffer = [0; 100];
@@ -194,6 +233,7 @@ extern "C" fn main() -> ! {
     check_memory();
     check_randomness();
     check_helpers();
+    check_heap();
     println!("everything works");
     exit()
 }

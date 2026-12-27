@@ -126,6 +126,13 @@ pub fn interrupts_per_core(i: u64) -> Option<(u64, u64)> {
     found
 }
 
+/// The registers of the device that knows the date.
+pub fn calendar() -> Option<u64> {
+    let mut found = None;
+    for_each_reg("pl031@", |v| found = Some(v.range(0).0));
+    found
+}
+
 /// The IOMMU's registers: start and end.
 pub fn iommu() -> Option<(u64, u64)> {
     let mut found = None;

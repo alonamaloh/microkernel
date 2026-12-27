@@ -2,7 +2,7 @@
 # Make the disk image for boot.sh from the folder ../disk and the programs in $programs, if
 # anything has changed. macOS does the work: it is an ordinary FAT32 disk.
 cd "$(dirname "$0")"
-programs="hello primes guess check fetch serve password"
+programs="hello primes guess check fetch serve password date"
 image=target/disk.img
 images=(); for p in $programs; do images+=("../user/target/images/$p"); done
 if [ -f "$image" ] && [ -z "$(find ../disk "${images[@]}" make-disk.sh -newer "$image" 2>/dev/null)" ]; then

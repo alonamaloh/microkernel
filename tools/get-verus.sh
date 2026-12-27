@@ -16,4 +16,5 @@ mv "$tmp/verus-arm64-macos" verus
 rustup toolchain install 1.100.1-aarch64-apple-darwin --profile minimal --no-self-update
 rustup target add aarch64-unknown-none aarch64-unknown-none-softfloat \
     --toolchain 1.100.1-aarch64-apple-darwin
+rustup component add llvm-tools --toolchain 1.100.1-aarch64-apple-darwin
 verus/verus --version

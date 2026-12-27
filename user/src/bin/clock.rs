@@ -1,14 +1,16 @@
 //! The clock server. Only it can read the machine's clock. Others can ask for the time, or
-//! to be told when some time has passed: see `Clock` in the library.
+//! to be told when some time has passed, or for the date: see `Clock` in the library.
 //!
 //! The kernel knows one alarm. We set it for whoever wants to wake up first.
 #![no_std]
 #![no_main]
 
 use core::arch::asm;
-use user::{give_up, stop, Receiver, Sender, CLOCK_NOW, NEWS};
+use user::{give_up, stop, Memory, Receiver, Sender, CLOCK_DATE, CLOCK_NOW, NEWS};
 
 const CLIENTS: Receiver = Receiver(0);
+/// The machine's calendar, a device with a battery. We can only read it.
+const CALENDAR: Memory = Memory::page(1);
 /// From here on, a slot for everybody who sleeps, with what we need to wake them up.
 const FIRST: usize = 16;
 const MOST: usize = 1 << 16;
@@ -88,6 +90,8 @@ extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, our_slots: usize) -> 
     // If there is no room for somebody, we use this slot to say so.
     let last_slot = (FIRST + count) as u64;
     let mut sleepers = Sleepers { list: &mut list[..count], count: 0 };
+    // Its first register counts seconds since 1970.
+    let calendar = CALENDAR.constant_registers(0).ok();
     let (start, per_second) = (clock(), ticks_per_second());
     let mut alarm = u64::MAX;
     loop {
@@ -114,6 +118,9 @@ extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, our_slots: usize) -> 
             // We do not know whom to tell.
         } else if message.value == CLOCK_NOW {
             let _ = Sender(slot).try_send(scale(clock() - start, 1_000_000_000, per_second));
+            let _ = give_up(slot);
+        } else if let (CLOCK_DATE, Some(calendar)) = (message.value, &calendar) {
+            let _ = Sender(slot).try_send(calendar.read32(0) as u64);
             let _ = give_up(slot);
         } else if message.value > CLOCK_NOW || slot == last_slot {
             let _ = Sender(slot).signal();

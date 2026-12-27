@@ -10,7 +10,8 @@ Some things to try:
     primes &                the same without end, in the background
     programs                see what is running
     stop                    stop it
-    fetch http://example.com/   show a web page
+    date                    what day is it?
+    fetch https://www.debian.org/   show a web page
     serve / :80             show this disk to a browser: see README.md
 
 A program can only read the files and folders that you name after it, and change them only

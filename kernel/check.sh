@@ -28,6 +28,11 @@ pids+=($!)
     && echo "ChaCha20 test with the examples of RFC 8439: passed" \
     || { cat target/random_test.log; exit 1; }; } &
 pids+=($!)
+{ (cd ../tls && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
+    cargo test -q --release) >target/tls_test.log 2>&1 \
+    && echo "encryption test with OpenSSL and attacks: passed" \
+    || { cat target/tls_test.log; exit 1; }; } &
+pids+=($!)
 { (cd ../fat && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
     cargo test -q --release) >target/fat_test.log 2>&1 \
     && echo "FAT32 test with a disk from macOS: passed" \

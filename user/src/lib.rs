@@ -174,6 +174,15 @@ impl Sender {
         .map(|m| m.value)
     }
 
+    /// The same, if any number can be an answer. When a server has none, it signals instead.
+    fn call_for_number(self, value: u64, reply: Receiver) -> Result<u64, Error> {
+        let answer = system_call(Call {
+            number: 5, slot: self.0, message: value, reply: reply.0,
+            gift: Some(Gift { slot: reply.0, rights: SEND }), into: None,
+        })?;
+        if answer.badge == NEWS { Err(Error::NoCapability) } else { Ok(answer.value) }
+    }
+
     /// The same, for an answer that brings a capability into slot `into`.
     pub fn call_into(self, value: u64, reply: Receiver, into: u64) -> Result<Message, Error> {
         system_call(Call {
@@ -406,6 +415,11 @@ impl Registers {
 impl Memory {
     pub fn registers(self, place: usize) -> Result<Registers, Error> {
         self.map(place, 2 | 1).map(|address| Registers(self, address))
+    }
+
+    /// If all that we may do is to read them.
+    pub fn constant_registers(self, place: usize) -> Result<Registers, Error> {
+        self.map(place, 2).map(|address| Registers(self, address))
     }
 }
 
@@ -1450,13 +1464,20 @@ pub struct Clock {
     pub reply: Receiver,
 }
 
-/// What a client tells the clock server: this, or how long to wait.
+/// What a client tells the clock server: one of these, or how long to wait.
 pub const CLOCK_NOW: u64 = 1 << 63;
+pub const CLOCK_DATE: u64 = CLOCK_NOW + 1;
 
 impl Clock {
     /// How long the machine has been running.
     pub fn now(self) -> Result<u64, Error> {
         self.server.call(CLOCK_NOW, self.reply)
+    }
+
+    /// The date and time, in seconds since the beginning of 1970, in UTC. This fails if the
+    /// machine does not know.
+    pub fn date(self) -> Result<u64, Error> {
+        self.server.call_for_number(CLOCK_DATE, self.reply)
     }
 
     /// Wait for at least so long.
@@ -1482,11 +1503,7 @@ pub struct Randomness {
 impl Randomness {
     /// This fails if the machine has no source of randomness.
     pub fn next(self) -> Result<u64, Error> {
-        let answer = system_call(Call {
-            number: 5, slot: self.server.0, reply: self.reply.0,
-            gift: Some(Gift { slot: self.reply.0, rights: SEND }), ..Default::default()
-        })?;
-        if answer.badge == NEWS { Err(Error::NoCapability) } else { Ok(answer.value) }
+        self.server.call_for_number(0, self.reply)
     }
 
     /// As many of them as one likes, without asking again.
@@ -1695,6 +1712,9 @@ impl Team {
 /// ends, the shell takes everything back.
 pub mod session {
     use super::*;
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     // What a program finds in its slots. (The console is in slot 0, and 11 to 15 are for the
     // program's own memory and its last words.)
@@ -1801,7 +1821,7 @@ pub mod session {
     }
 
     /// The connections that the argument with this number allows, from 0: to other computers,
-    /// if it is like `http://HOST/PATH` or `HOST:PORT`, or from others, if it is like `:80`.
+    /// if it is like `https://HOST/PATH` or `HOST:PORT`, or from others, if it is like `:80`.
     pub fn given_network(argument: usize) -> Result<network::Network, network::NetError> {
         let i = argument as u64;
         if i >= MOST_GIVEN {
@@ -1814,16 +1834,15 @@ pub mod session {
     /// What such an argument means: a host, and a port. Nothing before the `:` means that
     /// others may connect to us.
     pub fn network_argument(word: &str) -> Option<(&str, u16)> {
-        let (place, is_web) = match word.strip_prefix("http://") {
-            Some(rest) => (rest.split('/').next()?, true),
-            None => (word, false),
-        };
+        let web = [("http://", 80), ("https://", 443)];
+        let web = web.iter().find_map(|(start, port)| Some((word.strip_prefix(start)?, *port)));
+        let place = web.map_or(word, |(rest, _)| rest.split('/').next().unwrap());
         match place.rsplit_once(':') {
             Some((host, port)) if !host.contains([':', '/']) => {
                 let port = port.parse().ok().filter(|p| *p != 0)?;
-                (host != "" || !is_web).then_some((host, port))
+                (host != "" || web.is_none()).then_some((host, port))
             }
-            None if is_web && place != "" => Some((place, 80)),
+            None if place != "" => web.map(|(_, port)| (place, port)),
             _ => None,
         }
     }
@@ -1834,6 +1853,146 @@ pub mod session {
             Message { value: FAILED, .. } => Err(Error::InUse),
             // The answer says which page is the first one, so we know where large ones fit.
             m => Ok(super::Memory { slot, pages, first: m.value as usize }),
+        }
+    }
+
+    /// Memory for things whose sizes we do not know in advance, for Rust's `alloc`. A program
+    /// that wants this says: `#[global_allocator] static HEAP: Heap = Heap::new(FIRST_SLOT, SLOTS);`
+    ///
+    /// It borrows memory from the shell when it needs more, each time as much as it has already.
+    /// So it needs few slots. All sizes are powers of 2, and there is a list of free pieces
+    /// for each size, so everything takes the same few steps, however much there is.
+    ///
+    /// Helpers can use it too. But they have no capabilities, so only the first thread can borrow
+    /// more: before it starts helpers, it should `reserve` what they will need.
+    pub struct Heap {
+        busy: AtomicBool,
+        state: UnsafeCell<HeapState>,
+        first_slot: u64,
+        slots: u64,
+    }
+
+    struct HeapState {
+        /// The first free piece of each size. In each piece is the address of the next one.
+        free: [usize; 48],
+        /// What has never been used: addresses.
+        rest: usize,
+        end: usize,
+        /// How much there is, in pages, and where there is room for more.
+        pages: usize,
+        next: usize,
+        used_slots: u64,
+    }
+
+    // Safe because only whoever has set `busy` looks inside.
+    unsafe impl Sync for Heap {}
+
+    /// Far away from everything else: pages from here on.
+    const HEAP_AT: usize = 1 << 28;
+
+    impl Heap {
+        pub const fn new(first_slot: u64, slots: u64) -> Heap {
+            let state = HeapState { free: [0; 48], rest: 0, end: 0, pages: 0, next: HEAP_AT, used_slots: 0 };
+            Heap { busy: AtomicBool::new(false), state: UnsafeCell::new(state), first_slot, slots }
+        }
+
+        fn with<R>(&self, f: impl FnOnce(&mut HeapState) -> R) -> R {
+            while self.busy.swap(true, Ordering::Acquire) {
+                let _ = yield_now();
+            }
+            let result = f(unsafe { &mut *self.state.get() });
+            self.busy.store(false, Ordering::Release);
+            result
+        }
+
+        /// Which list, for pieces of at least this size and alignment. Large pieces begin with
+        /// a page, and small ones at a multiple of their size.
+        fn list(layout: Layout) -> Option<usize> {
+            let size = layout.size().max(layout.align()).max(16).checked_next_power_of_two()?;
+            let list = size.trailing_zeros() as usize;
+            (list < 48 && layout.align() <= PAGE_SIZE).then_some(list)
+        }
+
+        /// Have at least so many bytes that nobody has used yet.
+        pub fn reserve(&self, bytes: usize) -> Result<(), Error> {
+            self.with(|s| {
+                if bytes <= s.end - s.rest { Some(()) } else { self.grow(s, bytes) }
+            })
+            .ok_or(Error::InUse)
+        }
+
+        /// Get more memory: at least so many bytes, all together.
+        fn grow(&self, s: &mut HeapState, needed: usize) -> Option<()> {
+            let needed = needed.div_ceil(PAGE_SIZE);
+            if s.used_slots == self.slots {
+                return None;
+            }
+            // If there is not that much, then what we need may still be there.
+            for pages in [needed.max(256).max(s.pages), needed] {
+                let slot = self.first_slot + s.used_slots;
+                let Ok(memory) = memory(pages, slot) else { continue };
+                s.used_slots += 1;
+                // Large pages do not fit everywhere. So this need not come right after the last.
+                let place = memory.good_place(s.next);
+                let mut view = memory.write(place).ok()?;
+                s.next = place + pages;
+                s.pages += pages;
+                s.cut_rest();
+                s.rest = view.as_mut_ptr() as usize;
+                s.end = s.rest + pages * PAGE_SIZE;
+                core::mem::forget(view);
+                return Some(());
+            }
+            None
+        }
+    }
+
+    impl HeapState {
+        fn put(&mut self, piece: usize, list: usize) {
+            unsafe { *(piece as *mut usize) = self.free[list] };
+            self.free[list] = piece;
+        }
+
+        /// Make free pieces out of what has never been used, as large as possible.
+        fn cut_rest(&mut self) {
+            while self.rest + 16 <= self.end {
+                let mut list = (self.end - self.rest).ilog2();
+                // Small ones have to begin at a multiple of their size.
+                if self.rest % PAGE_SIZE != 0 {
+                    list = list.min(self.rest.trailing_zeros());
+                }
+                self.put(self.rest, list as usize);
+                self.rest += 1 << list;
+            }
+        }
+    }
+
+    unsafe impl GlobalAlloc for Heap {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let Some(list) = Self::list(layout) else { return core::ptr::null_mut() };
+            self.with(|s| {
+                let piece = s.free[list];
+                if piece != 0 {
+                    s.free[list] = unsafe { *(piece as *const usize) };
+                    return piece as *mut u8;
+                }
+                let size = 1 << list;
+                loop {
+                    let piece = s.rest.next_multiple_of(size.min(PAGE_SIZE));
+                    if piece + size <= s.end {
+                        s.rest = piece + size;
+                        return piece as *mut u8;
+                    }
+                    if self.grow(s, size).is_none() {
+                        return core::ptr::null_mut();
+                    }
+                }
+            })
+        }
+
+        unsafe fn dealloc(&self, piece: *mut u8, layout: Layout) {
+            let list = Self::list(layout).unwrap();
+            self.with(|s| s.put(piece as usize, list))
         }
     }
 

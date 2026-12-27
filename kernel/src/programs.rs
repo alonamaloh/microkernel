@@ -7,7 +7,7 @@
 //!   - `hostile`, with programs that try to break out: see attack.sh
 
 use crate::image::Image;
-use crate::{free_page, image, log, pci};
+use crate::{device_tree, free_page, image, log, pci};
 use core::ops::Range;
 use kernel::captable::Segment;
 use kernel::ipc::{Cap, Caps, Kind, Object, BOOT_SLOTS};
@@ -273,7 +273,8 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List 
 
     // It needs a slot for everybody who sleeps.
     let clock_slots = l.supplies.slots.len() / 32;
-    l.add(image!("clock"), 3, clock_slots, slots([receive(TO_CLOCK)])).is = Role::Clock;
+    let calendar = device_tree::calendar().and_then(|address| constant(address, true));
+    l.add(image!("clock"), 3, clock_slots, slots([receive(TO_CLOCK), calendar])).is = Role::Clock;
 
     l.add(image!("randomness"), 2, few, slots([receive(TO_RANDOMNESS)])).is = Role::Randomness;
 

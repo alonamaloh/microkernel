@@ -6,7 +6,8 @@ runs in QEMU.
 
 ## Getting started
 
-You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`).
+You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`). Some tests also
+need OpenSSL (`brew install openssl`).
 
     tools/get-verus.sh      # once: fetch the exact Verus version we use
     tools/get-z3.sh         # once: and a newer solver than the one it comes with
@@ -29,9 +30,9 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
 
 After booting, there is a small shell, and `help` shows what it knows. It runs programs from
 the disk: try `guess`, or `primes 3000000 4`. With `&` at the end, they run in the
-background. Ctrl-C stops the one in front. `fetch http://example.com/` shows a web page, and
+background. Ctrl-C stops the one in front. `fetch https://www.debian.org/` shows a web page, and
 after `PORT=8080 ./boot.sh`, `serve / :80` lets a browser on the Mac see the disk at
-http://localhost:8080. (There is no encryption yet, so `https` does not work.) The disk is made from the folder `disk/`, so you can put files there.
+http://localhost:8080. The disk is made from the folder `disk/`, so you can put files there.
 Changes are lost at the end, except with `KEEP=1 ./boot.sh`. (Then they last until something
 in that folder or our programs changes, as the disk is made anew.) Ctrl-D ends the session;
 Ctrl-A followed by X stops QEMU at any time.
@@ -105,7 +106,7 @@ for reading. Its theorem says that nobody ever gets a wider one like that. All e
 whoever gives out handles. Our shell gives each program a folder of its own, `data/NAME`, and
 the files and folders that you name after it: only for reading, unless there is a `+` before
 the name. The network server works in the same way: a program can only connect to what you
-name, as in `fetch http://example.com/`. Another shell could have users instead, or anything else.
+name, as in `fetch https://www.debian.org/`. Another shell could have users instead, or anything else.
 
 `random/` is verified too: it makes random numbers with ChaCha20. The proof says that it computes
 exactly what the first half of the file describes, which one can compare with RFC 8439, that it
@@ -117,6 +118,12 @@ erases its own copy. Without a seed, that server refuses to answer. See `Randomn
 `fat/` reads and writes disks with the FAT32 file system. It is tested, but not verified, and it need
 not be trusted either: only the file server uses it, which is an ordinary program. The same is true of the library
 [smoltcp](https://github.com/smoltcp-rs/smoltcp), which `net.rs` uses for TCP/IP.
+
+`tls/` makes encrypted connections for `https`, with the libraries
+[rustls](https://github.com/rustls/rustls) and [ring](https://github.com/briansmith/ring) and Mozilla's
+list of certificate authorities, which is part of the program: updating it means building a new
+version. This runs in the program that wants to talk, so not even the network server sees the
+text. It needs random numbers and the date, and refuses to connect without them.
 
 Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `cores.rs`, `mmu.rs`, `iommu.rs`, `pci.rs`, `programs.rs`,
 `device_tree.rs`, `image.rs`, `log.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
@@ -135,7 +142,7 @@ A program that others start is made in another way: add its name to `children` i
 `user/build.sh`. See `parent.rs` and `child.rs`.
 
 To put a program on the disk, add it to `programs` in `kernel/make-disk.sh` too. It can
-print, read what the user types, ask the clock server, get random numbers, read files, use the network, and
+print, read what the user types, ask the clock server for the time and date, get random numbers, have a heap, read files, use the network, and
 borrow memory and more threads from the shell: see `session` in the library, and `primes.rs`.
 
 `trial/` is the first experiment with Verus, kept for reference.

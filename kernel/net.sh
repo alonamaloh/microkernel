@@ -1,6 +1,6 @@
 #!/bin/bash
 # Boot the normal system, and test its network: it fetches something from this Mac, and this
-# Mac fetches things from it. Everything stays on this Mac. Skips the proofs.
+# Mac fetches things from it. Everything stays on this Mac. Skips the proofs. This needs OpenSSL.
 #   ./net.sh [hvf|tcg]
 cd "$(dirname "$0")"
 ../user/build.sh || exit 1
@@ -15,7 +15,23 @@ port=$(free_port) ours=$(free_port)
 for ((i = 0; i < 20000; i++)); do echo "line $i of a longer text"; done >"$work/long.txt"
 python3 -m http.server "$ours" --bind 127.0.0.1 --directory "$work" >/dev/null 2>&1 &
 server=$!
-trap 'kill $server 2>/dev/null; rm -rf "$work"' EXIT
+trap 'kill $server $secure 2>/dev/null; rm -rf "$work"' EXIT
+# The same with encryption, by OpenSSL. Our own certificate authority vouches for it, and its
+# certificate is on a copy of the disk.
+./make-disk.sh && cp target/disk.img "$work/disk.img" || exit 1
+key="-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes"
+mkdir "$work/mounted"
+(cd "$work" && openssl req -x509 $key -keyout ca.key -out ca.pem -days 30 -subj "/CN=test authority" &&
+    openssl req -x509 $key -keyout server.key -out server.pem -days 10 -subj /CN=server -CA ca.pem -CAkey ca.key \
+        -addext subjectAltName=IP:10.0.2.2 -addext basicConstraints=critical,CA:FALSE) 2>"$work/openssl.log" &&
+    hdiutil attach -quiet -nobrowse -mountpoint "$work/mounted" "$work/disk.img" &&
+    cp "$work/ca.pem" "$work/mounted/" && hdiutil detach -quiet "$work/mounted" ||
+    { cat "$work/openssl.log"; echo "network test: FAILED (cannot make certificates)"; exit 1; }
+export DISK=$work/disk.img
+secret=$(free_port)
+(cd "$work" && exec openssl s_server -quiet -WWW -accept "127.0.0.1:$secret" -cert server.pem -key server.key) \
+    </dev/null >/dev/null 2>&1 &
+secure=$!
 log=$work/log
 wait_for() { # until this has been printed, but not for ever
     for ((i = 0; i < 300; i++)); do
@@ -28,6 +44,9 @@ wait_for() { # until this has been printed, but not for ever
     # The Mac is 10.0.2.2 for the system.
     printf 'fetch http://10.0.2.2:%s/long.txt\r' "$ours"
     wait_for 'bytes from 10.0.2.2'
+    printf 'fetch https://10.0.2.2:%s/long.txt ca.pem\r' "$secret"
+    wait_for 'bytes from 10.0.2.2, encrypted'
+    printf 'fetch https://10.0.2.2:%s/long.txt\r' "$secret"
     printf 'check welcome.txt +new.txt nothing 10.0.2.2:%s\r' "$ours"
     wait_for 'everything works'
     printf 'fetch http://10.0.2.2:1/\rserve /\rserve / :80\r'
@@ -52,7 +71,8 @@ same=$(seq 1 100 | xargs -P 4 -I{} bash -c 'get programs/check | cmp -s - "$imag
 touch "$work/done"
 wait $system
 fetched=$(grep -c '^line [0-9]* of a longer text' "$log")
-[ "$fetched" = 20000 ] || bad="what the system fetched: $fetched lines of 20000"
+[ "$fetched" = 40000 ] || bad="what the system fetched: $fetched lines of 40000"
+grep -q 'nobody whom we trust vouches for this computer' "$log" || bad="an unknown authority"
 for line in 'I can only connect to where you said' 'everything works'; do
     grep -q "$line" "$log" || bad="what a program may do: $line"
 done
@@ -60,5 +80,23 @@ grep -q 'which folder may others see' "$log" || bad="serving without permission"
 grep -q 'does not accept this connection' "$log" || bad="a port where nobody listens"
 [ "$(grep -c 'waiting for browsers' "$log")" = 2 ] || bad="a second server"
 grep -q '^kernel: goodbye' "$log" || bad="the end"
+# Machines that believe it is 2040, or 2020, or that have no random numbers, must refuse.
+refuse() { # name, options for QEMU
+    {
+        for ((i = 0; i < 300; i++)); do grep -q 'Ctrl-D ends' "$work/$1" 2>/dev/null && break; sleep 0.1; done
+        printf 'fetch https://10.0.2.2:%s/long.txt ca.pem\rhello\r' "$secret"
+        for ((i = 0; i < 300; i++)); do grep -q 'loaded from the disk' "$work/$1" && break; sleep 0.1; done
+        printf '\004'
+    } | CORES=2 tests/limit 60 ./boot.sh "$accel" "$kernel" "${@:2}" >"$work/$1" 2>&1
+}
+accel="${1:-hvf}"
+refuse 2040 -rtc base=2040-01-01 & a=$!
+refuse 2020 -rtc base=2020-01-01 & b=$!
+refuse seedless -machine dtb-randomness=off & c=$!
+wait $a $b $c
+grep -q 'its certificate has expired' "$work/2040" || bad="an old certificate"
+grep -q 'its certificate is not valid yet' "$work/2020" || bad="a certificate from the future"
+grep -q 'no encrypted connection: failed to get random bytes' "$work/seedless" || bad="no random numbers"
+grep -q 'of a longer text' "$work/2040" "$work/2020" "$work/seedless" && bad="a page that nobody should get"
 if [ -z "$bad" ]; then echo "network test: passed"
 else tail -20 "$log" | cut -c1-150; echo "network test: FAILED ($bad)"; exit 1; fi

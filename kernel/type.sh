@@ -100,7 +100,7 @@ for line in 'Welcome! This text is a file on the disk.' 'there is no such file' 
     'my arguments are "welcome.txt new/check.txt nothing"' 'all alarms came' 'check was here' \
     'there is no way out of my own folder' 'I can lend a part of it, and take that back' \
     'I can read the file that you have named' 'I can change the file with a + before its name' ' *4  a note' 'my arguments are ""' \
-    'I can borrow memory' 'I can get random numbers' '4 helpers worked in my memory' 'everything works' \
+    'I can borrow memory' 'I can get random numbers' '4 helpers worked in my memory' '4 threads shared a heap' 'everything works' \
     '9592 prime numbers below 100000, found by 3 threads in [0-9]* ms' \
     '\[1\] primes  *[0-9]* KB  *1 threads' '\[1\] primes continues in the background' \
     '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' \
