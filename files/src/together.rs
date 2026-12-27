@@ -4,8 +4,8 @@
 //! does, whatever all others do, and in whatever order.
 //!
 //! What still connects the two without a proof: `Post`, which makes the system calls in
-//! user/src/bin/files.rs. `fits` says what it has to do. And the shell, which gives a program its
-//! first badges: `begins_with_named` says which.
+//! user/src/bin/files.rs. `fits` says what it has to do. And `Hands`, which does the same for the
+//! launcher: that gives a program its first badges.
 
 #[allow(unused_imports)] // only proofs use them
 use crate::contract::*;
@@ -13,6 +13,8 @@ use crate::disk::Device;
 use crate::front::*;
 #[allow(unused_imports)]
 use crate::handles::*;
+#[cfg(verus_keep_ghost)]
+use crate::launch::{allows_file, full_path, FileRight};
 #[cfg(verus_keep_ghost)]
 use crate::volume::{always_safe, lemma_files_are_tree};
 #[cfg(verus_keep_ghost)]
@@ -75,6 +77,40 @@ pub open spec fn begins_with_named<D: Device, P: Post>(
     all: Seq<Moment>, log: Seq<Round<D, P>>, at: Seq<int>, mine: spec_fn(int) -> bool, from: int, program: Seq<u8>, line: Seq<u8>) -> bool {
     forall|b: u64, r: int| #[trigger] has(all, mine, from, b) && 0 <= r < log.len() && from <= at[r] && (r == 0 || at[r - 1] < from)
         ==> is_fine(program, line, #[trigger] log[r].old.server.table, b)
+}
+
+/// WHAT THE LAUNCHER GIVES IS NAMED. It asks the file server for a handle, with its own handle for the whole
+/// disk. If its rules allow this right (`allows_file`, see `is_right` in `launch.rs`), then the new
+/// badge is fine. So a program begins as `begins_with_named` says.
+pub proof fn theorem_launcher_gives_named(program: Seq<u8>, line: Seq<u8>, f: FileRight, new: Table, old: Table, ours: u64, i: int, made: u64)
+    requires
+        allows_file(program, line, f), !f.exchange, inv(new@), inv(old@),
+        old.is_at(ours, i), old@.handles[i].place() == Seq::<u8>::empty(),
+        is_made_from(new, old, ours, f.path, f.may_change, false, made),
+    ensures is_fine(program, line, new, made),
+{
+    let j = made as int % SIZE as int;
+    lemma_number_of(new@, j);
+    assert forall|k: int| #[trigger] new.is_at(made, k) implies is_covered(program, line, new@.handles[k]) by {
+        lemma_one_handle(new@, j, k);
+        assert forall|x: int| #[trigger] old.is_at(ours, x) implies x == i by { lemma_one_handle(old@, i, x); }
+        let r = Right { path: full_path(f), may_change: f.may_change };
+        assert(is_named(program, line, r));
+        assert(new@.handles[j].place() == f.path);
+        let t = top(new@.handles[j]);
+        assert(t.subrange(0, t.len() as int) =~= t);
+    }
+}
+
+/// A number belongs to one place in the table.
+proof fn lemma_one_handle(v: State, i: int, j: int)
+    requires inv(v), 0 <= i < SIZE, 0 <= j < SIZE, v.handles[i].live(), v.handles[j].live(), v.handles[i].number() == v.handles[j].number(),
+    ensures i == j,
+{
+    let (g, h) = (v.handles[i], v.handles[j]);
+    assert(g.number() == g.serial() * SIZE + i && h.number() == h.serial() * SIZE + j);
+    assert(i == j) by (nonlinear_arith)
+        requires g.serial() * SIZE + i == h.serial() * SIZE + j, 0 <= i < SIZE, 0 <= j < SIZE, SIZE == 512;
 }
 
 // ------------------------------------------------------ 2. What follows

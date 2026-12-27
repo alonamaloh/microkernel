@@ -16,7 +16,7 @@ understands, such as:
 
 - [ ] For files: from the shell, through the file server and the kernel, down to the disk. This
       is proved for the file server and the kernel together, for every run of the machine. Missing are
-      the system calls of the file server, the shell, and the disk driver: see `files/DESIGN.md`.
+      the system calls of the file server and of the launcher, and the disk driver: see `files/DESIGN.md`.
 - [ ] For the network: a program only connects to what the user has named
 - [ ] For secrets: what is sent with `https` can only be read by the computer with that name
 
@@ -26,7 +26,7 @@ For the other two, we have only pieces: the theorems about the kernel, and the r
 
 - [ ] **Secrets.** We prove who can have memory in their address space. We do not prove that
       nothing leaks in another way: through results of system calls, or through memory that
-      somebody passes on without clearing it. (The shell clears what it lends. The kernel does
+      somebody passes on without clearing it. (The launcher clears what it lends. The kernel does
       not clear anything for programs.)
 - [ ] **Timing.** Programs can learn something by measuring how long things take. Processors do
       not promise enough for a complete proof, but one can make this harder.
@@ -61,8 +61,9 @@ If something here is wrong, then they may not be true for the real machine.
 
 The kernel keeps them apart, whatever they do. But each can damage what it has been trusted with.
 
-- [ ] **The launcher** (503 lines) starts programs: which rights a command gives is proved, but not that the
-      launcher gives exactly these to the program. The next step is in `user/SHELL.md`.
+- [ ] **The launcher** (405): what it gives to which program is proved, and that threads are empty in between. Only its
+      system calls are left. If they are wrong, a program could get what is meant for another, or see what
+      another has left in memory.
 - [ ] **The shell** (419): it speaks for the user, so it can change all files, or run another command than the one
       typed. But the kernel keeps it from giving rights to programs, whatever it does.
 - [ ] **The file server** (135): only its system calls are left. If they are wrong, an answer could go to the
@@ -112,7 +113,8 @@ Nobody can prove these today, or ever. This part should stay short.
 
 ## In which order?
 
-1. The missing connections in the chain for files: the shell, the file server's system calls, the disk driver
+1. The missing connections in the chain for files: the disk driver, and the system calls of the file server
+   and the launcher
 2. The kernel's missing promises: secrets, then availability
 3. Prove or remove most of the unverified code in the kernel
 4. Ciphers, TLS and certificates

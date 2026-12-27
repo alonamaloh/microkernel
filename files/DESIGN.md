@@ -18,7 +18,8 @@ The aim is one complete chain of proofs, from what the user types down to the di
 | 6 | Which rights a command gives (`src/whole.rs`) | What the user has named, and nothing else | done |
 | 7 | From messages to answers (`src/front.rs`) | Every single answer is right for the badge of its message | done |
 | 8 | The kernel's part (`kernel/src/promises.rs`) | Badges are genuine and come from the server, and nobody else sees its buffers, in every run of the machine | done |
-| 9 | All of it together (`src/together.rs`) | The sentence at the top, whatever all programs do, and in whatever order | done, except for the connections below |
+| 9 | Starting and ending programs (`src/launch.rs`) | At any moment, each thread has only what its command line names, and unused threads have nothing | done |
+| 10 | All of it together (`src/together.rs`) | The sentence at the top, whatever all programs do, and in whatever order | done, except for the connections below |
 
 ## How the kernel and the file server fit together
 
@@ -45,9 +46,9 @@ These steps from the theorems to the running system are not proved:
 - **`user/src/bin/files.rs`** (about 135 lines) makes the system calls for the library. It has to do what the
   library says at `Post`, and what `is_careful` and `fits` say. For example, it must answer whoever has
   sent the message, and must have taken back a buffer before the library looks at it.
-- **`user/src/bin/launcher.rs`** asks for the rights that the library lists, and gives them to the program that
-  it starts, and to nobody else (`begins_with_named`). It may give fewer: words that mean something in the
-  network are no files.
+- **`user/src/bin/launcher.rs`** (about 405 lines) makes the system calls for starting and ending programs. It
+  has to do what the library says at `Hands`, in `src/launch.rs`. For example, `give_file` must give exactly
+  this right, to exactly this thread, without `GRANT`.
 - **The disk driver** has to be right, and the disk as in our model.
 - **`Volume::open`** relies on this: if a disk looks like one of ours, then only our code has written to it.
 - **The two halves are two theorems.** They share the text of the contract, but no tool checks that the

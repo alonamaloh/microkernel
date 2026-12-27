@@ -97,6 +97,7 @@ pub open spec fn gives(all: Seq<Grant>, i: int, r: Right) -> bool {
 pub fn grants(program: &[u8], line: &[u8]) -> (r: Vec<Grant>)
     ensures
         forall|i: int| 0 <= i < r@.len() ==> is_named(program@, line@, (#[trigger] r@[i]).right()),
+        forall|i: int| 0 <= i < r@.len() ==> ((#[trigger] r@[i]).word matches Some(k) ==> k < MOST_NAMED),
         forall|i: int| 0 <= i < words_of(line@).len() && i < MOST_NAMED ==>
             gives(r@, i, right_of(#[trigger] words_of(line@)[i])),
 {
@@ -110,6 +111,7 @@ pub fn grants(program: &[u8], line: &[u8]) -> (r: Vec<Grant>)
             i <= words@.len(), i <= MOST_NAMED, words@.len() == words_of(line@).len(),
             forall|j: int| 0 <= j < words@.len() ==> (#[trigger] words@[j])@ == words_of(line@)[j],
             forall|j: int| 0 <= j < all@.len() ==> is_named(program@, line@, (#[trigger] all@[j]).right()),
+            forall|j: int| 0 <= j < all@.len() ==> ((#[trigger] all@[j]).word matches Some(k) ==> k < MOST_NAMED),
             all@.len() == own.len() + i,
             forall|j: int| 0 <= j < i ==> (#[trigger] all@[own.len() + j]).word == Some(j as usize)
                 && all@[own.len() + j].right() == right_of(words_of(line@)[j]),
@@ -184,7 +186,7 @@ fn own_folder_of(program: &[u8]) -> (r: Option<Vec<u8>>)
     Some(path)
 }
 
-fn split_words(line: &[u8]) -> (r: Vec<Vec<u8>>)
+pub fn split_words(line: &[u8]) -> (r: Vec<Vec<u8>>)
     ensures r@.len() == words_of(line@).len(), forall|j: int| 0 <= j < r@.len() ==> (#[trigger] r@[j])@ == words_of(line@)[j],
 {
     let ghost s = line@;
