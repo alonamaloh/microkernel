@@ -24,10 +24,11 @@ For the other two, we have only pieces: the theorems about the kernel, and the r
 
 ## 1. Promises that the kernel does not make
 
-- [ ] **Secrets.** We prove who can have memory in their address space. We do not prove that
-      nothing leaks in another way: through results of system calls, or through memory that
-      somebody passes on without clearing it. (The launcher clears what it lends. The kernel does
-      not clear anything for programs.)
+- [ ] **Secrets.** Proved: who can have memory in their address space, and that the answers to a program's own
+      system calls depend only on a short list of things that it has capabilities for (`theorem_answers`
+      in `kernel/src/secrets.rs`). Not proved: that others can change the things on this list only if the policy
+      lets them, so that one could follow a secret over many steps. And programs can pass on memory without
+      clearing it. (The launcher clears what it lends. The kernel does not clear anything for programs.)
 - [ ] **Timing.** Programs can learn something by measuring how long things take. Processors do
       not promise enough for a complete proof, but one can make this harder.
 - [ ] **Availability.** A busy program with high priority keeps all below it from running.

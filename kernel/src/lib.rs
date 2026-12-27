@@ -12,6 +12,7 @@ pub mod ipc;     // portable: threads, queues, messages, scheduling
 pub mod lock;    // portable: the kernel lock, and the way into the kernel
 pub mod promises; // portable: what a server can rely on
 pub mod rings;   // portable: which slots hold capabilities for the same object
+pub mod secrets; // proofs only: what a program can learn from the kernel
 pub mod sizes;   // proofs only: how many cores, threads and endpoints there are
 pub mod space;   // Arm-specific: the page tables of one address space
 pub mod spaces;  // portable: all address spaces

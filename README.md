@@ -52,6 +52,7 @@ begin with `fat:`, as in `copy fat:readme.txt mine.txt`.
 | `system.rs` | The main theorems, about every possible run of the whole machine |
 | `ipc.rs` | Threads, endpoints, capabilities, messages, scheduling |
 | `promises.rs` | What a server can rely on: genuine badges, and buffers that nobody else sees |
+| `secrets.rs` | What a program can learn from the answers of the kernel: a short list |
 | `lock.rs` | The kernel lock, for which cores queue, and the one way into the kernel |
 | `captable.rs` | The slots for capabilities of all threads |
 | `context.rs` | Saved registers and system-call decoding |
