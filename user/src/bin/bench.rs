@@ -79,7 +79,6 @@ fn launch(ours: &mut Ours, index: usize, program: &[u8], gift: Gift, memory: Mem
 
 fn finish(ours: &mut Ours, thread: Thread, loaded: Loaded, some: Slots) -> Memory {
     let memory = thread.clean_up(loaded).unwrap();
-    thread.unequip().unwrap();
     ours.slots.put_back(some).unwrap();
     memory
 }

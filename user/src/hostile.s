@@ -668,7 +668,12 @@ threads:
     pass_page 7, 9, 2, 6
     pass_page 7, 9, 8, 6
     strip 10, 6                 // not this one
+    strip 9, 6                  // and this only when the thread has no slots
+    take_from_thread 4, 0
+    unequip 8, 0
     strip 9, 0
+    equip 8, 14, 0              // again with our page in its slot 0
+    pass_to_thread 4, 8, 0, 0
     furnish 10, 0
     mov  x8, #9
     map_page 0, 0x40000000, 1
@@ -678,6 +683,8 @@ threads:
     unmap_page 0, 0
     take_from_thread 5, 6       // we have a page there, which would be lost
     take_from_thread 4, 0
+    strip 10, 6                 // first it has to lose its slots
+    unequip 8, 0
     strip 10, 0
     mov  x8, #0                 // for ourselves again
     map_page 10, 0x50000000, 1    // that is ours again too

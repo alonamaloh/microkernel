@@ -49,6 +49,8 @@ pub enum Error {
     CannotMap,
     InUse,
     Revoked,
+    /// There is more to do: make the same call again.
+    Unfinished,
 }
 
 fn check(result: u64) -> Result<(), Error> {
@@ -60,6 +62,7 @@ fn check(result: u64) -> Result<(), Error> {
         5 => Err(Error::CannotMap),
         6 => Err(Error::InUse),
         7 => Err(Error::Revoked),
+        8 => Err(Error::Unfinished),
         _ => Err(Error::BadCall),
     }
 }
@@ -359,6 +362,16 @@ impl Drop for WriteView {
     }
 }
 
+/// The kernel does long work in pieces, so that it can do other things in between.
+fn until_finished(mut piece: impl FnMut() -> Result<(), Error>) -> Result<(), Error> {
+    loop {
+        match piece() {
+            Err(Error::Unfinished) => {}
+            result => return result,
+        }
+    }
+}
+
 /// Take back all copies of what we own in this slot, also if somebody waits there.
 pub fn revoke(slot: u64) -> Result<(), Error> {
     page_call(10, slot, 0, 1)
@@ -465,12 +478,12 @@ pub const LAST_WORDS: u64 = SLOTS - 1;
 impl Thread {
     /// Give it slots for capabilities. It must not have any yet.
     pub fn equip(self, slots: Slots) -> Result<(), Error> {
-        page_call(23, self.0, slots.slot, 0)
+        until_finished(|| page_call(23, self.0, slots.slot, 0))
     }
 
     /// Take them back. They have to be empty.
     pub fn unequip(self) -> Result<(), Error> {
-        page_call(24, self.0, 0, 0)
+        until_finished(|| page_call(24, self.0, 0, 0))
     }
 
     /// Put a capability in one of its slots.
@@ -585,18 +598,12 @@ impl Thread {
         Ok(loaded)
     }
 
-    /// Stop it, take back our memory, and empty its slots.
+    /// Stop it, and take back our memory and the slots that it had.
     pub fn clean_up(self, loaded: Loaded) -> Result<Memory, Error> {
         self.stop()?;
         let pieces = || loaded.pieces.iter().take(loaded.used).flatten();
         for piece in pieces().skip(1) {
             piece.take_back(true)?;
-        }
-        // Now nothing is mapped any more, so it needs no page tables.
-        self.strip(loaded.pieces[0].unwrap())?;
-        let mut memory = loaded.rest;
-        for piece in pieces().rev() {
-            memory = piece.merge(memory)?;
         }
         for slot in 0..SLOTS {
             match page_call_for(self.0 + 1, 9, slot, 0, 0) {
@@ -604,6 +611,13 @@ impl Thread {
                 Err(Error::InUse) => return Err(Error::InUse),
                 _ => {} // gone, or there was nothing
             }
+        }
+        self.unequip()?;
+        // Now it cannot have anything mapped, so it needs no page tables.
+        self.strip(loaded.pieces[0].unwrap())?;
+        let mut memory = loaded.rest;
+        for piece in pieces().rev() {
+            memory = piece.merge(memory)?;
         }
         Ok(memory)
     }

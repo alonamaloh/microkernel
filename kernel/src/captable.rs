@@ -137,6 +137,14 @@ impl CapTable {
         self.segments[t].count
     }
 
+    pub fn segment(&self, t: usize) -> (s: Segment)
+        requires self.inv(), t < threads(),
+        ensures s == self.segs()[t as int], s.first + s.count <= slots(),
+    {
+        proof { reveal(CapTable::inv); }
+        self.segments[t]
+    }
+
     pub fn get(&self, t: usize, i: usize) -> (c: Option<Cap>)
         requires self.inv(), t < threads(),
         ensures
@@ -390,23 +398,37 @@ impl CapTable {
             !#[trigger] within(segments[u], x)
     }
 
-    /// Give a thread that has no slots these. That fails if some belong to somebody.
-    pub fn assign(&mut self, t: usize, s: Segment) -> (ok: bool)
+    /// Give thread `t` the `n` slots that come after the ones it has. If it has none, it
+    /// gets the ones from `first`. This fails if some belong to somebody.
+    pub fn grow(&mut self, t: usize, first: usize, n: usize) -> (ok: bool)
         requires
-            old(self).inv(), t < threads(), s.first + s.count <= slots(),
-            old(self).segments@[t as int].count == 0,
+            old(self).inv(), t < threads(),
+            old(self).segments@[t as int].count == 0 || old(self).segments@[t as int].first == first,
+            first + old(self).segments@[t as int].count + n <= slots(),
         ensures
             final(self).inv(), final(self).caps() == old(self).caps(),
-            ok == Self::is_free(old(self).segments@, s),
-            final(self).segments@ == (if ok { old(self).segments@.update(t as int, s) }
-                else { old(self).segments@ }),
+            ({
+                let have = old(self).segments@[t as int].count;
+                let more = Segment { first: (first + have) as usize, count: n };
+                &&& ok == Self::is_free(old(self).segments@, more)
+                &&& final(self).segments@ == (if ok {
+                        old(self).segments@.update(
+                            t as int, Segment { first, count: (have + n) as usize })
+                    } else { old(self).segments@ })
+            }),
     {
         proof { reveal(CapTable::inv); }
+        let have = self.segments[t].count;
+        let s = Segment { first: first + have, count: n };
+        let ghost more = Segment { first: (first + have) as usize, count: n };
         let mut x = s.first;
         while x < s.first + s.count
             invariant
                 self.inv(), s.first <= x <= s.first + s.count <= slots(),
-                self.holders@.len() == slots(), *self == *old(self),
+                self.holders@.len() == slots(), *self == *old(self), more == s,
+                more == (Segment {
+                    first: (first + old(self).segments@[t as int].count) as usize, count: n,
+                }),
                 forall|y: int| s.first <= y < x ==> #[trigger] self.holders@[y] == NOBODY,
             decreases s.first + s.count - x,
         {
@@ -415,6 +437,12 @@ impl CapTable {
                     reveal(CapTable::inv);
                     assert(within(s, x as int)
                         && within(self.segments@[self.holders@[x as int] as int], x as int));
+                    let u = self.holders@[x as int] as int;
+                    assert(0 <= u < threads());
+                    assert(more.first == s.first && more.count == s.count);
+                    assert(within(more, x as int) && within(self.segments@[u], x as int));
+                    assert(!Self::is_free(self.segments@, more));
+                    assert(self.segments@ == old(self).segments@);
                 }
                 return false;
             }
@@ -440,59 +468,95 @@ impl CapTable {
             self.holders[x] = t;
             x += 1;
         }
-        self.segments[t] = s;
-        proof { self.lemma_resized(*old(self), t as int, s); }
+        let new = Segment { first, count: have + n };
+        self.segments[t] = new;
+        proof { self.lemma_resized(*old(self), t as int, new); }
         true
     }
 
-    /// Take away all slots of a thread. They have to be empty.
-    pub fn release(&mut self, t: usize)
+    /// Are the last `n` slots of this thread empty?
+    pub fn are_last_empty(&self, t: usize, n: usize) -> (b: bool)
+        requires self.inv(), t < threads(), n <= self.segs()[t as int].count,
+        ensures
+            b == forall|i: int| self.segs()[t as int].count - n <= i < slots() ==>
+                (#[trigger] self.caps()[t as int][i]) is None,
+    {
+        let count = self.count(t);
+        let mut i = count - n;
+        while i < count
+            invariant
+                self.inv(), t < threads(), n <= count, count - n <= i <= count,
+                count == self.segs()[t as int].count, count <= slots(),
+                forall|j: int| count - n <= j < i ==> (#[trigger] self.caps()[t as int][j]) is None,
+            decreases count - i,
+        {
+            if self.get(t, i).is_some() {
+                assert(self.caps()[t as int][i as int] is Some);
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Take away the last `n` slots of a thread. They have to be empty.
+    pub fn shrink(&mut self, t: usize, n: usize)
         requires
-            old(self).inv(), t < threads(),
-            forall|i: int| 0 <= i < slots() ==> (#[trigger] old(self).caps()[t as int][i]) is None,
+            old(self).inv(), t < threads(), n <= old(self).segments@[t as int].count,
+            forall|i: int| old(self).segments@[t as int].count - n <= i < slots() ==>
+                (#[trigger] old(self).caps()[t as int][i]) is None,
         ensures
             final(self).inv(), final(self).caps() == old(self).caps(),
-            final(self).segments@ == old(self).segments@.update(
-                t as int, Segment { first: 0, count: 0 }),
+            final(self).segments@ == old(self).segments@.update(t as int, Segment {
+                count: (old(self).segments@[t as int].count - n) as usize,
+                ..old(self).segments@[t as int]
+            }),
     {
         proof { reveal(CapTable::inv); }
         let s = self.segments[t];
-        let mut x = s.first;
+        let start = s.first + (s.count - n);
+        let mut x = start;
         while x < s.first + s.count
             invariant
-                s.first <= x <= s.first + s.count <= slots(), self.holders@.len() == slots(),
+                start <= x <= s.first + s.count <= slots(), self.holders@.len() == slots(),
                 self.segments == old(self).segments, self.cells == old(self).cells,
                 self.rings == old(self).rings,
                 forall|y: int| 0 <= y < slots() ==> #[trigger] self.holders@[y] == (
-                    if s.first <= y < x { NOBODY } else { old(self).holders@[y] }),
+                    if start <= y < x { NOBODY } else { old(self).holders@[y] }),
             decreases s.first + s.count - x,
         {
             self.holders[x] = NOBODY;
             x += 1;
         }
-        self.segments[t] = Segment { first: 0, count: 0 };
+        let new = Segment { first: s.first, count: s.count - n };
+        self.segments[t] = new;
         proof {
-            assert forall|x: int| within(s, x) implies (#[trigger] self.cells@[x]) is None by {
+            assert forall|x: int| within(s, x) && !within(new, x) implies
+                (#[trigger] self.cells@[x]) is None by {
                 assert(old(self).caps()[t as int][x - s.first] == old(self).cells@[x]);
             }
-            self.lemma_resized(*old(self), t as int, Segment { first: 0, count: 0 });
+            self.lemma_resized(*old(self), t as int, new);
         }
     }
 
-    /// Thread `t` has other slots now, which are empty, like the ones before.
+    /// Thread `t` has more slots now, or fewer. The ones that it got or lost are empty.
     proof fn lemma_resized(self, o: Self, t: int, s: Segment)
         requires
             o.inv(), 0 <= t < threads(), s.first + s.count <= slots(),
+            s.first == o.segments@[t].first || o.segments@[t].count == 0,
             self.cells@ == o.cells@, self.rings == o.rings,
             self.segments@ == o.segments@.update(t, s), self.holders@.len() == slots(),
             forall|x: int| 0 <= x < slots() ==> #[trigger] self.holders@[x] == (
                 if within(s, x) { t as usize }
                 else if within(o.segments@[t], x) { NOBODY } else { o.holders@[x] }),
-            forall|x: int| within(s, x) ==> #[trigger] o.holders@[x] == NOBODY,
-            forall|x: int| within(o.segments@[t], x) ==> (#[trigger] o.cells@[x]) is None,
+            forall|x: int| within(s, x) && !within(o.segments@[t], x) ==>
+                #[trigger] o.holders@[x] == NOBODY,
+            forall|x: int| within(o.segments@[t], x) && !within(s, x) ==>
+                (#[trigger] o.cells@[x]) is None,
         ensures self.inv(), self.caps() == o.caps(),
     {
         reveal(CapTable::inv);
+        let b = o.segments@[t];
         assert forall|x: int, u: int| 0 <= x < slots() && 0 <= u < threads()
             && within(#[trigger] self.segments@[u], x) implies #[trigger] self.holders@[x] == u by {
             if u != t { assert(o.holders@[x] == u); }
@@ -502,8 +566,8 @@ impl CapTable {
             assert forall|i: int| 0 <= i < slots() implies
                 #[trigger] self.caps()[u][i] == o.caps()[u][i] by {
                 if u == t {
-                    if i < s.count { assert(o.holders@[s.first + i] == NOBODY); }
-                    if i < o.segments@[t].count { assert(within(o.segments@[t], o.segments@[t].first + i)); }
+                    if b.count <= i < s.count { assert(o.holders@[s.first + i] == NOBODY); }
+                    if s.count <= i < b.count { assert(o.cells@[b.first + i] is None); }
                 }
             }
             assert(self.caps()[u] =~= o.caps()[u]);

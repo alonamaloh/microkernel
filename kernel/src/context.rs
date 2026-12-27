@@ -106,6 +106,7 @@ pub const CANNOT_MAP: u64 = 5;  // bad address, something is there already, or
                                 // there is no room for page tables
 pub const IN_USE: u64 = 6;      // the page is lent, or mapped, in a way that prevents this
 pub const REVOKED: u64 = 7;     // the endpoint's owner revoked it while we waited
+pub const UNFINISHED: u64 = 8;  // there is more to do: make the same call again
 
 /// Which capability to pass on, and with which of its rights.
 #[derive(Clone, Copy)]

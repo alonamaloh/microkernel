@@ -23,6 +23,7 @@ static GIANT: &[u8] = include_bytes!("../../target/images/giant");
 static SIEVE: &[u8] = include_bytes!("../../target/images/sieve");
 
 fn start(thread: Thread, program: &[u8], memory: Memory, argument: u64) -> Loaded {
+    thread.equip(Slots { slot: FOR_CHILD, count: SLOTS as usize }).unwrap();
     start_with(FROM_CHILD, thread, program, memory, argument)
 }
 
@@ -63,7 +64,6 @@ fn many_at_once(
         let thread = threads.get(n);
         let (loaded, some) = place.take().unwrap();
         memory = thread.clean_up(loaded.with_rest(memory)).unwrap();
-        thread.unequip().unwrap();
         slots.put_back(some).unwrap();
     }
     assert_eq!(memory.pages, total);
@@ -108,7 +108,6 @@ extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoin
         while from_child.receive().unwrap().badge != NEWS {}
         memory = thread.clean_up(loaded).unwrap();
         endpoints.close(from_child).unwrap();
-        thread.unequip().unwrap();
         slots.put_back(some).unwrap();
     }
     println!("created and destroyed {TIMES} programs, on {} threads, each with a new endpoint",
@@ -117,9 +116,8 @@ extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoin
     if threads.count >= MANY && our_slots >= FIRST_OF_MANY as usize + MANY * EACH {
         memory = many_at_once(threads, &mut endpoints, &mut slots, memory);
     }
-    // For everything that follows.
-    let some = slots.take(SLOTS as usize, FOR_CHILD).unwrap();
-    thread.equip(some).unwrap();
+    // For everything that follows: `start` gives them to the thread.
+    slots.take(SLOTS as usize, FOR_CHILD).unwrap();
 
     let loaded = start(thread, CHILD, memory, 1);
     wait_until_it_ends();

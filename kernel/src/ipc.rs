@@ -997,7 +997,7 @@ pub open spec fn strip_spec(s: Abs, core: int, t: usize, slot: u64) -> Abs {
         Some(c) => if c.mapped == Some(At::Tables { space: t })
             && s.homes[t as int] == Some(home_in(c))
             && is_outside(s, c.object->Memory_frame as int, size(c.object))
-            && has_nothing_mapped(s.caps[t as int]) {
+            && s.segments[t as int].count == 0 && has_nothing_mapped(s.caps[t as int]) {
             result_spec(stripped_spec(s, a, slot as int, c, t), core, OK)
         } else {
             result_spec(s, core, IN_USE)
@@ -1006,36 +1006,53 @@ pub open spec fn strip_spec(s: Abs, core: int, t: usize, slot: u64) -> Abs {
     }
 }
 
-pub open spec fn is_empty_handed(caps: Seq<Option<Cap>>) -> bool {
-    forall|i: int| 0 <= i < slots() ==> (#[trigger] caps[i]) is None
+
+/// So many slots at most are given or taken in one call, so that no call takes long.
+pub const SLOTS_AT_ONCE: usize = 4096;
+
+pub open spec fn at_most(n: int, limit: usize) -> usize {
+    if n <= limit { n as usize } else { limit }
 }
 
-/// Thread `t` gets all of these slots, if it has none and nobody else has any of them.
+/// Thread `t` gets these slots, if nobody else has any of them. If there are many, then
+/// only some of them for now. The same call continues.
 pub open spec fn equip_spec(s: Abs, core: int, t: usize, slot: u64) -> Abs {
     let a = s.current[core].unwrap() as int;
+    let have = s.segments[t as int];
     match cap_at(s.caps[a], slot) {
         Some(c) => match c.object {
-            Object::Range { of: Kind::Slots, first, count } =>
-                if s.segments[t as int].count == 0
-                    && CapTable::is_free(s.segments, Segment { first, count }) {
-                    result_spec(with_segment(s, t as int, Segment { first, count }), core, OK)
+            Object::Range { of: Kind::Slots, first, count } => {
+                let n = at_most(count - have.count, SLOTS_AT_ONCE);
+                let more = Segment { first: (first + have.count) as usize, count: n };
+                if (have.count == 0 || have.first == first) && have.count < count
+                    && CapTable::is_free(s.segments, more) {
+                    let now = (have.count + n) as usize;
+                    result_spec(with_segment(s, t as int, Segment { first, count: now }), core,
+                        if now == count { OK } else { UNFINISHED })
                 } else {
                     result_spec(s, core, IN_USE)
-                },
+                }
+            },
             _ => result_spec(s, core, IN_USE),
         },
         None => result_spec(s, core, NO_CAPABILITY),
     }
 }
 
-/// It loses them again. They have to be empty.
+
+/// It loses them again, from the last one, and only so many in one call. They have to be
+/// empty.
 pub open spec fn unequip_spec(s: Abs, core: int, t: usize) -> Abs {
-    if is_empty_handed(s.caps[t as int]) {
-        result_spec(with_segment(s, t as int, Segment { first: 0, count: 0 }), core, OK)
+    let have = s.segments[t as int];
+    let left = (have.count - at_most(have.count as int, SLOTS_AT_ONCE)) as usize;
+    if forall|i: int| left <= i < slots() ==> (#[trigger] s.caps[t as int][i]) is None {
+        result_spec(with_segment(s, t as int, Segment { count: left, ..have }), core,
+            if left == 0 { OK } else { UNFINISHED })
     } else {
         result_spec(s, core, IN_USE)
     }
 }
+
 
 /// A spare endpoint, ready for use: its owner may do everything with it.
 pub open spec fn opened(c: Cap, badge: u64) -> Cap {
@@ -3940,9 +3957,30 @@ impl Kernel {
             ok == CapTable::is_free(old(self)@.segments, seg),
             final(self)@ == (if ok { with_segment(old(self)@, t as int, seg) } else { old(self)@ }),
     {
-        let ok = self.table.assign(t, seg);
-        assert(self@ =~= (if ok { with_segment(old(self)@, t as int, seg) } else { old(self)@ }));
-        proof { if ok { lemma_segment_inv(old(self)@, t as int, seg); } }
+        self.grow(t, seg.first, seg.count)
+    }
+
+    fn grow(&mut self, t: usize, first: usize, n: usize) -> (ok: bool)
+        requires
+            old(self).inv(), t < threads(), is_off(old(self)@.states[t as int]),
+            old(self)@.segments[t as int].count == 0 || old(self)@.segments[t as int].first == first,
+            first + old(self)@.segments[t as int].count + n <= slots(),
+        ensures
+            final(self).inv(), final(self).spaces == old(self).spaces,
+            ({
+                let have = old(self)@.segments[t as int].count;
+                let more = Segment { first: (first + have) as usize, count: n };
+                let new = Segment { first, count: (have + n) as usize };
+                &&& ok == CapTable::is_free(old(self)@.segments, more)
+                &&& final(self)@ == (if ok { with_segment(old(self)@, t as int, new) }
+                        else { old(self)@ })
+            }),
+    {
+        let ghost have = self@.segments[t as int].count;
+        let ghost new = Segment { first, count: (have + n) as usize };
+        let ok = self.table.grow(t, first, n);
+        assert(self@ =~= (if ok { with_segment(old(self)@, t as int, new) } else { old(self)@ }));
+        proof { if ok { lemma_segment_inv(old(self)@, t as int, new); } }
         ok
     }
 
@@ -4546,7 +4584,7 @@ impl Kernel {
             Some(space) => space.base == frame && space.pages.len() as u64 == pages,
             None => false,
         };
-        if !same || !self.is_outside(frame, pages) || !self.has_nothing_mapped(t) {
+        if !same || !self.is_outside(frame, pages) || self.table.count(t) != 0 {
             return self.finish(core, IN_USE);
         }
         proof {
@@ -4558,29 +4596,6 @@ impl Kernel {
         assert(self@ =~= stripped_spec(old(self)@, a as int, slot as int, c, t));
         proof { lemma_stripped_inv(old(self)@, a as int, slot as int, c, t); }
         self.finish(core, OK);
-    }
-
-    fn has_nothing_mapped(&self, t: usize) -> (b: bool)
-        requires self.inv(), t < threads(),
-        ensures b == has_nothing_mapped(self@.caps[t as int]),
-    {
-        let n = self.table.count(t);
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.inv(), t < threads(), i <= n,
-                n == self@.segments[t as int].count,
-                forall|j: int| 0 <= j < i && (#[trigger] self@.caps[t as int][j]) is Some ==>
-                    place(self@.caps[t as int][j].unwrap()) is None,
-            decreases n - i,
-        {
-            if let Some(c) = self.table.get(t, i) {
-                assert(self@.caps[t as int][i as int] == Some(c));
-                if let Some(At::Window { .. }) = c.mapped { return false; }
-            }
-            i += 1;
-        }
-        true
     }
 
     /// Put `new` in a slot, and unmap the page that belonged to the old one.
@@ -4674,14 +4689,17 @@ impl Kernel {
         let a = self.current[core].unwrap();
         assert(caps_ok(self@.caps[a as int]));
         let Some(c) = self.lookup(a, slot) else { return self.finish(core, NO_CAPABILITY); };
-        let seg = match c.object {
-            Object::Range { of: Kind::Slots, first, count } => Segment { first, count },
-            _ => return self.finish(core, IN_USE),
+        let Object::Range { of: Kind::Slots, first, count } = c.object else {
+            return self.finish(core, IN_USE);
         };
-        if self.table.count(t) != 0 || !self.give_slots(t, seg) {
+        let have = self.table.segment(t);
+        if have.count != 0 && have.first != first || have.count >= count {
             return self.finish(core, IN_USE);
         }
-        self.finish(core, OK);
+        let rest = count - have.count;
+        let n = if rest <= SLOTS_AT_ONCE { rest } else { SLOTS_AT_ONCE };
+        if !self.grow(t, first, n) { return self.finish(core, IN_USE); }
+        self.finish(core, if have.count + n == count { OK } else { UNFINISHED });
     }
 
     fn unequip(&mut self, core: usize, t: usize)
@@ -4691,28 +4709,14 @@ impl Kernel {
         ensures
             final(self).inv(), final(self)@ == unequip_spec(old(self)@, core as int, t),
     {
-        let n = self.table.count(t);
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.inv(), *self == *old(self), t < threads(), i <= n,
-                core < CORES, self@.current[core as int] is Some,
-                n == self@.segments[t as int].count, n <= slots(),
-                forall|j: int| 0 <= j < i ==> (#[trigger] self@.caps[t as int][j]) is None,
-            decreases n - i,
-        {
-            if self.table.get(t, i).is_some() {
-                assert(!is_empty_handed(self@.caps[t as int]));
-                return self.finish(core, IN_USE);
-            }
-            i += 1;
-        }
-        assert(is_empty_handed(self@.caps[t as int]));
-        self.table.release(t);
-        let ghost none = Segment { first: 0, count: 0 };
-        assert(self@ =~= with_segment(old(self)@, t as int, none));
-        proof { lemma_segment_inv(old(self)@, t as int, none); }
-        self.finish(core, OK);
+        let have = self.table.segment(t);
+        let n = if have.count <= SLOTS_AT_ONCE { have.count } else { SLOTS_AT_ONCE };
+        if !self.table.are_last_empty(t, n) { return self.finish(core, IN_USE); }
+        self.table.shrink(t, n);
+        let ghost new = Segment { count: (have.count - n) as usize, ..have };
+        assert(self@ =~= with_segment(old(self)@, t as int, new));
+        proof { lemma_segment_inv(old(self)@, t as int, new); }
+        self.finish(core, if n == have.count { OK } else { UNFINISHED });
     }
 
     /// Make a spare endpoint usable.
@@ -7253,18 +7257,26 @@ proof fn lemma_equip_call_inv(s: Abs, core: int, room: bool)
             if let (Some(t), Some(c)) = (whom(s, a, Some(thread)), cap_at(s.caps[a], slot)) {
                 assert(s.caps[a][slot as int] == Some(c));
                 if let Object::Range { of: Kind::Slots, first, count } = c.object {
-                    let seg = Segment { first, count };
-                    lemma_segment_inv(s, t as int, seg);
-                    lemma_result_inv(with_segment(s, t as int, seg), core, OK);
+                    let have = s.segments[t as int].count;
+                    let n = at_most(count - have, SLOTS_AT_ONCE);
+                    if have < count {
+                        let seg = Segment { first, count: (have + n) as usize };
+                        lemma_segment_inv(s, t as int, seg);
+                        lemma_result_inv(with_segment(s, t as int, seg), core, OK);
+                        lemma_result_inv(with_segment(s, t as int, seg), core, UNFINISHED);
+                    }
                 }
             }
         }
         Request::Unequip { thread } => {
             lemma_whom(s, a, Some(thread));
             if let Some(t) = whom(s, a, Some(thread)) {
-                let seg = Segment { first: 0, count: 0 };
+                let have = s.segments[t as int];
+                let n = at_most(have.count as int, SLOTS_AT_ONCE);
+                let seg = Segment { count: (have.count - n) as usize, ..have };
                 lemma_segment_inv(s, t as int, seg);
                 lemma_result_inv(with_segment(s, t as int, seg), core, OK);
+                lemma_result_inv(with_segment(s, t as int, seg), core, UNFINISHED);
             }
         }
         _ => {}
