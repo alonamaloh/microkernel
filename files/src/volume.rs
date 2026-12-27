@@ -52,7 +52,7 @@ pub open spec fn note_key(id: u64) -> Key { seq![3u8] + le(id) }
 
 pub open spec fn starts_with(k: Key, p: Key) -> bool { k.len() >= p.len() && k.take(p.len() as int) == p }
 
-proof fn lemma_le(n: u64, m: u64)
+pub proof fn lemma_le(n: u64, m: u64)
     ensures le(n).len() == 8, word(le(n), 0) == n, le(n) == le(m) ==> n == m,
 {
     assert(n == (n as u8) as u64 | (((n >> 8) as u8) as u64) << 8 | (((n >> 16) as u8) as u64) << 16
@@ -542,7 +542,7 @@ proof fn lemma_safe_weaker_too(h: Seq<Disk>, from: int, one: Files, other: Files
 
 // ---------------------------------------------------------------- 5. Code
 
-fn push_number(v: &mut Vec<u8>, n: u64)
+pub fn push_number(v: &mut Vec<u8>, n: u64)
     ensures final(v)@ == old(v)@ + le(n),
 {
     v.push(n as u8);
@@ -566,7 +566,7 @@ fn prefix_of(kind: u8, id: u64) -> (v: Vec<u8>)
     v
 }
 
-fn push_all(v: &mut Vec<u8>, s: &[u8])
+pub fn push_all(v: &mut Vec<u8>, s: &[u8])
     ensures final(v)@ == old(v)@ + s@,
 {
     v.extend_from_slice(s);

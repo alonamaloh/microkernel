@@ -33,6 +33,7 @@ pub mod store;
 pub mod tree;
 pub mod volume;
 pub mod server;
+pub mod front;
 pub mod whole;
 
 verus! {

@@ -381,7 +381,8 @@ impl Table {
                     let new = final(self)@.handles[j];
                     &&& !old(self)@.handles[j].live()
                     &&& final(self)@.handles == old(self)@.handles.update(j, new)
-                    &&& final(self).is_at(badge, j) && new.above() == i
+                    &&& final(self).is_at(badge, j) && new.above() == i && badge < 0x8000_0000_0000_0000
+                    &&& new.changes() ==> old(self)@.handles[i as int].changes()
                     &&& new.place() == join(old(self)@.handles[i as int].place(), path@)
                     &&& new.changes() == may_change
                     // Nobody has ever had this number.

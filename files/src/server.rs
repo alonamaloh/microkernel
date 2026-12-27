@@ -65,6 +65,11 @@ impl<D: Device> Server<D> {
         self.ok() && self.table@ == old.table@ && self.volume.quiet(old.volume) && self.news@.len() == old.news@.len()
     }
 
+    /// The files that other clients are writing are still the same.
+    pub open spec fn only(self, old: Server<D>, c: int) -> bool {
+        self.news@.len() == old.news@.len() && forall|d: int| 0 <= d < old.news@.len() && d != c ==> #[trigger] self.news@[d] == old.news@[d]
+    }
+
     /// THE RIGHT ANSWER for the handle with this badge, and the right files afterwards. If the power
     /// fails at any moment, then the files are the old ones, or these.
     pub open spec fn answers(self, old: Server<D>, badge: u64, path: Seq<u8>, q: Request, r: Result<Reply, Problem>) -> bool {
@@ -131,7 +136,8 @@ impl<D: Device> Server<D> {
     /// Requests that need no new file.
     pub fn ask(&mut self, badge: u64, path: &[u8], ask: &Ask) -> (r: Result<Reply, Problem>)
         requires old(self).ok(),
-        ensures final(self).answers(*old(self), badge, path@, ask.request(), r),
+        ensures final(self).answers(*old(self), badge, path@, ask.request(), r), final(self).news == old(self).news,
+            ask is Look || ask is Read ==> final(self).quiet(*old(self)),
     {
         proof { lemma_nothing_happened(self.volume); }
         if self.has_failed() { return Err(Problem::Disk); }
@@ -164,7 +170,7 @@ impl<D: Device> Server<D> {
     pub fn next(&mut self, badge: u64, path: &[u8], after: &Option<Vec<u8>>) -> (r: Result<Result<Option<Found>, Reply>, Problem>)
         requires old(self).ok(),
         ensures
-            final(self).quiet(*old(self)),
+            final(self).quiet(*old(self)), final(self).news == old(self).news,
             r matches Err(p) ==> p == Problem::Disk && final(self).failed(),
             (forall|i: int| !#[trigger] old(self).table.is_at(badge, i)) ==> r is Err || r == Ok::<Result<Option<Found>, _>, Problem>(Err(Reply::NotAllowed)),
             r matches Ok(x) ==> !final(self).failed() && !old(self).failed() && forall|i: int| #[trigger] old(self).table.is_at(badge, i) ==> {
@@ -198,7 +204,9 @@ impl<D: Device> Server<D> {
     pub fn forget(&mut self, c: usize) -> (r: Result<(), Problem>)
         requires old(self).ok(), c < old(self).news@.len(),
         ensures
-            final(self).quiet(*old(self)), r is Err ==> final(self).failed(),
+            final(self).quiet(*old(self)), final(self).only(*old(self), c as int),
+            r matches Err(p) ==> p == Problem::Disk && final(self).failed(),
+            final(self).news@[c as int] is None || final(self).news@[c as int] == old(self).news@[c as int],
             r is Ok ==> !final(self).failed() && final(self).news@[c as int] is None,
     {
         proof { lemma_nothing_happened(self.volume); }
@@ -220,7 +228,7 @@ impl<D: Device> Server<D> {
     pub fn begin(&mut self, c: usize, badge: u64) -> (r: Result<Reply, Problem>)
         requires old(self).ok(), c < old(self).news@.len(),
         ensures
-            final(self).quiet(*old(self)),
+            final(self).quiet(*old(self)), final(self).only(*old(self), c as int),
             r matches Ok(Reply::Done) ==> !final(self).failed() && (final(self).news@[c as int] matches Some(n) && n.data@.len() == 0),
     {
         proof { lemma_nothing_happened(self.volume); }
@@ -250,7 +258,7 @@ impl<D: Device> Server<D> {
     pub fn append(&mut self, c: usize, more: &[u8]) -> (r: Result<Reply, Problem>)
         requires old(self).ok(), c < old(self).news@.len(),
         ensures
-            final(self).quiet(*old(self)),
+            final(self).quiet(*old(self)), final(self).only(*old(self), c as int),
             r matches Ok(Reply::Done) ==> !final(self).failed() && old(self).news@[c as int] is Some
                 && (final(self).news@[c as int] matches Some(n) && n.data@ == old(self).news@[c as int]->0.data@ + more@),
     {
@@ -280,9 +288,9 @@ impl<D: Device> Server<D> {
     /// Give the new file its name. Whatever the answer is, there is no new file afterwards.
     pub fn finish(&mut self, c: usize, badge: u64, path: &[u8]) -> (r: Result<Reply, Problem>)
         requires old(self).ok(), c < old(self).news@.len(),
-        ensures match old(self).news@[c as int] {
+        ensures final(self).only(*old(self), c as int), match old(self).news@[c as int] {
             Some(n) => final(self).answers(*old(self), badge, path@, Request::Write { data: n.data@ }, r),
-            None => final(self).quiet(*old(self)) && !(r matches Ok(Reply::Done)),
+            None => final(self).quiet(*old(self)) && (r == Ok::<_, Problem>(Reply::NotAllowed) || r is Err),
         },
     {
         proof { lemma_nothing_happened(self.volume); }
@@ -306,7 +314,7 @@ impl<D: Device> Server<D> {
     fn refuse(&mut self, c: usize) -> (r: Result<Reply, Problem>)
         requires old(self).ok(), !old(self).failed(), c < old(self).news@.len(),
         ensures
-            final(self).quiet(*old(self)),
+            final(self).quiet(*old(self)), final(self).only(*old(self), c as int),
             r matches Err(p) ==> p == Problem::Disk && final(self).failed(),
             r matches Ok(x) ==> !final(self).failed() && x == Reply::NotAllowed,
             forall|f: Files| #[trigger] always_safe(final(self).volume.history(), old(self).volume.history().len() as int, old(self).files(), f),
@@ -320,7 +328,7 @@ impl<D: Device> Server<D> {
 // -------------------------------------------------------------------- Proofs
 
 /// A badge belongs to one handle.
-proof fn lemma_one_place(t: Table, badge: u64, i: int)
+pub proof fn lemma_one_place(t: Table, badge: u64, i: int)
     requires inv(t@), t.is_at(badge, i),
     ensures forall|j: int| #[trigger] t.is_at(badge, j) ==> j == i,
 {
