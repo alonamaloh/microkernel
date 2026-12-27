@@ -3,7 +3,7 @@
 //! nobody gets anything that belongs to another badge.
 //!
 //! Only `Post` remains for the unverified program, user/src/bin/files.rs: it makes system calls. What
-//! `Post` promises, the kernel guarantees: see kernel/src/promises.rs.
+//! `Post` promises, the kernel guarantees: see kernel/src/promises.rs. What follows for programs is in `together.rs`.
 //!
 //! Read it in this order:
 //!   1. Post       what we rely on
@@ -206,7 +206,7 @@ pub open spec fn is_part_of(l: Seq<Found>, e: IMap<Name, Outside>, after: Option
 
 /// Did the withdrawal only end what comes from the handle with this badge?
 pub open spec fn ended_only_below(new: Table, old: Table, badge: u64) -> bool {
-    forall|k: int| 0 <= k < SIZE ==> #[trigger] new@.handles[k] == old@.handles[k] || !new@.handles[k].live()
+    new@.next == old@.next && forall|k: int| 0 <= k < SIZE ==> #[trigger] new@.handles[k] == old@.handles[k] || !new@.handles[k].live()
         && old@.handles[k].live() && exists|i: int| #[trigger] old.is_at(badge, i) && i != k && is_from(old@, k, i)
 }
 
@@ -214,6 +214,8 @@ pub open spec fn ended_only_below(new: Table, old: Table, badge: u64) -> bool {
 pub open spec fn is_made_from(new: Table, old: Table, badge: u64, path: Seq<u8>, may_change: bool, made: u64) -> bool {
     let j = made as int % SIZE as int;
     let h = new@.handles[j];
+    // Nobody has ever had this number.
+    &&& h.serial() == old@.next && new@.next == old@.next + 1
     &&& new.is_at(made, j) && !old@.handles[j].live() && new@.handles == old@.handles.update(j, h)
     &&& exists|i: int| #[trigger] old.is_at(badge, i) && h.above() == i && h.place() == join(old@.handles[i].place(), path)
             && h.changes() == may_change && (may_change ==> old@.handles[i].changes())
@@ -314,6 +316,27 @@ pub open spec fn is_right<D: Device, P: Post>(new: Front<D>, old: Front<D>, now:
                 _ => new == old,
             }
         }
+}
+
+/// One message, and the answer to it, with everything before and after.
+pub ghost struct Round<D: Device, P: Post> {
+    pub m: Message,
+    pub value: u64,
+    pub gift: Gift,
+    pub old: Front<D>,
+    pub new: Front<D>,
+    pub was: P,
+    pub now: P,
+}
+
+impl<D: Device, P: Post> Round<D, P> {
+    pub open spec fn ok(self) -> bool { self.old.ok() && self.new.ok() && is_right(self.new, self.old, self.now, self.was, self.m, self.value, self.gift) }
+}
+
+/// EVERYTHING THAT THE SERVER EVER DOES looks like this: `run` proves it.
+pub open spec fn is_log<D: Device, P: Post>(log: Seq<Round<D, P>>) -> bool {
+    &&& forall|r: int| 0 <= r < log.len() ==> (#[trigger] log[r]).ok()
+    &&& forall|r: int| 0 < r < log.len() ==> (#[trigger] log[r]).old == log[r - 1].new
 }
 
 // ---------------------------------------------------------------- 4. Code
@@ -1147,8 +1170,12 @@ pub fn run<D: Device, P: Post>(front: &mut Front<D>, post: &mut P)
     let mut next = post.receive();
     // For the proof, this ends after 2^64 messages. That takes longer than any machine lasts.
     let mut left = u64::MAX;
+    // Everything that we have done so far. `together.rs` says what this means for programs.
+    let ghost mut log: Seq<Round<D, P>> = Seq::empty();
     while left > 0
-        invariant front.ok(), post.ok(), post.count() == front.clients@.len(),
+        invariant
+            front.ok(), post.ok(), post.count() == front.clients@.len(),
+            is_log(log), log.len() > 0 ==> log.last().new == *front,
         decreases left,
     {
         left -= 1;
@@ -1157,6 +1184,12 @@ pub fn run<D: Device, P: Post>(front: &mut Front<D>, post: &mut P)
         let (value, gift) = front.serve(post, &m);
         // This is all that we say, and only to whoever has sent this message.
         assert(is_right(*front, f, *post, p, m, value, gift));
+        proof {
+            let round = Round { m, value, gift, old: f, new: *front, was: p, now: *post };
+            let before = log;
+            log = before.push(round);
+            assert forall|r: int| 0 < r < log.len() implies (#[trigger] log[r]).old == log[r - 1].new by { if r < before.len() { assert(before[r].old == before[r - 1].new); } }
+        }
         next = post.answer(value, gift);
     }
 }

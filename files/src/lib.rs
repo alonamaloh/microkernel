@@ -35,6 +35,8 @@ pub mod volume;
 pub mod server;
 pub mod front;
 pub mod whole;
+pub mod contract; // proofs only: what the kernel promises
+pub mod together; // proofs only: the kernel and the file server
 
 verus! {
 

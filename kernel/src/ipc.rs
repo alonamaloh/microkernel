@@ -1685,7 +1685,7 @@ pub open spec fn may_control(caps: Seq<Option<Cap>>, t: usize) -> bool {
 }
 
 /// What the numbers of slots give access to, the capabilities allow.
-proof fn lemma_rights(caps: Seq<Option<Cap>>, slot: u64)
+pub proof fn lemma_rights(caps: Seq<Option<Cap>>, slot: u64)
     requires caps_ok(caps),
     ensures
         send_right(caps, slot) matches Some((e, badge)) ==>
@@ -3758,7 +3758,7 @@ pub proof fn theorem_revoke_is_fair(s: Abs, core: int, slot: u64, force: bool, t
 }
 
 /// Whoever waits on an endpoint has a capability for it.
-proof fn lemma_no_wait_without_cap(s: Abs, t: int, e: usize)
+pub proof fn lemma_no_wait_without_cap(s: Abs, t: int, e: usize)
     requires s.inv(), 0 <= t < threads(), !uses(s, t, Object::Endpoint(e)),
     ensures !waits_on(s.states[t], e as int),
 {
@@ -8044,7 +8044,7 @@ pub open spec fn is_refused(s: Abs, core: int, c: Cap) -> bool {
 }
 
 /// Taking back `c` disturbs only those who wait for it.
-proof fn lemma_revoke_state(s: Abs, core: int, slot: u64, c: Cap, t: int, luck: Luck)
+pub proof fn lemma_revoke_state(s: Abs, core: int, slot: u64, c: Cap, t: int, luck: Luck)
     requires
         s.inv(), 0 <= core < cores(), s.current[core] is Some,
         request(s.regs[s.current[core].unwrap() as int]) is Revoke,
@@ -9039,7 +9039,7 @@ proof fn lemma_dispatch_inv(s: Abs, core: int, p: int)
 }
 
 /// What `top` means: that level has someone, and the ones above have nobody.
-proof fn lemma_top(ready: Seq<Seq<usize>>, n: int)
+pub proof fn lemma_top(ready: Seq<Seq<usize>>, n: int)
     requires 0 <= n <= ready.len(),
     ensures match top(ready, n) {
         Some(p) => 0 <= p < n && ready[p].len() > 0

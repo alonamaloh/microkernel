@@ -31,7 +31,7 @@ const TO_PARENT: usize = 11;
 pub const DISK_INTERRUPT: usize = 12; // the disk has done something
 const TO_DISK: usize = 13;
 const REPLY_TO_FILES: usize = 14;
-const TO_FILES: usize = 15;
+pub const TO_FILES: usize = 15;
 const FILES_TO_SHELL: usize = 16;
 /// The clock server hears from its clients here, and from the kernel's clock.
 pub const TO_CLOCK: usize = 17;
@@ -175,6 +175,8 @@ pub enum Role {
     ExchangeDriver,
     /// The same for the network card.
     NetworkDriver,
+    /// It has to be the only one who hears what is sent to it: see promises.rs.
+    Files,
     /// It may read the clock.
     Clock,
     /// Its arguments are the secret seed. Nobody else gets that.
@@ -279,7 +281,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
         l.supplies.memory(for_files, false),
         own(REPLY_TO_FILES),
     ]);
-    l.add(image!("files"), 2, 8 * BOOT_SLOTS, caps);
+    l.add(image!("files"), 2, 8 * BOOT_SLOTS, caps).is = Role::Files;
 
     // The same for the second disk, which has another file system. It has a table of handles.
     let caps = driver(&mut l, 12, exchange_space, pci::Kind::Exchange, EXCHANGE_INTERRUPT, TO_EXCHANGE_DISK);

@@ -841,7 +841,7 @@ proof fn lemma_still_current(s: System, s2: System, c: Cached)
 pub open spec fn page_of(pa: int) -> u64 { (pa / 4096 * 4096) as u64 }
 
 /// What the MMU lets a thread use, the kernel's specification says is there.
-proof fn lemma_mapped(s: System, t: int, va: int, pa: int, rights: Rights) -> (n: int)
+pub proof fn lemma_mapped(s: System, t: int, va: int, pa: int, rights: Rights) -> (n: int)
     requires inv(s), 0 <= t < threads(), reaches(s, t, va, pa, rights), rights.el0_access,
     ensures ({
         let space = s.kernel.maps[s.kernel.spaces[t] as int];
@@ -1031,7 +1031,7 @@ proof fn lemma_page_is_no_table(k: Abs, t: int, n: int, x: int, pa: int)
 }
 
 /// The page of an address in this memory is one of its pages.
-proof fn lemma_page_in_home(c: Cap, pa: int)
+pub proof fn lemma_page_in_home(c: Cap, pa: int)
     requires cap_ok(c), c.object is Memory, in_home(home_in(c), pa),
     ensures covers(c.object, page_of(pa)),
 {
@@ -1041,9 +1041,9 @@ proof fn lemma_page_in_home(c: Cap, pa: int)
 }
 
 /// User code can access neither the kernel's memory nor page tables.
-proof fn lemma_user_cannot_access(s: System, t: int, pa: int)
+pub proof fn lemma_user_cannot_access(s: System, t: int, pa: int)
     requires inv(s), 0 <= t < threads(), can_write(s, t, pa) || can_read(s, t, pa),
-    ensures !in_kernel(s, pa), !in_tables(s.kernel, pa),
+    ensures !in_kernel(s, pa), !in_tables(s.kernel, pa), 0 <= pa < 0x1_0000_0000_0000,
 {
     let (va, rights) = choose|va: int, rights: Rights|
         #[trigger] reaches(s, t, va, pa, rights) && rights.el0_access;
@@ -1316,7 +1316,7 @@ proof fn lemma_quiet_keeps_fixed(k: Abs, core: int, luck: Luck)
 }
 
 /// System calls leave other cores alone.
-proof fn lemma_calls_keep_fixed(k: Abs, core: int, luck: Luck)
+pub proof fn lemma_calls_keep_fixed(k: Abs, core: int, luck: Luck)
     requires k.inv(), 0 <= core < cores(), k.current[core] is Some,
     ensures
         syscall_spec(k, core, luck).fixed == k.fixed,
@@ -1338,7 +1338,7 @@ proof fn lemma_calls_keep_fixed(k: Abs, core: int, luck: Luck)
 }
 
 /// No event but a system call changes anyone's capabilities or memory.
-proof fn lemma_only_calls_give(k: Abs, core: int, regs: Regs, event: Event, luck: Luck)
+pub proof fn lemma_only_calls_give(k: Abs, core: int, regs: Regs, event: Event, luck: Luck)
     requires
         k.inv(), 0 <= core < cores(), event_ok(k, core, regs, event),
         !is_call(k, core, event),
@@ -1480,7 +1480,7 @@ proof fn lemma_step_roots(s: System, s2: System, step: Step)
     }
 }
 
-proof fn lemma_step_inv(s: System, s2: System, step: Step)
+pub proof fn lemma_step_inv(s: System, s2: System, step: Step)
     requires inv(s), next(s, s2, step),
     ensures inv(s2),
 {

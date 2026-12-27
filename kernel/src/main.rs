@@ -23,7 +23,7 @@ use kernel::ipc::{Cap, Endpoint, Event, Kernel, Object, Tables, Thread};
 use kernel::lock::Lock;
 use kernel::space::Space;
 use programs::{Role, Supplies, MOST_PROGRAMS, USED_ENDPOINTS};
-use programs::{DISK_INTERRUPT, EXCHANGE_INTERRUPT, KEYBOARD, POWER, TO_CLOCK, TO_CONSOLE, TO_NETWORK};
+use programs::{DISK_INTERRUPT, EXCHANGE_INTERRUPT, KEYBOARD, POWER, TO_CLOCK, TO_CONSOLE, TO_FILES, TO_NETWORK};
 
 const _: &[u8] = include_bytes!("../kernel.ld"); // rebuild when it changes
 
@@ -218,6 +218,10 @@ extern "C" fn kmain() -> ! {
         assert!(ok, "program {t} cannot have its slots");
         let ok = k.start(t, ctx, t, p.caps, p.priority);
         assert!(ok, "program {t} has a page that somebody else has too");
+    }
+    // The theorem about files begins here: see `serves` in promises.rs.
+    if let Some(t) = list.find(Role::Files) {
+        assert!(k.is_only_server(t, TO_FILES), "somebody has power over the file server, or could hear what is sent to it");
     }
     unsafe { (*KERNEL.0.get()).write(Lock::new(k)) };
     println!("kernel: starting user programs on {cores} core{}", if cores == 1 { "" } else { "s" });

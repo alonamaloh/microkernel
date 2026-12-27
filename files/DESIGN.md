@@ -16,20 +16,45 @@ The aim is one complete chain of proofs, from what the user types down to the di
 | 4 | Folders and files in that table (`src/volume.rs`) | They behave exactly as layer 1 says, and no space is lost | done |
 | 5 | The file server (`src/server.rs`) | Every answer is the one from layer 1, for the handle that belongs to the badge | done |
 | 6 | Which rights a command gives (`src/whole.rs`) | What the user has named, and nothing else | done |
-| 7 | All of it together (`src/whole.rs`) | The sentence at the top, for a program with these rights | done, except for the connections below |
+| 7 | From messages to answers (`src/front.rs`) | Every single answer is right for the badge of its message | done |
+| 8 | The kernel's part (`kernel/src/promises.rs`) | Badges are genuine and come from the server, and nobody else sees its buffers, in every run of the machine | done |
+| 9 | All of it together (`src/together.rs`) | The sentence at the top, whatever all programs do, and in whatever order | done, except for the connections below |
+
+## How the kernel and the file server fit together
+
+`src/contract.rs` is a short file that is part of both libraries. It says what the kernel promises about
+badges. The kernel proves that every run of the machine keeps this contract (`theorem_contract`). The
+file server's side proves from it what we want (`theorem_program`): every message that a program could
+ever send changes only what its command line names with a `+` and its own folder, and the answers say
+nothing about other files.
+
+In words, the proof goes like this. A program begins with badges for what is named. It can only get another
+one in three ways. Somebody in the program passes it on: then the program had it already. Somebody else
+gives it one: then the user has trusted that other program with it. Or the server gives it out: then
+it belongs to a handle made from one that the program had, so it allows no more. And numbers of handles are
+never used again, so an old badge never means something new.
+
+What the kernel proves is about a server that is *careful* (`is_careful`), and that nobody else has
+power over (`serves`). The kernel itself checks the second at boot, with verified code, and does not
+start if it is not true.
 
 ## What the chain does not cover yet
 
-The theorems are about the library. These steps from there to the running system are not proved:
+These steps from the theorems to the running system are not proved:
 
-- **`user/src/bin/files.rs`** calls the library with the badge and the contents of a message, and sends the
-  answer. It has to use the right badge, and must not look at a buffer that somebody can still change.
+- **`user/src/bin/files.rs`** (about 135 lines) makes the system calls for the library. It has to do what the
+  library says at `Post`, and what `is_careful` and `fits` say. For example, it must answer whoever has
+  sent the message, and must have taken back a buffer before the library looks at it.
 - **`user/src/bin/shell.rs`** asks for the rights that the library lists, and gives them to the program that
-  it starts, and to nobody else. It may give fewer: words that mean something in the network are no files.
-- **The kernel** guarantees that badges are genuine, and that programs only have what they have been
-  given: these are theorems too. But nobody has proved yet that they fit together with these here.
+  it starts, and to nobody else (`begins_with_named`). It may give fewer: words that mean something in the
+  network are no files.
 - **The disk driver** has to be right, and the disk as in our model.
 - **`Volume::open`** relies on this: if a disk looks like one of ours, then only our code has written to it.
+- **The two halves are two theorems.** They share the text of the contract, but no tool checks that the
+  `Moment`s of one are the `Moment`s of the other: that is for a reader to see.
+
+After the disk has reported an error, the server only answers with errors, and the theorem says nothing
+about changes from then on.
 
 Layer 1 also says what remains visible: whether the folder that a named file belongs in exists,
 and whether the disk is full. (And time: how long an answer takes. No theorem here is about that.)

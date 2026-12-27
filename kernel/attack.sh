@@ -26,6 +26,9 @@ run_once() {
     stopped=2
     case $number in 30 | 31) stopped=3 ;; esac
     [ "$number" = 30 ] && ! grep -q 'illegal access to 0x40000000' <<<"$output" && stopped=never
+    # Test 33 starts a thread that has nothing to execute, and stops it. If that thread is
+    # faster, then the kernel has to stop it for what it does.
+    [ "$number" = 33 ] && grep -q 'illegal access to 0x40000000 (at 0x40000000,' <<<"$output" && stopped=3
     if [ "$(grep -c 'stops its thread' <<<"$output")" = $stopped ] && grep -q 'powering off' <<<"$output"; then
         case $kind in
             attack) grep -q 'test:' <<<"$output" || ok=yes ;;

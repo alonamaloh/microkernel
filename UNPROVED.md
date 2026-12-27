@@ -14,12 +14,13 @@ understands, such as:
 > A program can only read or change the files that the user has named after it, and those in its
 > own folder.
 
-- [ ] For files: from the shell, through the file server and the kernel, down to the disk. The library
-      `files/` proves nearly all of it. `files/DESIGN.md` lists the connections that are still missing.
+- [ ] For files: from the shell, through the file server and the kernel, down to the disk. This
+      is proved for the file server and the kernel together, for every run of the machine. Missing are
+      the system calls of the file server, the shell, and the disk driver: see `files/DESIGN.md`.
 - [ ] For the network: a program only connects to what the user has named
 - [ ] For secrets: what is sent with `https` can only be read by the computer with that name
 
-So far we have only pieces: the theorems about the kernel, and the rule in `handles/`.
+For the other two, we have only pieces: the theorems about the kernel, and the rule in `handles/`.
 
 ## 1. Promises that the kernel does not make
 
@@ -44,8 +45,8 @@ If something here is wrong, then they may not be true for the real machine.
   | `mmu.rs`, `image.rs` | 252 | Programs start with the wrong memory |
   | `iommu.rs`, `pci.rs` | 221 | A device reaches memory that it should not |
   | `device_tree.rs`, `log.rs` | 172 | We misunderstand the machine, or a message gets lost |
-  | `main.rs` | 328 | What the verified part decides is not what happens |
-  | `programs.rs` | 315 | It is the policy: somebody gets too many rights at the start |
+  | `main.rs` | 331 | What the verified part decides is not what happens |
+  | `programs.rs` | 316 | It is the policy: somebody gets too many rights at the start. (Not over the file server: verified code checks that.) |
 
 - [ ] **Our description of the hardware**, in the verified files: what the MMU does with a table,
       and what a core or a device can do between two system calls. At every boot, we compare the
@@ -62,7 +63,8 @@ The kernel keeps them apart, whatever they do. But each can damage what it has b
 
 - [ ] **The shell** (812 lines): which rights a command gives is proved, but not that the shell gives
       exactly these to the program.
-- [ ] **The file server** (244): what it answers is proved, but not that it uses the right badge and buffer.
+- [ ] **The file server** (135): only its system calls are left. If they are wrong, an answer could go to the
+      wrong program, or somebody could still change a request while the server looks at it.
 - [ ] **The disk driver** (222): it sees and writes everything on the disk. The disk itself
       can only use memory that the driver lends to it.
 - [ ] **The server for the second disk** (276) **and `fat/`** (700): they could lose or mix up the files
@@ -108,7 +110,7 @@ Nobody can prove these today, or ever. This part should stay short.
 
 ## In which order?
 
-1. The missing connections in the chain for files, first of all between the file server and the kernel
+1. The missing connections in the chain for files: the shell, the file server's system calls, the disk driver
 2. The kernel's missing promises: secrets, then availability
 3. Prove or remove most of the unverified code in the kernel
 4. Ciphers, TLS and certificates

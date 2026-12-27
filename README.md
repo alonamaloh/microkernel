@@ -51,6 +51,7 @@ begin with `fat:`, as in `copy fat:readme.txt mine.txt`.
 |---|---|
 | `system.rs` | The main theorems, about every possible run of the whole machine |
 | `ipc.rs` | Threads, endpoints, capabilities, messages, scheduling |
+| `promises.rs` | What a server can rely on: genuine badges, and buffers that nobody else sees |
 | `lock.rs` | The kernel lock, for which cores queue, and the one way into the kernel |
 | `captable.rs` | The slots for capabilities of all threads |
 | `context.rs` | Saved registers and system-call decoding |
@@ -127,6 +128,8 @@ erases its own copy. Without a seed, that server refuses to answer. See `Randomn
 - Whatever a program asks for, and however often, it only changes what the user has named with a `+`,
   and what is in its own folder (`theorem_program_changes`), and only learns about what the user has
   named (`theorem_program_learns`).
+- Together with the kernel, this is true for every run of the whole machine, whatever other programs do
+  (`theorem_program` in `together.rs`, and `theorem_contract` in the kernel's `promises.rs`).
 - Every request does exactly what the specification says. If the power fails at any moment, then
   either the old files are there, or the new ones.
 - No space is lost.
