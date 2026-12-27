@@ -21,6 +21,7 @@ use vstd::prelude::*;
 #[path = "../../handles/src/lib.rs"]
 pub mod handles;
 pub mod disk;
+pub mod node;
 pub mod store;
 
 verus! {
