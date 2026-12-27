@@ -82,6 +82,8 @@ pub struct Handle {
     parent: usize,
     path: Path,
     may_change: bool,
+    /// Can others be made from it? If not, then it is *final*.
+    may_share: bool,
 }
 
 /// `next` is the serial number for the next handle.
@@ -101,6 +103,7 @@ impl Handle {
     pub closed spec fn above(self) -> int { self.parent as int }
     pub closed spec fn place(self) -> Seq<u8> { self.path@ }
     pub closed spec fn changes(self) -> bool { self.may_change }
+    pub closed spec fn shares(self) -> bool { self.may_share }
     pub closed spec fn has_good_path(self) -> bool { self.path.ok() }
     pub closed spec fn serial(self) -> int { self.badge as int / SIZE as int }
 }
@@ -111,6 +114,8 @@ pub open spec fn is_narrower(h: Handle, above: Handle) -> bool {
     &&& above.live() && above.serial() < h.serial()
     &&& within(above.place(), h.place())
     &&& h.changes() ==> above.changes()
+    // Nothing comes from a final handle.
+    &&& above.shares()
 }
 
 /// What is always true.
@@ -157,6 +162,19 @@ pub proof fn theorem_never_wider(v: State, i: int, a: int, path: Seq<u8>)
         let p = v.handles[i].above();
         lemma_within(v.handles[p].place(), v.handles[i].place(), path);
         theorem_never_wider(v, p, a, path);
+    }
+}
+
+/// NOTHING COMES FROM A FINAL HANDLE. Whoever has one cannot get others from it, for anybody.
+pub proof fn theorem_final(v: State, i: int, a: int)
+    requires inv(v), 0 <= i < SIZE, v.handles[i].live(), is_from(v, i, a), 0 <= a < SIZE, !v.handles[a].shares(),
+    ensures i == a,
+    decreases v.handles[i].serial(),
+{
+    if i != a {
+        let p = v.handles[i].above();
+        assert(is_narrower(v.handles[i], v.handles[p]));
+        theorem_final(v, p, a);
     }
 }
 
@@ -234,7 +252,7 @@ impl Handle {
     pub fn nothing() -> (h: Handle)
         ensures !h.live(),
     {
-        Handle { is_live: false, badge: 0, parent: 0, path: Path::empty(), may_change: false }
+        Handle { is_live: false, badge: 0, parent: 0, path: Path::empty(), may_change: false, may_share: false }
     }
 }
 
@@ -245,7 +263,7 @@ impl Table {
         ensures
             inv(t@), t.is_at(ROOT as u64, ROOT as int),
             t@.handles[ROOT as int].place() == Seq::<u8>::empty(),
-            t@.handles[ROOT as int].changes(),
+            t@.handles[ROOT as int].changes(), t@.handles[ROOT as int].shares(),
             forall|i: int| 0 <= i < SIZE && i != ROOT ==> !(#[trigger] t@.handles[i]).live(),
     {
         let mut i: usize = 0;
@@ -259,7 +277,7 @@ impl Table {
             i += 1;
         }
         handles[ROOT] = Handle {
-            is_live: true, badge: ROOT as u64, parent: ROOT, path: Path::empty(), may_change: true,
+            is_live: true, badge: ROOT as u64, parent: ROOT, path: Path::empty(), may_change: true, may_share: true,
         };
         Table { handles, next: 1 }
     }
@@ -290,6 +308,13 @@ impl Table {
         ensures b == self@.handles[i as int].changes(),
     {
         self.handles[i].may_change
+    }
+
+    pub fn may_share(&self, i: usize) -> (b: bool)
+        requires inv(self@), i < SIZE,
+        ensures b == self@.handles[i as int].shares(),
+    {
+        self.handles[i].may_share
     }
 
     /// Does the handle at place `i` stand for this complete path, or for something above it?
@@ -370,7 +395,7 @@ impl Table {
     /// Make a narrower handle from the one at place `i`: for this path, seen from there.
     /// Returns its number, or `None` if there are too many, or the path makes no sense, or it
     /// would allow changes when the one above does not.
-    pub fn derive(&mut self, i: usize, path: &[u8], may_change: bool) -> (r: Option<u64>)
+    pub fn derive(&mut self, i: usize, path: &[u8], may_change: bool, may_share: bool) -> (r: Option<u64>)
         requires inv(old(self)@), i < SIZE, old(self)@.handles[i as int].live(),
         ensures
             inv(final(self)@),
@@ -384,13 +409,14 @@ impl Table {
                     &&& final(self).is_at(badge, j) && new.above() == i && badge < 0x8000_0000_0000_0000
                     &&& new.changes() ==> old(self)@.handles[i as int].changes()
                     &&& new.place() == join(old(self)@.handles[i as int].place(), path@)
-                    &&& new.changes() == may_change
+                    &&& new.changes() == may_change && new.shares() == may_share
+                    &&& old(self)@.handles[i as int].shares()
                     // Nobody has ever had this number.
                     &&& new.serial() == old(self)@.next && final(self)@.next == old(self)@.next + 1
                 },
             },
     {
-        if may_change && !self.handles[i].may_change { return None; }
+        if may_change && !self.handles[i].may_change || !self.handles[i].may_share { return None; }
         if self.next >= 0x1_0000_0000_0000 { return None; }
         let Some(p) = self.resolve(i, path) else { return None; };
         let mut j: usize = 0;
@@ -406,7 +432,7 @@ impl Table {
         assert(badge as int / SIZE as int == self.next && badge as int % SIZE as int == j)
             by (nonlinear_arith)
             requires badge as int == self.next * SIZE + j, 0 <= j < SIZE;
-        let new = Handle { is_live: true, badge, parent: i, path: p, may_change };
+        let new = Handle { is_live: true, badge, parent: i, path: p, may_change, may_share };
         self.handles[j] = new;
         self.next = self.next + 1;
         assert(self@.handles =~= old(self)@.handles.update(j as int, new));
@@ -442,6 +468,28 @@ impl Table {
         k == a
     }
 
+    /// Mark all that were derived from the one at place `a`, and that one too.
+    fn mark(&self, a: usize, gone: &mut [bool; SIZE])
+        requires inv(self@), a < SIZE, self@.handles.len() == SIZE,
+        ensures forall|m: int| 0 <= m < SIZE ==> #[trigger] final(gone)@[m]
+            == (self@.handles[m].live() && is_from(self@, m, a as int)),
+    {
+        // Otherwise, the solver goes from each handle to the one above, and so on.
+        hide(inv);
+        hide(is_from);
+        let mut k: usize = 0;
+        while k < SIZE
+            invariant
+                k <= SIZE, a < SIZE, inv(self@), self@.handles.len() == SIZE,
+                forall|m: int| 0 <= m < k ==> #[trigger] gone@[m]
+                    == (self@.handles[m].live() && is_from(self@, m, a as int)),
+            decreases SIZE - k,
+        {
+            gone[k] = self.handles[k].is_live && self.check_from(k, a);
+            k += 1;
+        }
+    }
+
     /// Whoever has the handle at place `by` ends the one at place `a`, and all that were
     /// derived from that. Only those above can do this. Sets `gone` for all that have ended.
     pub fn withdraw(&mut self, by: usize, a: usize, gone: &mut [bool; SIZE]) -> (ok: bool)
@@ -461,17 +509,7 @@ impl Table {
     {
         if a == by || !self.check_from(a, by) { return false; }
         // First find them all, as long as everything is there.
-        let mut k: usize = 0;
-        while k < SIZE
-            invariant
-                k <= SIZE, a < SIZE, inv(self@), self@ == old(self)@,
-                forall|m: int| 0 <= m < k ==> #[trigger] gone@[m]
-                    == (self@.handles[m].live() && is_from(self@, m, a as int)),
-            decreases SIZE - k,
-        {
-            gone[k] = self.handles[k].is_live && self.check_from(k, a);
-            k += 1;
-        }
+        self.mark(a, gone);
         let ghost before = self@;
         let mut k: usize = 0;
         while k < SIZE

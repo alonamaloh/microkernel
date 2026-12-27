@@ -114,6 +114,7 @@ whoever gives out handles. Our shell gives each program a folder of its own, `da
 the files and folders that you name after it: only for reading, unless there is a `+` before
 the name. The network server works in the same way: a program can only connect to what you
 name, as in `fetch https://www.debian.org/`. Another shell could have users instead, or anything else.
+These handles are *final*: a program can neither pass them on nor have others made from them.
 
 `random/` is verified too: it makes random numbers with ChaCha20. The proof says that it computes
 exactly what the first half of the file describes, which one can compare with RFC 8439, that it

@@ -1253,7 +1253,8 @@ pub mod file_request {
     pub const REMOVE: u64 = 6;
     pub const MAKE_FOLDER: u64 = 7;
     /// Make a handle for somebody else that allows less than ours: only what is at this path
-    /// and below, and changes there only if the first number is 1. Answers its number.
+    /// and below. The first number is 1 if they may change something there, or 2 if they may make
+    /// others from it, or 3 for both. Answers its number.
     pub const NARROW: u64 = 8;
     /// End the handle with this number, and all that were made from it. It has to come from
     /// ours.
@@ -1334,9 +1335,11 @@ impl Files {
 
     /// Make a capability for somebody else, in our slot `into`: for the folder or file at this
     /// path, seen from ours. They may change something there only if `may_change`, and if we
-    /// may. Returns a number for `withdraw`.
-    pub fn narrow(&mut self, path: &str, may_change: bool, into: u64) -> Result<u64, FileError> {
-        let number = self.ask(file_request::NARROW, may_change as u64, 0, path)?;
+    /// may. The same for `may_share`: only then can they make others from it in this way.
+    /// Returns a number for `withdraw`.
+    pub fn narrow(&mut self, path: &str, may_change: bool, may_share: bool, into: u64) -> Result<u64, FileError> {
+        let rights = may_change as u64 | (may_share as u64) << 1;
+        let number = self.ask(file_request::NARROW, rights, 0, path)?;
         match self.server.call_into(file_request::COLLECT, self.reply, into) {
             Ok(m) if m.value == 0 && m.gift => Ok(number),
             _ => Err(FileError::NoServer),

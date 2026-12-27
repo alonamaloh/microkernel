@@ -194,7 +194,7 @@ impl Server {
                 change(volume, new, what, text(&path)?, is_itself, data)
             }
             NARROW => {
-                let may_change = a == 1;
+                let (may_change, may_share) = (a & 1 != 0, a & 2 != 0);
                 match volume.find(text(&path)?) {
                     Ok(_) => {}
                     // One can also give somebody the right to make a new file.
@@ -206,10 +206,10 @@ impl Server {
                     }
                     Err(e) => return Err(e),
                 }
-                if may_change && !self.table.may_change(handle) {
+                if may_change && !self.table.may_change(handle) || !self.table.may_share(handle) {
                     return NOT_ALLOWED;
                 }
-                match self.table.derive(handle, data, may_change) {
+                match self.table.derive(handle, data, may_change, may_share) {
                     Some(badge) => {
                         self.clients[c].made = Some(badge);
                         Ok(badge)

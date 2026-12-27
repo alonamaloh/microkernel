@@ -176,6 +176,21 @@ proof fn lemma_stays_fine_until<D: Device, P: Post>(log: Seq<Round<D, P>>, progr
     }
 }
 
+/// WHOEVER HAS ONLY FINAL HANDLES CANNOT GET OTHERS. If the badge in a message is for a final handle,
+/// then the answer never brings one that is good for anything else. The shell gives programs only
+/// final handles, so they cannot use the server to give rights to each other: see `nobody_adds`.
+pub proof fn theorem_final_stays_alone<D: Device, P: Post>(r: Round<D, P>, b: u64, i: int, j: int)
+    requires
+        r.ok(), r.gift == Gift::Badge(b), r.old.server.table.is_at(r.m.badge, i), !r.old.server.table@.handles[i].shares(),
+        r.old.server.table.is_at(b, j),
+    ensures b == r.m.badge,
+{
+    let c = choose|c: int| r.old.is_client(c, r.m.badge) && #[trigger] r.old.made_ok(c) && r.old.clients@[c].made == Some(b);
+    assert(r.old.is_client(c, r.m.badge));
+    lemma_made_from(r.old, c, b, r.m.badge, j, i);
+    theorem_final(r.old.server.table@, j, i);
+}
+
 /// How the table of handles can change in one round.
 proof fn lemma_table<D: Device, P: Post>(r: Round<D, P>) -> (made: Option<u64>)
     requires r.ok(),
@@ -218,6 +233,19 @@ proof fn lemma_number_of(v: State, i: int)
     assert((h.serial() * SIZE + i) / (SIZE as int) == h.serial()) by (nonlinear_arith) requires 0 <= i < SIZE, SIZE == 512, h.serial() >= 0;
 }
 
+/// What `made_ok` says, for two handles.
+proof fn lemma_made_from<D: Device>(f: Front<D>, c: int, made: u64, badge: u64, i: int, a: int)
+    requires
+        inv(f.server.table@), f.made_ok(c), f.clients@[c].made == Some(made), f.clients@[c].badge == Some(badge),
+        f.server.table.is_at(made, i), f.server.table.is_at(badge, a),
+    ensures is_from(f.server.table@, i, a),
+{
+    let t = f.server.table;
+    assert(made as int / (SIZE as int) < t@.next);
+    assert(forall|j: int, k: int| #[trigger] t.is_at(made, j) && #[trigger] t.is_at(badge, k) ==> is_from(t@, j, k));
+    assert(t.is_at(made, i) && t.is_at(badge, a));
+}
+
 /// What the server gives out is made from what the message came with.
 proof fn lemma_gift_fine<D: Device, P: Post>(r: Round<D, P>, program: Seq<u8>, line: Seq<u8>, b: u64)
     requires r.ok(), r.gift == Gift::Badge(b), is_fine(program, line, r.old.server.table, r.m.badge),
@@ -229,11 +257,7 @@ proof fn lemma_gift_fine<D: Device, P: Post>(r: Round<D, P>, program: Seq<u8>, l
     let a = choose|a: int| #[trigger] t.is_at(r.m.badge, a);
     assert(t.is_at(r.m.badge, a));
     assert forall|i: int| #[trigger] t.is_at(b, i) implies is_covered(program, line, t@.handles[i]) by {
-        assert(r.old.made_ok(c) && r.old.clients@[c].made == Some(b) && r.old.clients@[c].badge == Some(r.m.badge));
-        assert(r.old.server.table.is_at(b, i) && r.old.server.table.is_at(r.m.badge, a));
-        assert(b as int / (SIZE as int) < t@.next);
-        assert(forall|j: int, k: int| #[trigger] t.is_at(b, j) && #[trigger] t.is_at(r.m.badge, k) ==> is_from(t@, j, k));
-        assert(is_from(t@, i, a));
+        lemma_made_from(r.old, c, b, r.m.badge, i, a);
         let (h, g) = (t@.handles[i], t@.handles[a]);
         assert(within(h.place(), h.place()));
         theorem_never_wider(t@, i, a, h.place());

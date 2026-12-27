@@ -1,6 +1,6 @@
 # The shell in two parts: the design
 
-State: planned, nothing of it is built yet.
+State: step 1 below is done. The rest is planned.
 
 ## The problem
 
@@ -28,10 +28,11 @@ a program more than the command line says.
 
 ## What this needs
 
-1. **Handles that nobody can pass on.** The kernel already refuses to pass on a capability without
-   `GRANT`. But whoever has a handle can ask the file server for a new one (`NARROW`), and that comes with
-   `GRANT`. So the table in `handles/` gets a mark for handles from which no others can be made.
-   Then `nobody_adds` follows for the shell from the theorems, without looking at its code.
+1. **Handles that nobody can pass on** (done). The kernel already refuses to pass on a capability without
+   `GRANT`. But whoever had a handle could ask the file server for a new one (`NARROW`), and that came with
+   `GRANT`. So now there are *final* handles, from which no others can be made (`theorem_final`, and
+   `theorem_final_stays_alone` for the server). All programs get such handles. The shell will get one too, when
+   it is a program of its own. Then `nobody_adds` follows for it from the theorems, without looking at its code.
 2. **The launcher.** What it decides goes into a verified library, with a trait for its system calls, like
    `front.rs` for the file server. To prove, for each thread:
    - before a program starts, none of its slots has a right to files;

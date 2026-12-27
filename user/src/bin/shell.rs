@@ -467,8 +467,8 @@ impl Shell {
                 let _ = files.make_folder(DATA);
                 let _ = files.make_folder(inner);
             }
-            if let Ok(number) = files.narrow(inner, grant.may_change, slot) {
-                // It cannot pass this on.
+            if let Ok(number) = files.narrow(inner, grant.may_change, false, slot) {
+                // It cannot pass this on, or have another one made from it.
                 thread.give(Gift { slot, rights: SEND }, to).unwrap();
                 let _ = give_up(slot);
                 folders[which] = Some((path.starts_with(EXCHANGE), number));

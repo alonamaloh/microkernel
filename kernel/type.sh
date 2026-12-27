@@ -109,7 +109,7 @@ missing=
 for line in 'Welcome! This text is a file on the disk.' 'there is no such file' \
     'this is not a program' 'hello from a program that was loaded from the disk' 'stopped' \
     'my arguments are "welcome.txt new/check.txt nothing"' 'all alarms came' 'check was here' \
-    'there is no way out of my own folder' 'I can lend a part of it, and take that back' \
+    'there is no way out of my own folder' 'I cannot pass on any of it' \
     'I can read the file that you have named' 'I can change the file with a + before its name' ' *4  a note' 'my arguments are ""' \
     'I can borrow memory' 'I can get random numbers' '4 helpers worked in my memory' '4 threads shared a heap' 'everything works' \
     '9592 prime numbers below 100000, found by 3 threads in [0-9]* ms' \

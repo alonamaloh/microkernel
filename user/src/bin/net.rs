@@ -489,7 +489,7 @@ impl Network {
             NARROW => {
                 let path = buffer[DATA_AT..].get(..b).ok_or(NetError::BadRequest)?;
                 let handle = self.clients[client].handle.ok_or(NetError::NotAllowed)?;
-                let badge = self.table.derive(handle, path, true).ok_or(NetError::TooMany)?;
+                let badge = self.table.derive(handle, path, true, true).ok_or(NetError::TooMany)?;
                 self.clients[client].made = Some(badge);
                 Ok(Err(badge as usize))
             }

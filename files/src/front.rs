@@ -211,7 +211,7 @@ pub open spec fn ended_only_below(new: Table, old: Table, badge: u64) -> bool {
 }
 
 /// Is this the number of a new handle, made from the one with this badge, and with no more rights?
-pub open spec fn is_made_from(new: Table, old: Table, badge: u64, path: Seq<u8>, may_change: bool, made: u64) -> bool {
+pub open spec fn is_made_from(new: Table, old: Table, badge: u64, path: Seq<u8>, may_change: bool, may_share: bool, made: u64) -> bool {
     let j = made as int % SIZE as int;
     let h = new@.handles[j];
     // Nobody has ever had this number.
@@ -219,6 +219,8 @@ pub open spec fn is_made_from(new: Table, old: Table, badge: u64, path: Seq<u8>,
     &&& new.is_at(made, j) && !old@.handles[j].live() && new@.handles == old@.handles.update(j, h)
     &&& exists|i: int| #[trigger] old.is_at(badge, i) && h.above() == i && h.place() == join(old@.handles[i].place(), path)
             && h.changes() == may_change && (may_change ==> old@.handles[i].changes())
+            // Nothing is made from a final handle.
+            && h.shares() == may_share && old@.handles[i].shares()
 }
 
 /// What we know about somebody who has a buffer.
@@ -287,7 +289,7 @@ impl<D: Device> Front<D> {
             }
             // These change only rights. The files stay as they are.
             else if what == NARROW {
-                new.volume.quiet(was.volume) && if value < FAILED { is_made_from(new.table, was.table, badge, path, a == 1, value) } else { new.table@ == was.table@ }
+                new.volume.quiet(was.volume) && if value < FAILED { is_made_from(new.table, was.table, badge, path, a == 1 || a == 3, a == 2 || a == 3, value) } else { new.table@ == was.table@ }
             }
             else if what == WITHDRAW { new.volume.quiet(was.volume) && ended_only_below(new.table, was.table, badge) }
             else { new.quiet(was) && value == BAD_REQUEST }
@@ -788,29 +790,29 @@ impl<D: Device> Front<D> {
             final(self).carried_out(*old(self), c as int, badge, old(post).buffer(c as int)->0, final(post).buffer(c as int)->0, value),
     {
         let ghost f0 = *self;
-        let may_change = q.a == 1;
+        let (may_change, may_share) = (q.a == 1 || q.a == 3, q.a == 2 || q.a == 3);
         if let Some(e) = self.is_missing(c, badge, q.path.as_slice(), may_change) { return e; }
         let ghost f1 = *self;
-        let value = self.make_handle(c, badge, q.path.as_slice(), may_change);
-        assert(value < FAILED ==> is_made_from(self.server.table, f1.server.table, badge, q.path@, may_change, value));
+        let value = self.make_handle(c, badge, q.path.as_slice(), may_change, may_share);
+        assert(value < FAILED ==> is_made_from(self.server.table, f1.server.table, badge, q.path@, may_change, may_share, value));
         proof {
             assert forall|k: u64, i: int| #[trigger] f1.server.table.is_at(k, i) == f0.server.table.is_at(k, i) by {}
         }
         value
     }
 
-    fn make_handle(&mut self, c: usize, badge: u64, path: &[u8], may_change: bool) -> (value: u64)
+    fn make_handle(&mut self, c: usize, badge: u64, path: &[u8], may_change: bool, may_share: bool) -> (value: u64)
         requires old(self).ok(), old(self).is_client(c as int, badge),
         ensures
             final(self).ok(), final(self).clients@.len() == old(self).clients@.len(),
             final(self).server.volume == old(self).server.volume, final(self).server.news == old(self).server.news,
-            value < FAILED ==> is_made_from(final(self).server.table, old(self).server.table, badge, path@, may_change, value),
+            value < FAILED ==> is_made_from(final(self).server.table, old(self).server.table, badge, path@, may_change, may_share, value),
             value >= FAILED ==> final(self).server.table@ == old(self).server.table@,
     {
         let ghost f1 = *self;
         let Some(i) = self.server.table.find(badge) else { return NOT_ALLOWED };
-        if may_change && !self.server.table.may_change(i) { return NOT_ALLOWED; }
-        match self.server.table.derive(i, path, may_change) {
+        if may_change && !self.server.table.may_change(i) || !self.server.table.may_share(i) { return NOT_ALLOWED; }
+        match self.server.table.derive(i, path, may_change, may_share) {
             Some(new) => {
                 self.clients[c] = Client { badge: Some(badge), made: Some(new) };
                 proof {

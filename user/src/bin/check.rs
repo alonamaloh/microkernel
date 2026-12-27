@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use user::network::NetError;
 use user::session::{self, Heap, Helpers, CLOCK, OWN, RANDOMNESS};
-use user::{exit, println, FileError, Files, Sender, NEWS};
+use user::{exit, println, FileError, NEWS};
 
 const MS: u64 = 1_000_000;
 
@@ -55,7 +55,7 @@ fn check_files() {
         assert_eq!(ours.read(path, 0, &mut buffer), Err(FileError::NotAllowed), "{path}");
         assert_eq!(ours.write(path, b"x"), Err(FileError::NotAllowed), "{path}");
         assert_eq!(ours.remove(path), Err(FileError::NotAllowed), "{path}");
-        assert_eq!(ours.narrow(path, false, 8), Err(FileError::NotAllowed), "{path}");
+        assert_eq!(ours.narrow(path, false, false, 8), Err(FileError::NotAllowed), "{path}");
         assert_eq!(ours.list(path, |_, _| {}), Err(FileError::NotAllowed), "{path}");
     }
     // These are names like any others, and there is nothing with these names.
@@ -92,24 +92,13 @@ fn check_files() {
     assert_eq!(count, 250 + 4);
     println!("there is no way out of my own folder");
 
-    // A narrower one for somebody else: only to read, and only what is inside.
-    let number = ours.narrow("inside", false, 8).unwrap();
-    let mut theirs = Files::connect(Sender(8), OWN, 9, 1 << 21).unwrap();
-    assert_eq!(theirs.read("deeper", 0, &mut buffer), Ok(3));
-    assert_eq!(theirs.size("../a note"), Err(FileError::NotAllowed));
-    assert_eq!(theirs.write("deeper", b"x"), Err(FileError::NotAllowed));
-    assert_eq!(theirs.narrow("", true, 10), Err(FileError::NotAllowed));
-    let _ = theirs.narrow("deeper", false, 10).unwrap();
-    let mut third = Files::connect(Sender(10), OWN, 16, (1 << 21) + 32).unwrap();
-    assert_eq!(third.size(""), Ok(Some(3)));
-    assert_eq!(third.size("x"), Err(FileError::NotFound));
-    // Only from above can one end a handle. Then all below it end too.
-    assert_eq!(theirs.withdraw(number), Err(FileError::NotAllowed));
-    ours.withdraw(number).unwrap();
-    assert!(theirs.size("deeper").is_err() && third.size("").is_err());
-    assert!(Files::connect(Sender(8), OWN, 17, 1 << 21).is_err());
-    assert!(Files::connect(Sender(10), OWN, 17, 1 << 21).is_err());
-    println!("I can lend a part of it, and take that back");
+    // Our handle is final: we cannot have others made from it, for somebody else.
+    for path in ["", "inside", "inside/deeper", "large"] {
+        for (may_change, may_share) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(ours.narrow(path, may_change, may_share, 8), Err(FileError::NotAllowed), "{path}");
+        }
+    }
+    println!("I cannot pass on any of it");
 }
 
 /// `check FILE +FILE NOTHING`: we may read the first and change the second. The others may be
