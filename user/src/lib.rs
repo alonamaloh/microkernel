@@ -244,9 +244,11 @@ impl Memory {
         Ok(Memory { pages: self.pages + next.pages, ..self })
     }
 
-    /// The first place from here on where large pages fit.
+    /// The first place from here on where large pages fit. For memory of 2 MB or more, the
+    /// kernel refuses all others.
     pub fn good_place(self, place: usize) -> usize {
-        place + self.first.wrapping_sub(place + WINDOW / PAGE_SIZE) % LARGE
+        let size = if self.pages < LARGE * LARGE * 4 { LARGE } else { LARGE * LARGE };
+        place + self.first.wrapping_sub(place + WINDOW / PAGE_SIZE) % size
     }
 
     fn map(self, place: usize, expect: u64) -> Result<usize, Error> {

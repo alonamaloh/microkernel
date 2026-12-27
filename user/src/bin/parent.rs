@@ -163,6 +163,14 @@ extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoin
         println!("a program used {used} MB, with {tables} KB of page tables: {good} pages are good");
     }
 
+    // Large memory can only be mapped where large pages fit.
+    let (large, rest) = memory.split(3 << 9, EMPTY_SLOTS[0]).unwrap();
+    let place = large.good_place(0);
+    assert_eq!(large.write(place + 1).err(), Some(Error::CannotMap));
+    large.write(place).unwrap()[5] = 6;
+    assert_eq!(large.read(place + 512).unwrap()[5], 6);
+    memory = large.merge(rest).unwrap();
+
     // One can also give away a part of the threads. The numbers in it start from 0.
     let (few, rest) = threads.split(3, EMPTY_SLOTS[0]).unwrap();
     assert_eq!(few.get(2).stop(), Ok(1));

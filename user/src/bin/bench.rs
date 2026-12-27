@@ -205,19 +205,20 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
             memory = measure(&mut ours, n, memory);
         }
     }
-    // Memory where large pages fit, and where they do not.
-    const SIZE: usize = 64 << 8; // 64 MB
-    let (piece, rest) = memory.split(SIZE, EXTRA).unwrap();
-    // Our page tables are too small for more. The kernel can take longer for others.
-    for (how, off) in [("large", 0), ("small", 1)] {
-        let place = piece.good_place(1 << 20) + off;
+    // Large memory. The kernel only accepts places where large pages fit.
+    for size in [64 << 8, 1 << 18, 3 << 18] {
+        if memory.pages <= size {
+            break;
+        }
+        let (piece, rest) = memory.split(size, EXTRA).unwrap();
+        let place = piece.good_place(1 << 20);
+        assert_eq!(piece.write(place + 1).err(), Some(user::Error::CannotMap));
         let mut view = None;
         let there = once(|| view = piece.write(place).ok());
-        let worked = view.is_some();
+        assert!(view.is_some(), "our page tables are full");
         let gone = once(|| drop(view));
-        println!("64 MB with {how} pages: {} us to map, {} us to unmap{}", there / 1000,
-            gone / 1000, if worked { "" } else { " (did not fit)" });
+        println!("{} MB: {there} ns to map, {gone} ns to unmap", size >> 8);
+        memory = piece.merge(rest).unwrap();
     }
-    piece.merge(rest).unwrap();
     exit()
 }

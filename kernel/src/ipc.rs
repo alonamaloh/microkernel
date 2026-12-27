@@ -689,6 +689,14 @@ pub open spec fn replace_spec(s: Abs, t: int, i: int, new: Option<Cap>) -> Abs {
     }
 }
 
+/// Do large pages fit, if memory from this frame is mapped at page `n`? A large piece of
+/// memory has to go where they do. Then no request takes long, and there is always such a
+/// place: there are far more addresses than memory.
+pub open spec fn is_good_place(frame: int, pages: int, n: int) -> bool {
+    &&& pages >= 0x200 ==> n % 0x200 == frame / 4096 % 0x200         // of 2 MB
+    &&& pages >= 0x10_0000 ==> n % 0x4_0000 == frame / 4096 % 0x4_0000  // of 1 GB
+}
+
 /// Make a page visible in the address space of thread `t`, which has it in this
 /// slot.
 ///
@@ -707,6 +715,7 @@ pub open spec fn map_spec(
                     result_spec(s, core, IN_USE)
                 } else if address % 4096 == 0 && WINDOW <= n
                     && n + pages <= WINDOW + WINDOW_PAGES
+                    && is_good_place(frame as int, pages as int, n)
                     && is_outside(s, frame as int, pages as int)
                     && is_free(s.maps[space], range_for(c, n - WINDOW, exec))
                     // If they have to grow, is there room in the page tables?
@@ -4499,7 +4508,9 @@ impl Kernel {
         }
         let n = address / 4096;
         let sensible = address % 4096 == 0 && WINDOW <= n && pages <= WINDOW_PAGES
-            && n <= WINDOW + WINDOW_PAGES - pages && self.is_outside(frame, pages);
+            && n <= WINDOW + WINDOW_PAGES - pages && self.is_outside(frame, pages)
+            && (pages < 0x200 || n % 0x200 == frame / 4096 % 0x200)
+            && (pages < 0x10_0000 || n % 0x4_0000 == frame / 4096 % 0x4_0000);
         if !sensible {
             self.finish(core, CANNOT_MAP);
             return Ghost(true);

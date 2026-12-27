@@ -671,6 +671,7 @@ impl Space {
                 assert forall|m: int| r.start <= m < n implies
                     self.at(m) == Some(mapping_in(r, m)) by { assert(before.at(m) is Some); }
                 self.unmap_until(&r, n);
+                self.tidy_up(&r, n);
                 assert forall|m: int| #[trigger] self.at(m) == old(self).at(m) by {
                     if r.start <= m < n { assert(old(self).at(m) is None); }
                 }
@@ -702,6 +703,7 @@ impl Space {
     {
         proof { lemma_end_is_boundary(r); }
         self.unmap_until(&r, r.start + r.pages);
+        self.tidy_up(&r, r.start + r.pages);
     }
 
     fn unmap_until(&mut self, r: &Range, end: u64)
@@ -804,6 +806,58 @@ impl Space {
         let f = self.frees@;
         assert(f[0] == self.free);
         if f.len() > 1 { assert(f[1] < self.used); }
+    }
+
+    /// After this range was unmapped up to `end`, free the tables that are empty now. (It
+    /// does not matter if some stay: `fill` finds them when they are in the way. But that
+    /// takes longer.)
+    fn tidy_up(&mut self, r: &Range, end: u64)
+        requires old(self).inv(), range_ok(*r), r.start <= end <= r.start + r.pages,
+        ensures
+            final(self).inv(), final(self).same_memory(*old(self)),
+            forall|m: int| #[trigger] final(self).at(m) == old(self).at(m),
+    {
+        if end == r.start { return; }
+        self.tidy(0, 0, end - 1);
+        if r.start / 512 == (end - 1) / 512 { return; }  // they were the same tables
+        // One table for every GB. If there are many, then large pages fill whole GBs, and
+        // need no tables there.
+        let step = if end - r.start < 0x10_0000 { 0x4_0000 } else { end - r.start };
+        let mut n = r.start;
+        while n < end
+            invariant
+                self.inv(), self.same_memory(*old(self)), range_ok(*r),
+                r.start <= n, end <= r.start + r.pages, 0 < step <= ALL_PAGES, n <= 2 * ALL_PAGES,
+                forall|m: int| #[trigger] self.at(m) == old(self).at(m),
+            decreases end + step - n,
+        {
+            self.tidy(0, 0, n);
+            n += step;
+        }
+    }
+
+    /// Free the tables on the way to page `n` that are empty, below table `t`.
+    fn tidy(&mut self, t: usize, level: u64, n: u64)
+        requires
+            old(self).inv(), t < old(self).used, level < 3, n < ALL_PAGES,
+            old(self).places@[t as int] == place_of(level as int, n as int),
+        ensures
+            final(self).inv(), final(self).same_memory(*old(self)),
+            final(self).used == old(self).used,
+            forall|m: int| #[trigger] final(self).at(m) == old(self).at(m),
+            forall|a: int| 0 <= a < old(self).used && old(self).places@[a].level <= level ==>
+                #[trigger] final(self).places@[a] == old(self).places@[a],
+        decreases 3 - level,
+    {
+        let (_, e) = self.find(t, level, n);
+        if e == 0 || !is_table(e) { return; }
+        let k = self.follow(Ghost(t as int), Ghost(level as int), Ghost(n as int), e);
+        if level < 2 { self.tidy(k, level + 1, n); }
+        let (j, e) = self.find(t, level, n);
+        if e == 0 || !is_table(e) { return; }
+        let k = self.follow(Ghost(t as int), Ghost(level as int), Ghost(n as int), e);
+        proof { self.lemma_link(t as int, j as int); }
+        if self.is_empty(k) { self.remove_table(t, j, k); }
     }
 
     /// Remove empty tables below the entry of this level for page `n`, in table `t`.
