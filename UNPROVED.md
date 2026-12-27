@@ -15,8 +15,8 @@ understands, such as:
 > own folder.
 
 - [ ] For files: from the shell, through the file server and the kernel, down to the disk. The plan is in
-      `files/DESIGN.md`. Of its seven layers, two are done, and half of the third. No code that runs
-      uses any of this yet.
+      `files/DESIGN.md`. Of its seven layers, three are done. No code that runs uses any of this yet.
+      Known gap: no checksums, so we do not notice if a disk slowly loses its contents.
 - [ ] For the network: a program only connects to what the user has named
 - [ ] For secrets: what is sent with `https` can only be read by the computer with that name
 

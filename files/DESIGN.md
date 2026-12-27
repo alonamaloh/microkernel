@@ -12,7 +12,7 @@ The aim is one complete chain of proofs, from what the user types down to the di
 |---|---|---|---|
 | 1 | What a file system is (`src/lib.rs`) | By a handle, one learns nothing about other files, and changes nothing else | done |
 | 2 | A model of the disk (`src/disk.rs`) | Nothing: this is what we rely on, see below | done |
-| 3 | A tree of blocks on the disk, which works like a large sorted table | It holds what was put there, also after a power failure | the part for power failures is done (`src/store.rs`), the tree is next |
+| 3 | A tree of blocks on the disk, which works like a large sorted table | It holds what was put there, also after a power failure | done (`src/store.rs`, `node.rs`, `tree.rs`), and tested with simulated power failures |
 | 4 | Folders and files in that table | They behave exactly as layer 1 says | |
 | 5 | The file server: requests, buffers, badges | Every answer is the one from layer 1, for the handle that belongs to the badge | |
 | 6 | The part of the shell that decides who gets which handle | It gives out what the user has named, and nothing else | |
@@ -46,6 +46,12 @@ cover a power failure at any moment, also in the middle of a function.
 - One table has everything. Its keys are "folder, name" for what is in a folder, and "file, position" for
   the contents. So a folder with a million files is no problem, and neither are files larger
   than 4 GB.
+- When entries are removed, a block may stay almost empty, but never quite empty. So after removing very
+  much, the table can take more room than it needs. This keeps the code and the proof small.
+- If the disk is full in the middle of a change, we go back to before it. That is easy, as nothing has
+  been overwritten.
+- Opening a disk checks everything, so nonsense there does no harm. But there are no checksums yet: if
+  the disk returns wrong contents that look right, we do not notice.
 - Names are bytes. Large and small letters are different.
 - Which blocks are free follows from the tree. At first we compute this when the system starts, by
   going through the tree once. That is a stopgap: with a very large disk, it takes too long.

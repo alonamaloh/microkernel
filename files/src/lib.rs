@@ -1,7 +1,8 @@
 //! What a file system is, and what somebody with a handle can learn and change: this file only
 //! has the specification, with theorems about it. The code is growing from the other end:
-//! `disk` says what we rely on, and `store` changes blocks on a disk so that a power failure does no
-//! harm. See DESIGN.md for what is still missing in between.
+//! `disk` says what we rely on, `store` changes blocks on a disk so that a power failure does no
+//! harm, and `node` and `tree` make a large sorted table of that. See DESIGN.md for what is still
+//! missing in between.
 //!
 //! What is proved: whoever has a handle for a folder or a file gets answers that depend only on
 //! what is in there, and changes nothing else. There are two exceptions, which `Hint` lists.

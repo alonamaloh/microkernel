@@ -35,6 +35,11 @@ pids+=($!)
     && echo "encryption test with OpenSSL and attacks: passed" \
     || { cat target/tls_test.log; exit 1; }; } &
 pids+=($!)
+{ (cd ../files && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
+    cargo test -q --release) >target/files_test.log 2>&1 \
+    && echo "table on a disk, with 1500 power failures: passed" \
+    || { cat target/files_test.log; exit 1; }; } &
+pids+=($!)
 { (cd ../fat && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
     cargo test -q --release) >target/fat_test.log 2>&1 \
     && echo "FAT32 test with a disk from macOS: passed" \
