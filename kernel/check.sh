@@ -25,6 +25,13 @@ pids+=($!)
 pids+=($!)
 { $verus --crate-type=lib ../random/src/lib.rs --no-cheating $solver; } &
 pids+=($!)
+{ $verus --crate-type=lib ../gate/src/lib.rs --no-cheating --triggers-mode silent $solver; } &
+pids+=($!)
+{ (cd ../gate && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
+    cargo test -q --release) >target/gate_test.log 2>&1 \
+    && echo "network rules with real connections and damaged packets: passed" \
+    || { cat target/gate_test.log; exit 1; }; } &
+pids+=($!)
 { (cd ../random && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
     cargo test -q --release) >target/random_test.log 2>&1 \
     && echo "ChaCha20 test with the examples of RFC 8439: passed" \

@@ -1,0 +1,16 @@
+# The verified rules of the network: which packet may go where.
+[package]
+name = "gate"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Must match the Verus release in ../tools/verus.
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false }
+
+[dev-dependencies]
+# For the tests: real packets, made by somebody else.
+smoltcp = { version = "=0.12.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
+
+[profile.release]
+strip = false
