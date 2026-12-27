@@ -27,6 +27,7 @@ pub use vstd::prelude::Ghost;
 #[path = "../../handles/src/lib.rs"]
 pub mod handles;
 pub mod disk;
+pub mod driver;
 pub mod cache;
 pub mod node;
 pub mod store;

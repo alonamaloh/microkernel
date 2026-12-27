@@ -6,13 +6,22 @@
 //! kernel, that is the address space of a thread, which we control. So we prepare it as if
 //! we wanted to start a program there: we give it slots and page tables, lend it memory,
 //! and map that. We just never start anything.
+//!
+//! What we tell the disk for each request is up to the verified library: see files/src/driver.rs.
+//! Only the registers and the shared memory are left for us, and the messages.
 #![no_std]
 #![no_main]
 
 use core::sync::atomic::Ordering::SeqCst;
-use user::disk_request::*;
+use files::driver::{Driver, Wires, ANSWERS_AT, AVAILABLE, INPUT_AT, OUTPUT_AT, READING, REQUESTS_AT, STATUS_AT};
+use files::driver::{FAILED, MOST_BYTES};
+use user::disk_request::{INPUT_BUFFER, OUTPUT_BUFFER};
 use user::{println, stop, Error, LiveView, Memory, Receiver, Registers, Sender, Slots};
 use user::{Thread, Threads, DISK_BUFFER_PAGES, PAGE_SIZE, SLOTS};
+
+/// The library wants one for other parts of it. We allocate nothing, and this one has nothing.
+#[global_allocator]
+static HEAP: user::session::Heap = user::session::Heap::new(0, 0);
 
 // Our slots:
 const DISK: Threads = Threads { slot: 1, count: 1 };
@@ -34,17 +43,20 @@ const SECRET: u64 = 17;
 const REST: u64 = 18;
 const LAST: u64 = 19;
 
-// Where the disk sees them. These addresses mean nothing to us.
-const REQUESTS_AT: u64 = 0x1_0000_0000;
-const ANSWERS_AT: u64 = 0x2_0000_0000;
+// Where the disk sees them: see `driver`. These addresses mean nothing to us. This one is for the test:
 const DATA_AT: u64 = 0x3_0000_0000;
-const INPUT_AT: u64 = 0x4_0000_0000;
-const OUTPUT_AT: u64 = 0x5_0000_0000;
+
+// The library, and those who ask us, have to mean the same with these numbers.
+const _: () = {
+    use files::driver as d;
+    use user::disk_request as r;
+    assert!(r::SIZE == d::SIZE && r::READ == d::READ && r::WRITE == d::WRITE && r::FLUSH == d::FLUSH && r::FAILED == d::FAILED);
+    assert!(MOST_BYTES == DISK_BUFFER_PAGES * PAGE_SIZE);
+};
 
 const SECTOR: usize = 512;
 
-/// A ring of requests, as the virtio standard describes it. We use one at a time, so a
-/// request always consists of the first three descriptors.
+/// A ring of requests, as the virtio standard describes it. We use one at a time: see `driver`.
 struct Queue<'a> {
     registers: &'a Registers,
     requests: LiveView,
@@ -53,25 +65,17 @@ struct Queue<'a> {
     bell: u64,
     /// Where the disk says why it interrupts.
     reason: u64,
-    /// How many requests we have made.
-    made: u16,
+    sectors: u64,
 }
 
-// In both pages, in units of 8 bytes. Descriptors are at the start.
-const AVAILABLE: usize = 0x100 / 8;
-const HEADER: usize = 0x200 / 8;
+// In the page that the disk writes, in units of 8 bytes.
 const USED: usize = 0;
-const STATUS: usize = 0x100 / 8;
-
-// The kinds of requests in the virtio standard.
-const READING: u64 = 0;
-const WRITING: u64 = 1;
-const FLUSHING: u64 = 4;
+const STATUS: usize = (STATUS_AT - ANSWERS_AT) as usize / 8;
 
 impl<'a> Queue<'a> {
     /// Reset the disk, and tell it where the queue is.
     fn new(r: &'a Registers, common: u64, notify: u64, notify_step: u64,
-        reason: u64) -> Queue<'a> {
+        reason: u64, sectors: u64) -> Queue<'a> {
         let requests = REQUESTS.live(0, true).unwrap();
         let answers = ANSWERS.live(1, false).unwrap();
         r.write8(common + 20, 0);
@@ -91,41 +95,21 @@ impl<'a> Queue<'a> {
         let bell = notify + (r.read32(common + 28) >> 16) as u64 * notify_step;
         r.write16(common + 28, 1);
         r.write8(common + 20, 1 | 2 | 4 | 8);
-        Queue { registers: r, requests, answers, bell, reason, made: 0 }
+        Queue { registers: r, requests, answers, bell, reason, sectors }
     }
 
-    /// Have the disk write this sector to the address `to`, in its address space. Returns
-    /// its answer, or `None` if it does not answer.
-    fn read(&mut self, sector: u64, to: u64) -> Option<u8> {
-        self.make_request(READING, sector, to, SECTOR)
-    }
+}
 
-    /// Have the disk do something with so many bytes at this address in its address space.
-    /// The answer is 0 if it worked.
-    fn make_request(&mut self, kind: u64, sector: u64, address: u64, length: usize) -> Option<u8> {
-        const MORE: u64 = 1 << 32; // another descriptor follows
-        const WRITE: u64 = 2 << 32; // the disk writes there
-        const HEADER_AT: u64 = REQUESTS_AT + 8 * HEADER as u64;
-        const STATUS_AT: u64 = ANSWERS_AT + 8 * STATUS as u64;
-        let data = length as u64 | MORE | 2 << 48 | if kind == READING { WRITE } else { 0 };
-        let descriptors = [
-            // Without data, the status follows at once.
-            (HEADER_AT, 16 | MORE | if length == 0 { 2 << 48 } else { 1 << 48 }),
-            (address, data),
-            (STATUS_AT, 1 | WRITE),
-        ];
-        for (i, (address, rest)) in descriptors.into_iter().enumerate() {
-            self.requests[2 * i].store(address, SeqCst);
-            self.requests[2 * i + 1].store(rest, SeqCst);
-        }
-        self.requests[HEADER].store(kind, SeqCst);
-        self.requests[HEADER + 1].store(sector, SeqCst);
-        self.made = self.made.wrapping_add(1);
-        // The count is in bits 16 to 31. Behind it are the numbers of first descriptors: 0.
-        self.requests[AVAILABLE].store((self.made as u64) << 16, SeqCst);
+impl Wires for Queue<'_> {
+    fn sectors(&self) -> u64 { self.sectors }
+
+    fn store(&mut self, i: usize, word: u64) { self.requests[i].store(word, SeqCst); }
+
+    fn go(&mut self) -> Option<u8> {
+        let made = (self.requests[AVAILABLE].load(SeqCst) >> 16) as u16;
         self.registers.write16(self.bell, 0);
         // Sleep until it interrupts. It may do so for other reasons too.
-        while (self.answers[USED].load(SeqCst) >> 16) as u16 != self.made {
+        while (self.answers[USED].load(SeqCst) >> 16) as u16 != made {
             INTERRUPT.receive().ok()?;
             // Reading this register makes the disk stop interrupting.
             self.registers.read8(self.reason);
@@ -133,6 +117,12 @@ impl<'a> Queue<'a> {
         }
         Some(self.answers[STATUS].load(SeqCst) as u8)
     }
+}
+
+/// For the tests: have the disk write this sector to the address `to`, in its address space. Returns its
+/// answer, or `None` if it does not answer.
+fn read(driver: &mut Driver, queue: &mut Queue, sector: u64, to: u64) -> Option<u8> {
+    driver.order(queue, READING, sector, to, SECTOR as u64)
 }
 
 /// Lend memory to the disk, and map it for the disk.
@@ -161,10 +151,10 @@ fn is_full_of(memory: Memory, byte: u8) -> bool {
     memory.read(8).unwrap().iter().all(|b| *b == byte)
 }
 
-fn check_reading(disk: Thread, queue: &mut Queue, data: Memory, expected: &[u8]) {
+fn check_reading(disk: Thread, driver: &mut Driver, queue: &mut Queue, data: Memory, expected: &[u8]) {
     fill(data, 0xdd);
     lend(disk, data, 2, DATA_AT, true, false);
-    assert_eq!(queue.read(0, DATA_AT), Some(0));
+    assert_eq!(read(driver, queue, 0, DATA_AT), Some(0));
     data.take_back(true).unwrap();
     assert!(data.read(8).unwrap().starts_with(expected));
 }
@@ -195,8 +185,9 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
     lend(disk, data, 2, DATA_AT, true, false);
     // While the disk may write there, we cannot even read it.
     assert!(data.read(8).is_err());
-    let mut queue = Queue::new(&r, common, notify, notify_step, reason);
-    assert_eq!(queue.read(0, DATA_AT), Some(0));
+    let mut queue = Queue::new(&r, common, notify, notify_step, reason, sectors);
+    let driver = &mut Driver { made: 0 };
+    assert_eq!(read(driver, &mut queue, 0, DATA_AT), Some(0));
     data.take_back(true).unwrap();
     let mut start = [0; SECTOR];
     {
@@ -208,26 +199,26 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
     // From here on, the disk must not reach it any more.
     fill(data, 0xbb);
     fill(secret, 0xcc);
-    queue.read(0, DATA_AT);
+    read(driver, &mut queue, 0, DATA_AT);
     assert!(is_full_of(data, 0xbb));
     // It could never reach this one, under no address: not the one where we see it...
     let ours = {
         let view = secret.write(8).unwrap();
         view.as_ptr() as u64
     };
-    queue.read(0, ours);
+    read(driver, &mut queue, 0, ours);
     // ...and not where it is in physical memory. Without an IOMMU, this would work.
-    queue.read(0, (secret.first * PAGE_SIZE) as u64);
+    read(driver, &mut queue, 0, (secret.first * PAGE_SIZE) as u64);
     assert!(is_full_of(secret, 0xcc));
 
     // It cannot write where it may only read.
     lend(disk, secret, 2, DATA_AT, false, false);
-    queue.read(0, DATA_AT);
+    read(driver, &mut queue, 0, DATA_AT);
     assert!(is_full_of(secret, 0xcc));
     secret.take_back(true).unwrap();
 
     // After all that, it still works. So it was not just broken.
-    check_reading(disk, &mut queue, data, &start);
+    check_reading(disk, driver, &mut queue, data, &start);
 
     // Its page tables are in use as long as anything is mapped or it has slots.
     assert_eq!(disk.strip(tables), Err(Error::InUse));
@@ -243,8 +234,9 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
     disk.furnish(new_tables).unwrap();
     fill(tables, 0xff);
     lend_queue(disk);
-    let mut queue = Queue::new(&r, common, notify, notify_step, reason);
-    check_reading(disk, &mut queue, data, &start);
+    let mut queue = Queue::new(&r, common, notify, notify_step, reason, sectors);
+    let driver = &mut Driver { made: 0 };
+    check_reading(disk, driver, &mut queue, data, &start);
     if demo != 0 {
         println!("the disk has {} MB, and can only access what I lend it", sectors >> 11);
     }
@@ -252,37 +244,19 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
 
     lend(disk, INPUT, 2, INPUT_AT, true, true);
     lend(disk, OUTPUT, 3, OUTPUT_AT, false, true);
-    serve(&mut queue, sectors)
+    serve(driver, &mut queue)
 }
 
 /// Do what the client wants, for ever.
-fn serve(queue: &mut Queue, sectors: u64) -> ! {
+fn serve(driver: &mut Driver, queue: &mut Queue) -> ! {
     let mut next = CLIENTS.receive_into(CLIENT);
     loop {
         let Ok(request) = next else { stop() };
-        let count = request.value >> 48 & 0xfff;
-        let first = request.value & 0xffff_ffff_ffff;
-        let length = count as usize * SECTOR;
-        let is_good = count > 0 && length <= DISK_BUFFER_PAGES * PAGE_SIZE
-            && first < sectors && count <= sectors - first;
-        let mut gift = None;
-        let result = |done: Option<u8>| if done == Some(0) { 0 } else { FAILED };
-        let answer = match request.value >> 60 {
-            SIZE => sectors,
-            INPUT_BUFFER => {
-                gift = Some(INPUT.lend_to_read());
-                0
-            }
+        next = match request.value >> 60 {
+            INPUT_BUFFER => CLIENTS.answer_with(CLIENT, 0, Some(INPUT.lend_to_read()), CLIENT),
             // The client can write there. So can we no longer, but we do not need to.
-            OUTPUT_BUFFER => {
-                gift = Some(OUTPUT.lend_to_write());
-                0
-            }
-            READ if is_good => result(queue.make_request(READING, first, INPUT_AT, length)),
-            WRITE if is_good => result(queue.make_request(WRITING, first, OUTPUT_AT, length)),
-            FLUSH => result(queue.make_request(FLUSHING, 0, 0, 0)),
-            _ => FAILED,
+            OUTPUT_BUFFER => CLIENTS.answer_with(CLIENT, 0, Some(OUTPUT.lend_to_write()), CLIENT),
+            _ => CLIENTS.answer(CLIENT, driver.serve(queue, request.value), CLIENT),
         };
-        next = CLIENTS.answer_with(CLIENT, answer, gift, CLIENT);
     }
 }

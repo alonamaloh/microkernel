@@ -1167,9 +1167,25 @@ impl Disk {
         Ok(Disk { driver, reply, sectors, input, output })
     }
 
-    fn ask(&self, kind: u64, first: u64, sectors: usize) -> bool {
-        let request = kind << 60 | (sectors as u64) << 48 | first;
-        first < 1 << 48 && self.driver.call(request, self.reply) == Ok(0)
+    /// Send this to the driver: see `disk_request`.
+    pub fn request(&mut self, message: u64) -> u64 { self.driver.call(message, self.reply).unwrap_or(disk_request::FAILED) }
+
+    /// Copy the beginning of what the disk has written.
+    pub fn get(&self, to: &mut [u8]) {
+        for (bytes, word) in to.chunks_mut(8).zip(self.input.iter()) {
+            bytes.copy_from_slice(&word.load(Relaxed).to_le_bytes()[..bytes.len()]);
+        }
+    }
+
+    /// Put this at the beginning of what the disk reads. These have to be whole sectors.
+    pub fn put(&mut self, data: &[u8]) {
+        for (bytes, word) in data.chunks_exact(8).zip(self.output.iter()) {
+            word.store(u64::from_le_bytes(bytes.try_into().unwrap()), Relaxed);
+        }
+    }
+
+    fn ask(&mut self, kind: u64, first: u64, sectors: usize) -> bool {
+        first < 1 << 48 && self.request(kind << 60 | (sectors as u64) << 48 | first) == 0
     }
 
     const MOST: usize = DISK_BUFFER_PAGES * PAGE_SIZE;
@@ -1181,9 +1197,7 @@ impl Disk {
             if !self.ask(disk_request::READ, first, sectors) {
                 return false;
             }
-            for (bytes, word) in part.chunks_mut(8).zip(self.input.iter()) {
-                bytes.copy_from_slice(&word.load(Relaxed).to_le_bytes()[..bytes.len()]);
-            }
+            self.get(part);
             first += sectors as u64;
         }
         true
@@ -1192,9 +1206,7 @@ impl Disk {
     /// Write whole sectors.
     pub fn write(&mut self, mut first: u64, buffer: &[u8]) -> bool {
         for part in buffer.chunks(Self::MOST) {
-            for (bytes, word) in part.chunks_exact(8).zip(self.output.iter()) {
-                word.store(u64::from_le_bytes(bytes.try_into().unwrap()), Relaxed);
-            }
+            self.put(part);
             let sectors = part.len() / fat::SECTOR;
             if !self.ask(disk_request::WRITE, first, sectors) {
                 return false;

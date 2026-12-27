@@ -45,9 +45,6 @@ pub open spec fn covers(d: Disk, below: Disk) -> bool {
 /// Which slot is for block `b`?
 pub open spec fn place(b: int, n: nat) -> int { b % n as int }
 
-/// The most blocks that we write with one request.
-const LONGEST_RUN: usize = 64;
-
 impl<D: Runs> Cached<D> {
     pub open spec fn real(self) -> Disk { self.inner.history().last() }
 

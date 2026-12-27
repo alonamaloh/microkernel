@@ -113,11 +113,14 @@ pub trait Device: Sized {
             done ==> final(self).history() == old(self).history().push(old(self).history().last().flush());
 }
 
+/// The most blocks in one request. More would be several requests, and several steps for the disk.
+pub const LONGEST_RUN: usize = 64;
+
 /// A disk that can also write several blocks with one request, which is much faster.
 pub trait Runs: Device {
     fn write_run(&mut self, b: u64, data: &Vec<u8>) -> (done: bool)
         requires
-            old(self).ok(), data@.len() % BLOCK as nat == 0, 0 < data@.len(),
+            old(self).ok(), data@.len() % BLOCK as nat == 0, 0 < data@.len() <= LONGEST_RUN * BLOCK,
             b + data@.len() / BLOCK as nat <= old(self).history().last().now.len(),
         ensures
             final(self).ok(),

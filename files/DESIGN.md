@@ -12,6 +12,7 @@ The aim is one complete chain of proofs, from what the user types down to the di
 |---|---|---|---|
 | 1 | What a file system is (`src/lib.rs`) | By a handle, one learns nothing about other files, and changes nothing else | done |
 | 2 | A model of the disk (`src/disk.rs`) | Nothing: this is what we rely on, see below | done |
+| 2b | The driver, and the messages to it (`src/driver.rs`) | A block that is read or written is the right one, and nothing else is touched | done |
 | 3 | A tree of blocks on the disk, which works like a large sorted table (`src/store.rs`, `node.rs`, `tree.rs`), and a cache (`src/cache.rs`) | It holds what was put there, also after a power failure. The cache changes nothing about that | done |
 | 4 | Folders and files in that table (`src/volume.rs`) | They behave exactly as layer 1 says, and no space is lost | done |
 | 5 | The file server (`src/server.rs`) | Every answer is the one from layer 1, for the handle that belongs to the badge | done |
@@ -49,7 +50,8 @@ These steps from the theorems to the running system are not proved:
 - **`user/src/bin/launcher.rs`** (about 405 lines) makes the system calls for starting and ending programs. It
   has to do what the library says at `Hands`, in `src/launch.rs`. For example, `give_file` must give exactly
   this right, to exactly this thread, without `GRANT`.
-- **The disk driver** has to be right, and the disk as in our model.
+- **`user/src/bin/disk.rs`** (about 221 lines), the disk driver, sets up the disk, and has to do what the library says at
+  `Wires`, in `src/driver.rs`. The disk itself has to be as in our model.
 - **`Volume::open`** relies on this: if a disk looks like one of ours, then only our code has written to it.
 - **The two halves are two theorems.** They share the text of the contract, but no tool checks that the
   `Moment`s of one are the `Moment`s of the other: that is for a reader to see.
@@ -66,8 +68,8 @@ and whether the disk is full. (And time: how long an answer takes. No theorem he
 - After a power failure, each write since the last flush has happened, or not, or in part, and
   this in any combination. What was there before the flush is safe.
 - Each sector of 512 bytes is written completely, or not at all. Only the root needs this.
-
-The driver is in between, so it has to be proved later as well.
+- It understands what the driver writes into memory as `order_in` in `src/driver.rs` says. That is our reading
+  of the virtio standard.
 
 ## Never overwrite what is in use
 

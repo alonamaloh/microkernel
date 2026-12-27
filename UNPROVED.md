@@ -16,7 +16,7 @@ understands, such as:
 
 - [ ] For files: from the shell, through the file server and the kernel, down to the disk. This
       is proved for the file server and the kernel together, for every run of the machine. Missing are
-      the system calls of the file server and of the launcher, and the disk driver: see `files/DESIGN.md`.
+      the system calls of the file server, the launcher and the disk driver: see `files/DESIGN.md`.
 - [ ] For the network: a program only connects to what the user has named
 - [ ] For secrets: what is sent with `https` can only be read by the computer with that name
 
@@ -68,7 +68,8 @@ The kernel keeps them apart, whatever they do. But each can damage what it has b
       typed. But the kernel keeps it from giving rights to programs, whatever it does.
 - [ ] **The file server** (135): only its system calls are left. If they are wrong, an answer could go to the
       wrong program, or somebody could still change a request while the server looks at it.
-- [ ] **The disk driver** (222): it sees and writes everything on the disk. The disk itself
+- [ ] **The disk driver** (221): what it tells the disk for each request is proved, and what the file server
+      tells the driver. Setting up the disk, its registers, and the shared memory are left. The disk itself
       can only use memory that the driver lends to it.
 - [ ] **The server for the second disk** (276) **and `fat/`** (700): they could lose or mix up the files
       there. Tested against macOS, and with simulated power failures.
@@ -103,7 +104,7 @@ certificates, and no new randomness while the system runs.
 
 Nobody can prove these today, or ever. This part should stay short.
 
-- That disks do what `files/src/disk.rs` says: after a flush, everything is safe, and
+- That disks understand us as `files/src/driver.rs` says, and do what `files/src/disk.rs` says: after a flush, everything is safe, and
   a sector is never written in part. Some cheap disks lie about this.
 - The processor, other hardware, and firmware. For now also QEMU and macOS.
 - That the ciphers are hard to break.
@@ -113,8 +114,7 @@ Nobody can prove these today, or ever. This part should stay short.
 
 ## In which order?
 
-1. The missing connections in the chain for files: the disk driver, and the system calls of the file server
-   and the launcher
+1. The missing connections in the chain for files: only system calls and registers are left, in three programs
 2. The kernel's missing promises: secrets, then availability
 3. Prove or remove most of the unverified code in the kernel
 4. Ciphers, TLS and certificates

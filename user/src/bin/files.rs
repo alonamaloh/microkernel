@@ -1,7 +1,7 @@
 //! The file server. It serves the files on our own disk, for all other programs: see `Files` in
 //! the library. The verified library `files` does all of it: for every message, it decides what the
 //! answer is, and what happens on the disk. Only the system calls are left for us: see `Mail`, and
-//! `Blocks` for the disk.
+//! `ToDriver` for the disk.
 #![no_std]
 #![no_main]
 
@@ -10,7 +10,8 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use files::cache::{Cached, Slot};
-use files::disk::{Device, Runs, BLOCK};
+use files::disk::BLOCK;
+use files::driver::{Client, Line};
 use files::front::{self, Front, Message, Post, BUFFER};
 use files::handles::{Handle, Table, SIZE};
 use files::server::Server;
@@ -41,19 +42,14 @@ const HEAP_AT: usize = 1 << 20;
 #[global_allocator]
 static HEAP: Heap = Heap::new(0, 0);
 
-/// The disk, in blocks of 8 sectors. That it does what the library relies on is up to the driver,
-/// and to the disk itself.
-struct Blocks(Disk);
+/// Our connection to the disk driver. The library makes a disk of blocks from that: see `Client` there. What
+/// the driver and the disk do with our messages is up to them.
+struct ToDriver(Disk);
 
-impl Device for Blocks {
-    fn size(&self) -> u64 { self.0.sectors / 8 }
-    fn read(&mut self, b: u64, to: &mut [u8; BLOCK]) -> bool { self.0.read(8 * b, to) }
-    fn write(&mut self, b: u64, data: &[u8; BLOCK]) -> bool { self.0.write(8 * b, data) }
-    fn flush(&mut self) -> bool { self.0.flush() }
-}
-
-impl Runs for Blocks {
-    fn write_run(&mut self, b: u64, data: &Vec<u8>) -> bool { self.0.write(8 * b, data) }
+impl Line for ToDriver {
+    fn ask(&mut self, message: u64) -> u64 { self.0.request(message) }
+    fn get(&self, to: &mut [u8; BLOCK]) { self.0.get(to) }
+    fn put(&mut self, data: &[u8]) { self.0.put(data) }
 }
 
 // Clients have to mean the same with these numbers.
@@ -150,7 +146,7 @@ extern "C" fn main(pages: usize, first: usize, _: u64, _: u64, _: u64, _: u64, _
     // Half of our memory is for blocks of the disk. The heap likes powers of 2.
     let slots = (1 << (for_heap * PAGE_SIZE / 2).ilog2()) / size_of::<Slot>();
     let volume = Disk::connect(DRIVER, DRIVER_REPLY, DISK_BUFFERS, 0).ok()
-        .and_then(|disk| Cached::new(Blocks(disk), slots)).ok_or(Problem::Disk)
+        .and_then(|disk| Cached::new(Client::new(ToDriver(disk))?, slots)).ok_or(Problem::Disk)
         .and_then(|disk| Volume::open(disk, promise));
     let volume = match volume {
         Ok(volume) => volume,
