@@ -13,5 +13,5 @@ try() {
 }
 export -f try
 for ((i = 1; i <= ${1:-6}; i++)); do
-    for library in src ../queue/src ../handles/src ../random/src; do echo "$i $library/lib.rs"; done
+    for library in src ../queue/src ../handles/src ../random/src ../files/src; do echo "$i $library/lib.rs"; done
 done | xargs -P 4 -n 2 bash -c 'try "$@"' _

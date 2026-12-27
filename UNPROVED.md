@@ -14,7 +14,9 @@ understands, such as:
 > A program can only read or change the files that the user has named after it, and those in its
 > own folder.
 
-- [ ] For files: from the shell, through the file server and the kernel, down to the disk
+- [ ] For files: from the shell, through the file server and the kernel, down to the disk. The plan is in
+      `files/DESIGN.md`. The first of its seven layers is done: it says what a file system is, and
+      that handles keep programs apart. The code does not follow from that yet.
 - [ ] For the network: a program only connects to what the user has named
 - [ ] For secrets: what is sent with `https` can only be read by the computer with that name
 

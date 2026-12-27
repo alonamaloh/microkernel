@@ -115,6 +115,10 @@ nobody can guess the numbers is what cryptographers believe about ChaCha20. Nobo
 The secret seed comes from the boot loader, here QEMU. The kernel passes it to one server and
 erases its own copy. Without a seed, that server refuses to answer. See `Randomness` in the library.
 
+`files/` is the beginning of a verified file system. So far, it says what a file system is, and
+proves that by a handle, one can neither learn anything about other files nor change them. No code
+uses it yet. The plan is in [files/DESIGN.md](files/DESIGN.md).
+
 `fat/` reads and writes disks with the FAT32 file system. It is tested, but not verified, and it need
 not be trusted either: only the file server uses it, which is an ordinary program. The same is true of the library
 [smoltcp](https://github.com/smoltcp-rs/smoltcp), which `net.rs` uses for TCP/IP.
