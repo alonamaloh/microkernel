@@ -13,6 +13,8 @@
 //!   3. Handles    the same by a handle, and the theorems
 //!   4. Proofs
 #![allow(unused_attributes)] // `handles` is a library by itself too
+// An ordinary build leaves out everything that is only for the proofs.
+#![cfg_attr(not(verus_keep_ghost), allow(unused_imports, unused_variables, dead_code, unused_mut, unused_parens, unused_braces))]
 #![no_std]
 
 extern crate alloc;

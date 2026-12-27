@@ -20,6 +20,7 @@ use crate::node::*;
 use crate::store::*;
 use crate::tree::*;
 use crate::{Answer, Name, Node, Outside, Place, Request, LONGEST_NAME};
+#[cfg(verus_keep_ghost)] // only for the proofs
 use crate::{entries, is_change, is_empty, is_folder, is_in, is_tree, last_name, names_before, names_of, outside, part_of, serve};
 use crate::handles::SLASH;
 use crate::tree::Tree as Blocks;
@@ -872,7 +873,8 @@ impl<D: Device> Volume<D> {
             assert(cs@.drop_last() =~= seq![]);
             assert(puts(v0.look(), cs@) == put(v0.look(), key@, wanted(&value)));
         }
-        if self.table.store.log.len() >= MANY { return self.change(&cs, next, self.ids); }
+        let count = self.table.store.log.len();
+        if count >= MANY || count >= 20 && !self.has_room() { return self.change(&cs, next, self.ids); }
         let r = apply(&mut self.table, &cs);
         proof {
             let s0 = v0.snap();
@@ -1202,6 +1204,32 @@ impl<D: Device> Volume<D> {
         self.table.store.free > if size / 8 < RESERVE { size / 8 } else { RESERVE }
     }
 
+    /// Is there enough room for something new? Perhaps only after a commit.
+    fn make_room(&mut self) -> (r: Result<bool, Problem>)
+        requires old(self).ok(), !old(self).failed(),
+        ensures
+            final(self).same(*old(self)), forall|id: u64| final(self).keeps(*old(self), id),
+            r matches Err(p) ==> p != Problem::Format && (final(self).failed() <==> p == Problem::Disk),
+            r is Ok ==> !final(self).failed(),
+    {
+        proof {
+            lemma_nothing_happened(*self);
+            assert forall|id: u64| self.keeps(*old(self), id) by { lemma_keeps(*self, *self, id); }
+        }
+        if self.has_room() { return Ok(true); }
+        if self.table.store.log.len() == 0 { return Ok(false); }
+        let nothing: Vec<Change> = Vec::new();
+        let next = self.next;
+        let r = self.change(&nothing, next, self.ids);
+        proof {
+            if !self.failed() {
+                assert forall|id: u64| self.keeps(*old(self), id) by { lemma_keeps(*self, *old(self), id); }
+            }
+        }
+        r?;
+        Ok(self.has_room())
+    }
+
     /// Start with a new file. Nobody sees it until `finish`.
     pub fn begin(&mut self) -> (r: Result<NewFile, Problem>)
         requires old(self).ok(), !old(self).failed(),
@@ -1215,10 +1243,8 @@ impl<D: Device> Volume<D> {
     {
         let ghost v0 = *self;
         let id = self.next;
-        if id == u64::MAX || !self.has_room() {
-            proof { lemma_nothing_happened(v0); lemma_keeps(v0, v0, id); }
-            return Err(Problem::Full);
-        }
+        if !self.make_room()? || id == u64::MAX { return Err(Problem::Full); }
+        let ghost v1 = *self;
         let key = note_key_of(id);
         let nothing: Vec<u8> = Vec::new();
         proof {
@@ -1226,7 +1252,10 @@ impl<D: Device> Volume<D> {
             lemma_unnoticed(v0.look(), put(v0.look(), key@, Some(nothing@)), v0.ids@, id, (id + 1) as u64);
         }
         let r = self.step(key, Some(nothing), id + 1);
-        proof { if !self.failed() { lemma_keeps(*self, v0, id); } }
+        proof {
+            lemma_quiet_joined(*self, v1, v0);
+            if !self.failed() { lemma_keeps(*self, v0, id); }
+        }
         r?;
         let ghost data = Seq::<u8>::empty();
         assert(contents(self.look(), id, 0) =~= data);
@@ -1247,7 +1276,7 @@ impl<D: Device> Volume<D> {
         proof { lemma_nothing_happened(v1); lemma_keeps(v1, v1, new.id); }
         let id = new.id;
         let (i, skip) = (new.size / 1024, new.size % 1024);
-        if u64::MAX - new.size < more.len() as u64 || !self.has_room() { return Err(Problem::Full); }
+        if u64::MAX - new.size < more.len() as u64 { return Err(Problem::Full); }
         let key = piece_key_of(id, i);
         let mut v: Vec<u8> = Vec::with_capacity(1024);
         if skip > 0 {
@@ -1281,6 +1310,32 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
+    /// Make room first, if necessary.
+    fn append_some(&mut self, new: &mut NewFile, more: &[u8]) -> (r: Result<(), Problem>)
+        requires
+            old(self).ok(), !old(self).failed(), old(self).has_new(*old(new)), 0 < more@.len(), old(new).size % 1024 + more@.len() <= 1024,
+        ensures
+            final(self).quiet(*old(self)), final(new).id == old(new).id, final(self).keeps(*old(self), old(new).id),
+            !final(self).failed() ==> final(self).has_new(*final(new)) && final(self).ids == old(self).ids && final(self).next == old(self).next,
+            r is Ok ==> !final(self).failed() && final(new).data@ == old(new).data@ + more@ && final(new).size == old(new).size + more@.len(),
+            r matches Err(p) ==> p != Problem::Format && (final(self).failed() <==> p == Problem::Disk),
+    {
+        let ghost v0 = *self;
+        if !self.make_room()? { return Err(Problem::Full); }
+        let ghost v1 = *self;
+        proof {
+            lemma_pieces_same(v0.look(), v1.look(), new.id, new.size);
+            assert(v1.has_new(*new));
+        }
+        let ghost id = new.id;
+        let r = self.append_piece(new, more);
+        proof {
+            lemma_quiet_joined(*self, v1, v0);
+            lemma_keeps_joined(*self, v1, v0, id);
+        }
+        r
+    }
+
     /// Write more at the end of a new file. If the disk is full, a part of it may be there.
     pub fn append(&mut self, new: &mut NewFile, more: &[u8]) -> (r: Result<(), Problem>)
         requires old(self).ok(), !old(self).failed(), old(self).has_new(*old(new)),
@@ -1307,7 +1362,7 @@ impl<D: Device> Volume<D> {
             let ghost v1 = *self;
             let (rest, room) = (more.len() - at, 1024 - (new.size % 1024) as usize);
             let n = if rest < room { rest } else { room };
-            let r = self.append_piece(new, vstd::slice::slice_subrange(more, at, at + n));
+            let r = self.append_some(new, vstd::slice::slice_subrange(more, at, at + n));
             proof {
                 lemma_quiet_joined(*self, v1, v0);
                 lemma_keeps_joined(*self, v1, v0, n0.id);
@@ -1659,7 +1714,10 @@ impl<D: Device> Volume<D> {
         let Some((folder, old_item)) = r? else { return Ok(Reply::NotFound) };
         if old_item.is_some() { return Ok(Reply::WrongKind); }
         if c - b > LONGEST_NAME { return Ok(Reply::BadName); }
-        if id == u64::MAX || !self.has_room() { return Err(Problem::Full); }
+        let r = self.make_room();
+        let ghost v2 = *self;
+        proof { lemma_same_joined(v2, v1, v0); lemma_quiet_is_safe(v2, v0); if !self.failed() { lemma_keeps(v2, v0, id); } }
+        if !r? || id == u64::MAX { return Err(Problem::Full); }
         let item = Item { is_folder: true, id, size: 0 };
         let mut cs: Vec<Change> = Vec::new();
         let key = entry_key_of(folder.id, vstd::slice::slice_subrange(path, b, c));
@@ -1677,7 +1735,7 @@ impl<D: Device> Volume<D> {
         }
         let r = self.change(&cs, id + 1, Ghost(ids));
         proof {
-            lemma_safe_joined(self.history(), v1.history(), v0.history(), v0.files(), files_of(puts(t, cs@), ids));
+            lemma_safe_joined(self.history(), v2.history(), v0.history(), v0.files(), files_of(puts(t, cs@), ids));
             if !self.failed() {
                 if r is Ok { lemma_keys(); lemma_puts(t, cs@); }
                 lemma_keeps(*self, v0, id);
