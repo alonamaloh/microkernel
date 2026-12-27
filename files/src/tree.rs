@@ -2498,7 +2498,7 @@ impl<D: Device> Table<D> {
         requires disk.ok(),
         ensures
             r matches Ok(t) ==> {
-                &&& t.ok() && !t.store.failed && t.store.log@.len() == 0 && t.store.root.next == next
+                &&& t.ok() && !t.store.failed && t.store.log@.len() == 0 && t.store.root.next == next && t.saved == t.tree
                 &&& forall|x: int| #[trigger] t.store.live().contains_key(x) <==> t.owns(x)
                 &&& forall|k: Key| #[trigger] t.at(k) is None
             },
@@ -2534,6 +2534,22 @@ impl<D: Device> Table<D> {
         Ok(Table { store, top, height: 0, tree: Ghost(t), saved: Ghost(t) })
     }
 
+    /// Go back to how it was `before`, when the log had `n` entries.
+    pub fn undo(&mut self, n: usize, top: Ptr, height: u64, before: Ghost<Table<D>>)
+        requires
+            old(self).ok(), before@.ok(), is_later(old(self).store, before@.store), !old(self).store.failed,
+            !before@.store.failed, n == before@.store.log@.len(), top == before@.top, height == before@.height,
+            old(self).saved == before@.saved,
+        ensures
+            final(self).ok(), final(self).same(before@), is_later(final(self).store, before@.store),
+            !final(self).store.failed, final(self).saved == before@.saved,
+    {
+        self.store.undo(n, Ghost(before@.store));
+        self.top = top;
+        self.height = height;
+        self.tree = Ghost(before@.tree@);
+    }
+
     /// What a commit makes valid.
     pub open spec fn next_saved(self, next: u64) -> Saved {
         let number = (self.store.root.number + 1) as u64;
@@ -2546,6 +2562,8 @@ impl<D: Device> Table<D> {
         requires old(self).ok(),
         ensures
             final(self).ok(), final(self).tree == old(self).tree, final(self).height == old(self).height,
+            final(self).store.disk.history().take(old(self).store.disk.history().len() as int) == old(self).store.disk.history(),
+            !old(self).store.failed ==> !old(self).store.live().contains_key(0) && !old(self).store.live().contains_key(1),
             old(self).store.disk.history().len() <= final(self).store.disk.history().len(),
             // This is for every moment since the start of this function.
             !old(self).store.failed ==> {
@@ -2559,6 +2577,14 @@ impl<D: Device> Table<D> {
                 && final(self).store.live() == old(self).store.live() && final(self).store.root.next == next,
             r matches Err(p) ==> final(self).store.failed && p == Problem::Disk,
     {
+        proof {
+            lemma_same_store(self.store);
+            if !self.store.failed {
+                let (start, log) = (self.store.saved@.blocks.dom(), self.store.log@);
+                if self.store.live().contains_key(0) { lemma_not_a_root(start, log, 0); }
+                if self.store.live().contains_key(1) { lemma_not_a_root(start, log, 1); }
+            }
+        }
         if self.store.failed { return Err(Problem::Disk); }
         // This never happens: it would take centuries.
         if self.store.root.number == u64::MAX {

@@ -14,8 +14,8 @@ pub type Key = Seq<u8>;
 pub type Value = Seq<u8>;
 pub type Pair = (Key, Value);
 
-pub const LONGEST_KEY: usize = 300;
-pub const LONGEST_VALUE: usize = 300;
+pub const LONGEST_KEY: usize = 264;
+pub const LONGEST_VALUE: usize = 1024;
 
 // -------------------------------------------------------------- The order
 

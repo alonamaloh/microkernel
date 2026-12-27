@@ -25,6 +25,7 @@ pub mod disk;
 pub mod node;
 pub mod store;
 pub mod tree;
+pub mod volume;
 
 verus! {
 
@@ -58,6 +59,8 @@ pub open spec fn names_of(path: Seq<u8>) -> Place
 {
     if last_name(path).len() == 0 { names_before(path) } else { names_before(path).push(last_name(path)) }
 }
+
+pub const LONGEST_NAME: usize = 255;
 
 /// Is `p` the same as `top`, or somewhere in it?
 pub open spec fn is_in(top: Place, p: Place) -> bool {
@@ -109,6 +112,8 @@ pub ghost enum Answer {
     Data(Seq<u8>),
     Entries(IMap<Name, Outside>),
     NotFound,
+    /// Names have at most 255 bytes.
+    BadName,
     /// A folder instead of a file, the other way round, or a folder that is not empty.
     WrongKind,
     /// There is no room on the disk.
@@ -150,10 +155,12 @@ pub open spec fn serve(t: Tree, p: Place, r: Request, has_room: bool) -> (Tree, 
         match r {
             Request::Write { data } =>
                 if is_folder(t, p) { (t, Answer::WrongKind) }
+                else if p.last().len() > LONGEST_NAME { (t, Answer::BadName) }
                 else if !has_room { (t, Answer::Full) }
                 else { (t.insert(p, Node::File(data)), Answer::Done) },
             Request::MakeFolder =>
                 if t.contains_key(p) { (t, Answer::WrongKind) }
+                else if p.last().len() > LONGEST_NAME { (t, Answer::BadName) }
                 else if !has_room { (t, Answer::Full) }
                 else { (t.insert(p, Node::Folder), Answer::Done) },
             _ =>

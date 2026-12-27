@@ -428,7 +428,7 @@ pub proof fn lemma_in_use_grows(start: Set<int>, log: Seq<Event>, n: int, b: int
 }
 
 /// The two places for roots never belong to anybody.
-proof fn lemma_not_a_root(start: Set<int>, log: Seq<Event>, b: int)
+pub proof fn lemma_not_a_root(start: Set<int>, log: Seq<Event>, b: int)
     requires log_ok(start, log), !start.contains(0), !start.contains(1), replay(start, log).contains(b),
     ensures b != 0, b != 1,
     decreases log.len(),
@@ -886,6 +886,7 @@ impl<D: Device> Store<D> {
             r is Ok ==> final(self).live() == old(self).live() && final(self).log@.len() == 0,
             old(self).failed ==> r is Err && final(self).disk.history() == old(self).disk.history(),
             old(self).disk.history().len() <= final(self).disk.history().len(),
+            final(self).disk.history().take(old(self).disk.history().len() as int) == old(self).disk.history(),
             ({
                 let number = (old(self).root.number + 1) as u64;
                 let new = Saved { root: Root { number, top, height, next }, blocks: old(self).live() };
@@ -896,6 +897,7 @@ impl<D: Device> Store<D> {
                 &&& r is Err ==> final(self).failed && r == Err::<(), _>(Problem::Disk)
             }),
     {
+        proof { assert(self.disk.history().take(self.disk.history().len() as int) =~= self.disk.history()); }
         if self.failed { return Err(Problem::Disk); }
         let root = Root { number: self.root.number + 1, top, height, next };
         let ghost new = Saved { root, blocks: self.live() };
@@ -926,6 +928,9 @@ impl<D: Device> Store<D> {
             assert(h2.last().maybe[1 - place] == set![h1.last().now[1 - place]].insert(block@));
             lemma_survives_both(h2.last(), place, saved, new, h1.last().now[1 - place], block@);
             assert(h2.drop_last() == h1);
+            assert(h1.take(h0.len() as int) =~= h0);
+            assert(h2.take(h0.len() as int) =~= h0) by { assert(h2.drop_last().take(h0.len() as int) =~= h2.take(h0.len() as int)); }
+            assert(h2.push(h2.last().flush()).take(h0.len() as int) =~= h0);
             assert forall|i: int| h0.len() <= i < h2.len() implies survives(#[trigger] h2[i], saved, new) by {
                 if i < h1.len() { assert(h2[i] == h2.drop_last()[i]); }
             }

@@ -113,7 +113,7 @@ fn some_key(random: &mut Random, kinds: usize) -> Vec<u8> {
     let n = random.next(kinds);
     let mut key = format!("key {}", n * 7919 % kinds).into_bytes();
     // Some are long, so that few fit into a block.
-    if n % 3 == 0 { key.resize(10 + n % 290, b'x'); }
+    if n % 3 == 0 { key.resize(10 + n % 254, b'x'); }
     key
 }
 
