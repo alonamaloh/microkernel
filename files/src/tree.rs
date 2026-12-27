@@ -716,4 +716,1028 @@ proof fn lemma_put_in(e: Seq<Pair>, kids: Seq<Tree>, h: nat, lo: Key, hi: Option
     }
 }
 
+// ------------------------------------------------------------ Trees together
+
+/// Parts of a list of trees, and what is between them.
+proof fn lemma_all_parts(m: Map<int, Block>, ts: Seq<Tree>, h: nat, n: int)
+    requires all_on(m, ts, h), 0 <= n <= ts.len(),
+    ensures
+        all_on(m, ts.take(n), h), all_on(m, ts.skip(n), h),
+        forall|x: int| #[trigger] any_has(ts, h, x) <==> any_has(ts.take(n), h, x) || any_has(ts.skip(n), h, x),
+        forall|x: int| !(#[trigger] any_has(ts.take(n), h, x) && any_has(ts.skip(n), h, x)),
+{
+    let (a, b) = (ts.take(n), ts.skip(n));
+    assert(forall|i: int| 0 <= i < a.len() ==> #[trigger] a[i] == ts[i]);
+    assert(forall|i: int| 0 <= i < b.len() ==> #[trigger] b[i] == ts[n + i]);
+    assert forall|x: int| #[trigger] any_has(ts, h, x) <==> any_has(a, h, x) || any_has(b, h, x) by {
+        if any_has(ts, h, x) {
+            let i = choose|i: int| 0 <= i < ts.len() && has_block(#[trigger] ts[i], h, x);
+            if i < n { assert(has_block(a[i], h, x)); } else { assert(has_block(b[i - n], h, x)); }
+        }
+        if any_has(a, h, x) {
+            let i = choose|i: int| 0 <= i < a.len() && has_block(#[trigger] a[i], h, x);
+            assert(has_block(ts[i], h, x));
+        }
+        if any_has(b, h, x) {
+            let i = choose|i: int| 0 <= i < b.len() && has_block(#[trigger] b[i], h, x);
+            assert(has_block(ts[n + i], h, x));
+        }
+    }
+    assert forall|x: int| !(#[trigger] any_has(a, h, x) && any_has(b, h, x)) by {
+        if any_has(a, h, x) && any_has(b, h, x) {
+            let i = choose|i: int| 0 <= i < a.len() && has_block(#[trigger] a[i], h, x);
+            let j = choose|j: int| 0 <= j < b.len() && has_block(#[trigger] b[j], h, x);
+            assert(has_block(ts[i], h, x) && has_block(ts[n + j], h, x));
+        }
+    }
+    assert forall|i: int, j: int, x: int| 0 <= i < j < b.len() implies
+        !(#[trigger] has_block(b[i], h, x) && #[trigger] has_block(b[j], h, x))
+    by { assert(!(has_block(ts[n + i], h, x) && has_block(ts[n + j], h, x))); }
+}
+
+proof fn lemma_all_joined(m: Map<int, Block>, a: Seq<Tree>, b: Seq<Tree>, h: nat)
+    requires all_on(m, a, h), all_on(m, b, h), forall|x: int| !(#[trigger] any_has(a, h, x) && any_has(b, h, x)),
+    ensures
+        all_on(m, a + b, h),
+        forall|x: int| #[trigger] any_has(a + b, h, x) <==> any_has(a, h, x) || any_has(b, h, x),
+{
+    let (ts, n) = (a + b, a.len() as int);
+    assert(forall|i: int| 0 <= i < n ==> ts[i] == #[trigger] a[i]);
+    assert(forall|i: int| 0 <= i < b.len() ==> ts[n + i] == #[trigger] b[i]);
+    assert forall|x: int| #[trigger] any_has(ts, h, x) <==> any_has(a, h, x) || any_has(b, h, x) by {
+        if any_has(ts, h, x) {
+            let i = choose|i: int| 0 <= i < ts.len() && has_block(#[trigger] ts[i], h, x);
+            if i < n { assert(has_block(a[i], h, x)); } else { assert(has_block(b[i - n], h, x)); }
+        }
+        if any_has(a, h, x) {
+            let i = choose|i: int| 0 <= i < a.len() && has_block(#[trigger] a[i], h, x);
+            assert(has_block(ts[i], h, x));
+        }
+        if any_has(b, h, x) {
+            let i = choose|i: int| 0 <= i < b.len() && has_block(#[trigger] b[i], h, x);
+            assert(has_block(ts[n + i], h, x));
+        }
+    }
+    assert forall|i: int| 0 <= i < ts.len() implies is_on(m, #[trigger] ts[i], h) by {
+        if i < n { assert(is_on(m, a[i], h)); } else { assert(is_on(m, b[i - n], h)); }
+    }
+    assert forall|i: int, j: int, x: int| 0 <= i < j < ts.len() implies
+        !(#[trigger] has_block(ts[i], h, x) && #[trigger] has_block(ts[j], h, x))
+    by {
+        if has_block(ts[i], h, x) && has_block(ts[j], h, x) {
+            if j < n { assert(has_block(a[i], h, x) && has_block(a[j], h, x)); }
+            else if i >= n { assert(has_block(b[i - n], h, x) && has_block(b[j - n], h, x)); }
+            else {
+                assert(has_block(a[i], h, x) && has_block(b[j - n], h, x));
+                assert(any_has(a, h, x) && any_has(b, h, x));
+            }
+        }
+    }
+}
+
+proof fn lemma_all_have(m: Map<int, Block>, ts: Seq<Tree>, h: nat, x: int)
+    requires all_on(m, ts, h), any_has(ts, h, x),
+    ensures m.contains_key(x),
+{
+    let i = choose|i: int| 0 <= i < ts.len() && has_block(#[trigger] ts[i], h, x);
+    lemma_on_has(m, ts[i], h, x);
+}
+
+proof fn lemma_total_joined(a: Seq<Pair>, b: Seq<Pair>)
+    ensures total(a + b) == total(a) + total(b),
+    decreases b.len(),
+{
+    if b.len() == 0 { assert(a + b =~= a); } else {
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+        lemma_total_joined(a, b.drop_last());
+    }
+}
+
+proof fn lemma_total_one(p: Pair)
+    ensures total(seq![p]) == size_of(p),
+{
+    reveal_with_fuel(total, 2);
+    assert(seq![p].drop_last() =~= seq![]);
+    assert(seq![p].last() == p);
+}
+
+/// How much room it takes to change, add or remove an entry.
+proof fn lemma_total_changes(e: Seq<Pair>, i: int, p: Pair)
+    requires 0 <= i <= e.len(),
+    ensures
+        total(e.insert(i, p)) == total(e) + size_of(p),
+        i < e.len() ==> total(e.update(i, p)) == total(e) - size_of(e[i]) + size_of(p),
+        i < e.len() ==> total(e.remove(i)) == total(e) - size_of(e[i]),
+{
+    let (a, b) = (e.take(i), e.skip(i));
+    lemma_total_one(p);
+    assert(e =~= a + b);
+    lemma_total_joined(a, b);
+    assert(e.insert(i, p) =~= a + (seq![p] + b));
+    lemma_total_joined(seq![p], b);
+    lemma_total_joined(a, seq![p] + b);
+    if i < e.len() {
+        let c = e.skip(i + 1);
+        lemma_total_one(e[i]);
+        assert(b =~= seq![e[i]] + c);
+        lemma_total_joined(seq![e[i]], c);
+        assert(e.update(i, p) =~= a + (seq![p] + c));
+        lemma_total_joined(seq![p], c);
+        lemma_total_joined(a, seq![p] + c);
+        assert(e.remove(i) =~= a + c);
+        lemma_total_joined(a, c);
+    }
+}
+
+// --------------------------------------------------------------- 4. Code
+
+/// The most that a change adds to a node.
+pub const LARGEST: usize = 4 + LONGEST_KEY + LONGEST_VALUE;
+
+/// What has become of a tree: the blocks where the new ones begin, and the first key of the second.
+pub enum Out {
+    Nothing,
+    One(u64),
+    Two(u64, Vec<u8>, u64),
+}
+
+impl Out {
+    pub open spec fn second(self) -> Key {
+        match self { Out::Two(_, k, _) => k@, _ => seq![] }
+    }
+
+    pub open spec fn is(self, ts: Seq<Tree>) -> bool {
+        match self {
+            Out::Nothing => ts.len() == 0,
+            Out::One(b) => ts.len() == 1 && ts[0].block == b,
+            Out::Two(b, _, c) => ts.len() == 2 && ts[0].block == b && ts[1].block == c,
+        }
+    }
+}
+
+fn pointer(b: u64) -> (v: Vec<u8>)
+    ensures v@.len() == 8, word(v@, 0) == b,
+{
+    let mut v = Vec::with_capacity(8);
+    v.push(b as u8);
+    v.push((b >> 8) as u8);
+    v.push((b >> 16) as u8);
+    v.push((b >> 24) as u8);
+    v.push((b >> 32) as u8);
+    v.push((b >> 40) as u8);
+    v.push((b >> 48) as u8);
+    v.push((b >> 56) as u8);
+    assert(b == (b as u8) as u64 | (((b >> 8) as u8) as u64) << 8 | (((b >> 16) as u8) as u64) << 16
+        | (((b >> 24) as u8) as u64) << 24 | (((b >> 32) as u8) as u64) << 32 | (((b >> 40) as u8) as u64) << 40
+        | (((b >> 48) as u8) as u64) << 48 | (((b >> 56) as u8) as u64) << 56) by (bit_vector);
+    v
+}
+
+fn read_pointer(v: &Vec<u8>) -> (b: u64)
+    requires v@.len() == 8,
+    ensures b == word(v@, 0),
+{
+    v[0] as u64 | (v[1] as u64) << 8 | (v[2] as u64) << 16 | (v[3] as u64) << 24
+        | (v[4] as u64) << 32 | (v[5] as u64) << 40 | (v[6] as u64) << 48 | (v[7] as u64) << 56
+}
+
+/// The errors are the same everywhere: after `Disk`, nothing works any more. After `Full`, one has
+/// to `undo`.
+pub open spec fn error_ok<D: Device>(e: Problem, new: Store<D>) -> bool {
+    e != Problem::Format && (e == Problem::Disk <==> new.failed)
+}
+
+/// Read a node of a tree.
+fn load<D: Device>(store: &mut Store<D>, b: u64, e: Ghost<Seq<Pair>>) -> (r: Result<Vec<Entry>, Problem>)
+    requires
+        old(store).ok(), !old(store).failed, old(store).live().contains_key(b as int),
+        parse(old(store).live()[b as int]) == Some(e@),
+    ensures
+        final(store).ok(), is_later(*final(store), *old(store)), final(store).live() == old(store).live(),
+        r matches Ok(v) ==> !final(store).failed && pairs(v@) == e@ && final(store).log == old(store).log,
+        r matches Err(p) ==> error_ok(p, *final(store)),
+{
+    let mut block = [0u8; BLOCK];
+    store.read(b, &mut block)?;
+    match read_node(&block) {
+        Some(v) => Ok(v),
+        None => {
+            assert(false);
+            Err(Problem::Disk)
+        }
+    }
+}
+
+/// Write one node, which leads to `kids`.
+fn add_node<D: Device>(store: &mut Store<D>, v: &Vec<Entry>, from: usize, to: usize,
+    kids: Ghost<Seq<Tree>>, h: Ghost<nat>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
+    -> (r: Result<(u64, Ghost<Tree>), Problem>)
+    requires
+        old(store).ok(), !old(store).failed, from <= to <= v@.len(), ({
+            let e = pairs(v@).subrange(from as int, to as int);
+            fits(e) && in_order(e, kids@, h@, lo@, hi@)
+        }),
+        h@ > 0 ==> all_on(old(store).live(), kids@, (h@ - 1) as nat),
+    ensures
+        final(store).ok(), is_later(*final(store), *old(store)),
+        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Ok((b, t)) ==> {
+            &&& !final(store).failed && !old(store).uses(b as int)
+            &&& t@ == (Tree { block: b as int, entries: pairs(v@).subrange(from as int, to as int), kids: kids@ })
+            &&& shape(t@, h@, lo@, hi@) && is_on(final(store).live(), t@, h@)
+            &&& final(store).live().dom() == old(store).live().dom().insert(b as int)
+            &&& forall|x: int| #[trigger] old(store).live().contains_key(x) ==> final(store).live()[x] == old(store).live()[x]
+        },
+{
+    let block = write_node(v, from, to);
+    let b = store.add(&block)?;
+    let ghost t = Tree { block: b as int, entries: pairs(v@).subrange(from as int, to as int), kids: kids@ };
+    proof {
+        let (m, n) = (old(store).live(), store.live());
+        assert(!m.contains_key(b as int)) by { if m.contains_key(b as int) { assert(old(store).uses(b as int)); } }
+        if h@ > 0 {
+            let g = (h@ - 1) as nat;
+            assert forall|x: int| #[trigger] any_has(kids@, g, x) implies n.contains_key(x) && n[x] == m[x] by {
+                lemma_all_have(m, kids@, g, x);
+            }
+            lemma_all_stay(m, n, kids@, g);
+            if any_has(kids@, g, b as int) { lemma_all_have(m, kids@, g, b as int); }
+        }
+    }
+    Ok((b, Ghost(t)))
+}
+
+/// What `emit` promises.
+pub open spec fn emitted<D: Device>(new: Store<D>, old: Store<D>, e: Seq<Pair>, kids: Seq<Tree>, h: nat, lo: Key,
+    hi: Option<Key>, out: Out, ts: Seq<Tree>) -> bool
+{
+    &&& !new.failed && out.is(ts) && out_ok(ts, out.second(), h, lo, hi) && all_on(new.live(), ts, h)
+    &&& forall|x: int| #[trigger] any_has(ts, h, x) ==> h > 0 && any_has(kids, (h - 1) as nat, x) || !old.uses(x)
+    &&& h > 0 ==> forall|x: int| #[trigger] any_has(kids, (h - 1) as nat, x) ==> any_has(ts, h, x)
+    &&& forall|x: int| #[trigger] new.live().contains_key(x) <==> old.live().contains_key(x) || any_has(ts, h, x)
+    &&& forall|k: Key| #[trigger] find_in(ts, out.second(), h, k) == look(e, kids, h, k)
+}
+
+/// Write these entries as one node, or as two if they need more room.
+fn emit<D: Device>(store: &mut Store<D>, v: Vec<Entry>,
+    kids: Ghost<Seq<Tree>>, h: Ghost<nat>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
+    -> (r: Result<(Out, Ghost<Seq<Tree>>), Problem>)
+    requires
+        old(store).ok(), !old(store).failed, v@.len() > 0, are_short(pairs(v@)),
+        2 + total(pairs(v@)) <= BLOCK + LARGEST, in_order(pairs(v@), kids@, h@, lo@, hi@),
+        h@ > 0 ==> all_on(old(store).live(), kids@, (h@ - 1) as nat),
+    ensures
+        final(store).ok(), is_later(*final(store), *old(store)),
+        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Ok((out, ts)) ==> emitted(*final(store), *old(store), pairs(v@), kids@, h@, lo@, hi@, out, ts@),
+{
+    let ghost e = pairs(v@);
+    let ghost g = (h@ - 1) as nat;
+    let mut size: usize = 0;
+    let mut i: usize = 0;
+    assert(e.take(0) =~= seq![]);
+    while i < v.len()
+        invariant
+            i <= v@.len(), e == pairs(v@), size == total(e.take(i as int)), 2 + total(e) <= BLOCK + LARGEST,
+        decreases v@.len() - i,
+    {
+        proof { lemma_total(e, i as int); }
+        size = size + 4 + v[i].key.len() + v[i].value.len();
+        i += 1;
+    }
+    assert(e.take(i as int) =~= e);
+    if 2 + size <= BLOCK {
+        assert(e.subrange(0, e.len() as int) =~= e);
+        let (b, t) = add_node(store, &v, 0, v.len(), kids, h, lo, hi)?;
+        let ghost ts = seq![t@];
+        proof { lemma_one_node(*store, *old(store), e, kids@, h@, b as int, t@); }
+        return Ok((Out::One(b), Ghost(ts)));
+    }
+    // Cut after half of the bytes.
+    let (half, mut m, mut left) = (size / 2, 0usize, 0usize);
+    while left < half
+        invariant
+            m <= v@.len(), e == pairs(v@), left == total(e.take(m as int)), size == total(e), half == size / 2,
+            are_short(e), left <= half + LARGEST, size > BLOCK - 2, size <= BLOCK + LARGEST, left < half ==> m < v@.len(),
+            m == 0 ==> left == 0,
+        decreases v@.len() - m,
+    {
+        proof { lemma_total(e, m as int); assert(are_short(e) && e[m as int].0.len() <= LONGEST_KEY); }
+        left = left + 4 + v[m].key.len() + v[m].value.len();
+        m += 1;
+        proof { if m == v@.len() { assert(e.take(m as int) =~= e); } }
+    }
+    proof {
+        if m == v@.len() { assert(e.take(m as int) =~= e); }
+        assert(e =~= e.take(m as int) + e.skip(m as int));
+        lemma_total_joined(e.take(m as int), e.skip(m as int));
+        assert(e.subrange(0, m as int) =~= e.take(m as int));
+        assert(e.subrange(m as int, e.len() as int) =~= e.skip(m as int));
+        assert(are_short(e.take(m as int)) && are_short(e.skip(m as int)));
+    }
+    let ghost second = e[m as int].0;
+    let ghost (left_kids, right_kids) = if h@ == 0 { (kids@, kids@) } else { (kids@.take(m as int), kids@.skip(m as int)) };
+    proof {
+        if h@ == 0 {
+            lemma_cut_keys(e, 0, lo@, hi@, m as int);
+        } else {
+            lemma_cut_keys(e, 1, lo@, hi@, m as int);
+            lemma_cut_kids(e, kids@, h@, lo@, hi@, m as int);
+            lemma_all_parts(store.live(), kids@, g, m as int);
+        }
+    }
+    let (b, t) = add_node(store, &v, 0, m, Ghost(left_kids), h, lo, Ghost(Some(second)))?;
+    let ghost middle = *store;
+    proof {
+        if h@ > 0 {
+            assert forall|x: int| #[trigger] any_has(right_kids, g, x) implies
+                middle.live().contains_key(x) && middle.live()[x] == old(store).live()[x]
+            by { lemma_all_have(old(store).live(), right_kids, g, x); }
+            lemma_all_stay(old(store).live(), middle.live(), right_kids, g);
+        }
+    }
+    let (c, u) = match add_node(store, &v, m, v.len(), Ghost(right_kids), h, Ghost(second), hi) {
+        Ok(x) => x,
+        Err(p) => {
+            proof { lemma_later(*store, middle, *old(store)); }
+            return Err(p);
+        }
+    };
+    let k = copy_of(v[m].key.as_slice(), 0, v[m].key.len());
+    proof {
+        lemma_later(*store, middle, *old(store));
+        assert(k@ =~= second);
+        lemma_two_nodes(*store, middle, *old(store), e, kids@, h@, lo@, hi@, m as int, t@, u@);
+        assert(second.len() <= LONGEST_KEY);
+    }
+    let ghost ts = seq![t@, u@];
+    Ok((Out::Two(b, k, c), Ghost(ts)))
+}
+
+proof fn lemma_one_node<D: Device>(new: Store<D>, old: Store<D>, e: Seq<Pair>, kids: Seq<Tree>, h: nat, b: int, t: Tree)
+    requires
+        t == (Tree { block: b, entries: e, kids }), is_on(new.live(), t, h), !old.uses(b),
+        new.live().dom() == old.live().dom().insert(b), h > 0 ==> all_on(old.live(), kids, (h - 1) as nat),
+    ensures ({
+        let ts = seq![t];
+        &&& all_on(new.live(), ts, h)
+        &&& forall|x: int| #[trigger] any_has(ts, h, x) <==> x == b || h > 0 && any_has(kids, (h - 1) as nat, x)
+        &&& forall|x: int| #[trigger] new.live().contains_key(x) <==> old.live().contains_key(x) || any_has(ts, h, x)
+    }),
+{
+    let ts = seq![t];
+    assert forall|x: int| #[trigger] any_has(ts, h, x) <==> x == b || h > 0 && any_has(kids, (h - 1) as nat, x) by {
+        if x == b || h > 0 && any_has(kids, (h - 1) as nat, x) { assert(has_block(ts[0], h, x)); }
+    }
+    assert forall|x: int| #[trigger] new.live().contains_key(x) <==> old.live().contains_key(x) || any_has(ts, h, x) by {
+        assert(new.live().contains_key(x) <==> new.live().dom().contains(x));
+        if x != b && any_has(ts, h, x) { lemma_all_have(old.live(), kids, (h - 1) as nat, x); }
+    }
+}
+
+proof fn lemma_two_nodes<D: Device>(new: Store<D>, middle: Store<D>, old: Store<D>, e: Seq<Pair>, kids: Seq<Tree>,
+    h: nat, lo: Key, hi: Option<Key>, m: int, t: Tree, u: Tree)
+    requires
+        old.ok(), middle.ok(), !old.failed, !middle.failed, is_later(middle, old),
+        in_order(e, kids, h, lo, hi), 0 < m < e.len(), h > 0 ==> all_on(old.live(), kids, (h - 1) as nat),
+        t == (Tree { block: t.block, entries: e.take(m), kids: if h == 0 { kids } else { kids.take(m) } }),
+        u == (Tree { block: u.block, entries: e.skip(m), kids: if h == 0 { kids } else { kids.skip(m) } }),
+        is_on(middle.live(), t, h), is_on(new.live(), u, h), !old.uses(t.block), !middle.uses(u.block),
+        middle.live().dom() == old.live().dom().insert(t.block),
+        new.live().dom() == middle.live().dom().insert(u.block),
+        forall|x: int| #[trigger] middle.live().contains_key(x) ==> new.live()[x] == middle.live()[x],
+    ensures ({
+        let ts = seq![t, u];
+        &&& all_on(new.live(), ts, h)
+        &&& forall|x: int| #[trigger] any_has(ts, h, x) ==> h > 0 && any_has(kids, (h - 1) as nat, x) || !old.uses(x)
+        &&& h > 0 ==> forall|x: int| #[trigger] any_has(kids, (h - 1) as nat, x) ==> any_has(ts, h, x)
+        &&& forall|x: int| #[trigger] new.live().contains_key(x) <==> old.live().contains_key(x) || any_has(ts, h, x)
+        &&& forall|k: Key| #[trigger] find_in(ts, e[m].0, h, k) == look(e, kids, h, k)
+    }),
+{
+    let ts = seq![t, u];
+    let g = (h - 1) as nat;
+    if h > 0 { lemma_all_parts(old.live(), kids, g, m); }
+    assert forall|x: int| old.uses(x) implies #[trigger] middle.uses(x) by {
+        lemma_in_use_grows(middle.saved@.blocks.dom(), middle.log@, old.log@.len() as int, x);
+    }
+    assert(middle.live().dom().contains(t.block));
+    assert(middle.live().contains_key(t.block));
+    assert(middle.uses(t.block));
+    assert(!old.uses(u.block));
+    assert forall|x: int| #[trigger] old.live().contains_key(x) implies old.uses(x) by {}
+    // Which blocks both have.
+    assert forall|x: int| #[trigger] has_block(t, h, x) <==> x == t.block || h > 0 && any_has(kids.take(m), g, x) by {}
+    assert forall|x: int| #[trigger] has_block(u, h, x) <==> x == u.block || h > 0 && any_has(kids.skip(m), g, x) by {}
+    assert forall|x: int| h > 0 && #[trigger] any_has(kids, g, x) implies old.live().contains_key(x) by {
+        lemma_all_have(old.live(), kids, g, x);
+    }
+    assert forall|x: int| !(#[trigger] has_block(t, h, x) && has_block(u, h, x)) by {
+        if h > 0 { assert(any_has(kids, g, x) <==> any_has(kids.take(m), g, x) || any_has(kids.skip(m), g, x)); }
+    }
+    assert forall|x: int| #[trigger] has_block(t, h, x) implies
+        new.live().contains_key(x) && new.live()[x] == middle.live()[x]
+    by {
+        lemma_on_has(middle.live(), t, h, x);
+        assert(new.live().dom().contains(x));
+    }
+    lemma_on_stays(middle.live(), new.live(), t, h);
+    assert forall|x: int| #[trigger] any_has(ts, h, x) <==> has_block(t, h, x) || has_block(u, h, x) by {
+        if has_block(t, h, x) { assert(has_block(ts[0], h, x)); }
+        if has_block(u, h, x) { assert(has_block(ts[1], h, x)); }
+    }
+    assert forall|x: int| #[trigger] new.live().contains_key(x) <==> old.live().contains_key(x) || any_has(ts, h, x) by {
+        assert(new.live().contains_key(x) <==> new.live().dom().contains(x));
+        assert(middle.live().contains_key(x) <==> middle.live().dom().contains(x));
+        if h > 0 { assert(any_has(kids, g, x) <==> any_has(kids.take(m), g, x) || any_has(kids.skip(m), g, x)); }
+    }
+    assert forall|x: int| #[trigger] any_has(ts, h, x) implies h > 0 && any_has(kids, g, x) || !old.uses(x) by {
+        if h > 0 { assert(any_has(kids, g, x) <==> any_has(kids.take(m), g, x) || any_has(kids.skip(m), g, x)); }
+    }
+    assert forall|k: Key| #[trigger] find_in(ts, e[m].0, h, k) == look(e, kids, h, k) by {
+        if h == 0 { lemma_cut_leaf(e, kids, lo, hi, m, k); } else { lemma_cut_look(e, kids, h, lo, hi, m, k); }
+    }
+}
+
+// ---------------------------------------------------------------- Changing
+
+fn route_to(v: &Vec<Entry>, key: &Vec<u8>) -> (i: usize)
+    requires v@.len() > 0,
+    ensures i == route(pairs(v@), key@, v@.len()), i < v@.len(),
+{
+    let mut n = v.len();
+    while n > 1
+        invariant 1 <= n <= v@.len(), route(pairs(v@), key@, v@.len()) == route(pairs(v@), key@, n as nat),
+        decreases n,
+    {
+        if !is_less(key.as_slice(), v[n - 1].key.as_slice()) { return n - 1; }
+        n -= 1;
+    }
+    0
+}
+
+/// Where in a node at the bottom is the first key that is not less?
+fn place_of(v: &Vec<Entry>, key: &Vec<u8>, lo: Ghost<Key>, hi: Ghost<Option<Key>>) -> (p: usize)
+    requires ordered(pairs(v@), 0, lo@, hi@),
+    ensures is_place(pairs(v@), key@, p as int),
+{
+    let ghost e = pairs(v@);
+    let mut p: usize = 0;
+    while p < v.len()
+        invariant
+            p <= v@.len(), e == pairs(v@), ordered(e, 0, lo@, hi@),
+            forall|i: int| 0 <= i < p ==> less((#[trigger] e[i]).0, key@),
+        decreases v@.len() - p,
+    {
+        if !is_less(v[p].key.as_slice(), key.as_slice()) {
+            assert forall|i: int| p <= i < e.len() implies !less((#[trigger] e[i]).0, key@) by {
+                if i > p {
+                    assert(less(e[p as int].0, e[i].0));
+                    if less(e[i].0, key@) { lemma_less(e[p as int].0, e[i].0, key@); }
+                }
+            }
+            return p;
+        }
+        assert(e[p as int].0 == v[p as int].key@);
+        p += 1;
+    }
+    p
+}
+
+fn is_same(a: &Vec<u8>, b: &Vec<u8>) -> (r: bool)
+    ensures r == (a@ == b@),
+{
+    if a.len() != b.len() { return false; }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant i <= a@.len(), a@.len() == b@.len(), forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
+        decreases a@.len() - i,
+    {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    assert(a@ =~= b@);
+    true
+}
+
+pub open spec fn wanted(value: &Option<Vec<u8>>) -> Option<Value> {
+    match value { Some(v) => Some(v@), None => None }
+}
+
+/// What a change of a tree promises.
+pub open spec fn changed<D: Device>(new: Store<D>, old: Store<D>, t: Tree, h: nat, lo: Key, hi: Option<Key>,
+    key: Key, value: Option<Value>, out: Out, ts: Seq<Tree>) -> bool
+{
+    &&& !new.failed && out.is(ts) && out_ok(ts, out.second(), h, lo, hi) && all_on(new.live(), ts, h)
+    // The new trees consist of parts of the old one, and of blocks that were free.
+    &&& forall|x: int| #[trigger] any_has(ts, h, x) ==> has_block(t, h, x) || !old.uses(x)
+    // Everything else is still there, and nothing is lost.
+    &&& forall|x: int| #[trigger] new.live().contains_key(x) <==>
+            old.live().contains_key(x) && !has_block(t, h, x) || any_has(ts, h, x)
+    &&& forall|k: Key| inside(k, lo, hi) ==>
+            #[trigger] find_in(ts, out.second(), h, k) == if k == key { value } else { find(t, h, k) }
+}
+
+/// Put the entry at the bottom.
+fn change_leaf<D: Device>(store: &mut Store<D>, b: u64, key: &Vec<u8>, value: &Option<Vec<u8>>,
+    t: Ghost<Tree>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
+    -> (r: Result<(Out, Ghost<Seq<Tree>>), Problem>)
+    requires
+        old(store).ok(), !old(store).failed, t@.block == b, shape(t@, 0, lo@, hi@), is_on(old(store).live(), t@, 0),
+        inside(key@, lo@, hi@), key@.len() <= LONGEST_KEY, value matches Some(v) ==> v@.len() <= LONGEST_VALUE,
+    ensures
+        final(store).ok(), is_later(*final(store), *old(store)),
+        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Ok((out, ts)) ==> changed(*final(store), *old(store), t@, 0, lo@, hi@, key@, wanted(value), out, ts@),
+{
+    let ghost e = t@.entries;
+    let mut v = load(store, b, Ghost(e))?;
+    let ghost s1 = *store;
+    let p = place_of(&v, key, lo, hi);
+    let found = p < v.len() && is_same(&v[p].key, key);
+    assert(found == is_there(e, key@, p as int));
+    let ghost n = leaf_after(e, key@, p as int, wanted(value));
+    proof {
+        lemma_leaf_order(e, lo@, hi@, key@, p as int, wanted(value));
+        if value is Some { lemma_total_changes(e, p as int, (key@, wanted(value)->0)); }
+        if p < e.len() { lemma_total_changes(e, p as int, e[p as int]); }
+    }
+    match value {
+        Some(x) => {
+            let x = copy_of(x.as_slice(), 0, x.len());
+            if found {
+                let k = copy_of(key.as_slice(), 0, key.len());
+                v.set(p, Entry { key: k, value: x });
+            } else {
+                let k = copy_of(key.as_slice(), 0, key.len());
+                v.insert(p, Entry { key: k, value: x });
+            }
+        }
+        None => {
+            if found { v.remove(p); }
+        }
+    }
+    proof {
+        assert(key@.subrange(0, key@.len() as int) =~= key@);
+        if value is Some { assert(value->0@.subrange(0, value->0@.len() as int) =~= value->0@); }
+        assert(pairs(v@) =~= n);
+        assert(are_short(n)) by {
+            assert forall|i: int| 0 <= i < n.len() implies
+                (#[trigger] n[i]).0.len() <= LONGEST_KEY && n[i].1.len() <= LONGEST_VALUE
+            by {
+                if n[i].0 == key@ && value is Some && i == p {} else if n[i].0 != key@ {
+                    let j = lemma_others_were(e, key@, p as int, wanted(value), i);
+                    assert(e[j] == n[i]);
+                } else {
+                    let j = if value is Some && !found && i > p { i - 1 } else if value is None && found && i >= p { i + 1 } else { i };
+                    assert(e[j] == n[i]);
+                }
+            }
+        }
+    }
+    let ghost ts0: Seq<Tree> = seq![];
+    if v.len() == 0 {
+        store.release(b);
+        proof {
+            lemma_later(*store, s1, *old(store));
+            assert forall|k: Key| inside(k, lo@, hi@) implies
+                #[trigger] find_in(ts0, seq![], 0, k) == if k == key@ { wanted(value) } else { find(t@, 0, k) }
+            by {
+                lemma_leaf_look(e, t@.kids, lo@, hi@, key@, p as int, wanted(value), k);
+                lemma_look_nothing(n, t@.kids, k);
+            }
+            assert(all_on(store.live(), ts0, 0));
+        }
+        return Ok((Out::Nothing, Ghost(ts0)));
+    }
+    let (out, ts) = match emit(store, v, Ghost(t@.kids), Ghost(0), lo, hi) {
+        Ok(x) => x,
+        Err(p) => {
+            proof { lemma_later(*store, s1, *old(store)); }
+            return Err(p);
+        }
+    };
+    let ghost s2 = *store;
+    proof {
+        assert(old(store).uses(b as int));
+        assert(s1.uses(b as int));
+        assert(!any_has(ts@, 0, b as int));
+    }
+    store.release(b);
+    proof {
+        lemma_later(s2, s1, *old(store));
+        lemma_later(*store, s2, *old(store));
+        lemma_all_stay(s2.live(), store.live(), ts@, 0);
+        assert forall|k: Key| inside(k, lo@, hi@) implies
+            #[trigger] find_in(ts@, out.second(), 0, k) == if k == key@ { wanted(value) } else { find(t@, 0, k) }
+        by { lemma_leaf_look(e, t@.kids, lo@, hi@, key@, p as int, wanted(value), k); }
+    }
+    Ok((out, ts))
+}
+
+/// The list of trees, with `ts` in the place of tree `i`.
+pub open spec fn swapped(kids: Seq<Tree>, i: int, ts: Seq<Tree>) -> Seq<Tree> { kids.take(i) + (ts + kids.skip(i + 1)) }
+
+/// What this means for the blocks: `m` is the disk before, `n` afterwards.
+proof fn lemma_swapped<D: Device>(old: Store<D>, new: Store<D>, kids: Seq<Tree>, h: nat, i: int, ts: Seq<Tree>)
+    requires
+        old.ok(), new.ok(), !old.failed, !new.failed, is_later(new, old),
+        all_on(old.live(), kids, h), 0 <= i < kids.len(), all_on(new.live(), ts, h),
+        forall|x: int| #[trigger] any_has(ts, h, x) ==> has_block(kids[i], h, x) || !old.uses(x),
+        forall|x: int| #[trigger] new.live().contains_key(x) <==>
+            old.live().contains_key(x) && !has_block(kids[i], h, x) || any_has(ts, h, x),
+    ensures ({
+        let ks = swapped(kids, i, ts);
+        &&& all_on(new.live(), ks, h)
+        &&& forall|x: int| #[trigger] any_has(ks, h, x) ==> any_has(kids, h, x) || !old.uses(x)
+        &&& forall|x: int| #[trigger] any_has(kids, h, x) && !has_block(kids[i], h, x) ==> any_has(ks, h, x)
+        &&& forall|x: int| #[trigger] any_has(ts, h, x) ==> any_has(ks, h, x)
+        &&& forall|x: int| #[trigger] any_has(ks, h, x) ==> new.live().contains_key(x)
+    }),
+{
+    let (a, rest) = (kids.take(i), kids.skip(i));
+    let (one, b) = (rest.take(1), rest.skip(1));
+    let m = old.live();
+    lemma_all_parts(m, kids, h, i);
+    lemma_all_parts(m, rest, h, 1);
+    assert(b =~= kids.skip(i + 1));
+    assert(one[0] == kids[i]);
+    assert forall|x: int| #[trigger] any_has(one, h, x) <==> has_block(kids[i], h, x) by {
+        if has_block(kids[i], h, x) { assert(has_block(one[0], h, x)); }
+    }
+    assert forall|x: int| #[trigger] m.contains_key(x) implies old.uses(x) by {}
+    // The others are still there.
+    assert forall|x: int| #[trigger] any_has(a, h, x) implies
+        new.live().contains_key(x) && new.live()[x] == m[x] && !any_has(ts, h, x)
+    by {
+        lemma_all_have(m, a, h, x);
+        assert(!any_has(rest, h, x));
+        assert(!any_has(one, h, x));
+        assert(old.uses(x));
+    }
+    assert forall|x: int| #[trigger] any_has(b, h, x) implies
+        new.live().contains_key(x) && new.live()[x] == m[x] && !any_has(ts, h, x)
+    by {
+        lemma_all_have(m, b, h, x);
+        assert(!any_has(one, h, x));
+        assert(old.uses(x));
+    }
+    lemma_all_stay(m, new.live(), a, h);
+    lemma_all_stay(m, new.live(), b, h);
+    lemma_all_joined(new.live(), ts, b, h);
+    assert forall|x: int| !(#[trigger] any_has(a, h, x) && any_has(ts + b, h, x)) by {
+        if any_has(a, h, x) && any_has(ts + b, h, x) { assert(any_has(b, h, x)); assert(any_has(rest, h, x)); }
+    }
+    lemma_all_joined(new.live(), a, ts + b, h);
+    let ks = swapped(kids, i, ts);
+    assert forall|x: int| #[trigger] any_has(kids, h, x) && !has_block(kids[i], h, x) implies any_has(ks, h, x) by {
+        if any_has(rest, h, x) { assert(any_has(one, h, x) || any_has(b, h, x)); }
+        if any_has(b, h, x) { assert(any_has(ts + b, h, x)); }
+    }
+    assert forall|x: int| #[trigger] any_has(ts, h, x) implies any_has(ks, h, x) by { assert(any_has(ts + b, h, x)); }
+    assert forall|x: int| #[trigger] any_has(ks, h, x) implies any_has(kids, h, x) || !old.uses(x) by {
+        if any_has(ts + b, h, x) && any_has(b, h, x) { assert(any_has(rest, h, x)); }
+        if any_has(ts, h, x) && has_block(kids[i], h, x) { assert(any_has(one, h, x)); assert(any_has(rest, h, x)); }
+    }
+    assert forall|x: int| #[trigger] any_has(ks, h, x) implies new.live().contains_key(x) by {
+        lemma_all_have(new.live(), ks, h, x);
+    }
+}
+
+/// The entries of a node after its tree `i` has changed.
+pub open spec fn node_after(e: Seq<Pair>, i: int, out: Out, v: Value, w: Value) -> Seq<Pair> {
+    match out {
+        Out::Nothing => e.remove(i),
+        Out::One(_) => e.update(i, (e[i].0, v)),
+        Out::Two(_, k, _) => e.update(i, (e[i].0, v)).insert(i + 1, (k@, w)),
+    }
+}
+
+/// All about the entries: they are in order, there is room for them, and one finds the right thing.
+proof fn lemma_node_after(e: Seq<Pair>, kids: Seq<Tree>, h: nat, lo: Key, hi: Option<Key>, i: int, out: Out, ts: Seq<Tree>,
+    v: Value, w: Value, key: Key, value: Option<Value>)
+    requires
+        h > 0, fits(e), in_order(e, kids, h, lo, hi), inside(key, lo, hi), i == route(e, key, e.len()),
+        out.is(ts), out_ok(ts, out.second(), (h - 1) as nat, low(e, i, lo), high(e, i, hi)),
+        ts.len() > 0 ==> points_to(v, ts[0]), ts.len() == 2 ==> points_to(w, ts[1]),
+        forall|k: Key| inside(k, low(e, i, lo), high(e, i, hi)) ==> #[trigger] find_in(ts, out.second(), (h - 1) as nat, k)
+            == if k == key { value } else { find(kids[i], (h - 1) as nat, k) },
+    ensures ({
+        let (n, ks) = (node_after(e, i, out, v, w), swapped(kids, i, ts));
+        &&& are_short(n) && total(n) <= total(e) + LARGEST
+        &&& n.len() > 0 ==> in_order(n, ks, h, lo, hi)
+        &&& n.len() > 0 ==> forall|k: Key| inside(k, lo, hi) ==>
+                #[trigger] look(n, ks, h, k) == if k == key { value } else { look(e, kids, h, k) }
+        &&& n.len() == 0 ==> ts.len() == 0 && forall|k: Key| inside(k, lo, hi) ==>
+                None::<Value> == if k == key { value } else { #[trigger] look(e, kids, h, k) }
+    }),
+{
+    let g = (h - 1) as nat;
+    let (n, ks) = (node_after(e, i, out, v, w), swapped(kids, i, ts));
+    lemma_route(e, key, e.len());
+    assert(shape(kids[i], g, low(e, i, lo), high(e, i, hi)));
+    assert(points_to(e[i].1, kids[i]));
+    lemma_total_changes(e, i, (e[i].0, v));
+    // For keys that belong into this part, the new trees decide, and for others nothing changes.
+    assert forall|k: Key| inside(k, lo, hi) && route(e, k, e.len()) == i implies
+        #[trigger] find_in(ts, out.second(), g, k) == if k == key { value } else { look(e, kids, h, k) }
+    by { lemma_route_bounds(e, k, lo, hi); }
+    match out {
+        Out::Nothing => {
+            assert(ks =~= kids.remove(i));
+            if e.len() > 1 {
+                lemma_take_out(e, kids, h, lo, hi, i);
+                assert forall|k: Key| inside(k, lo, hi) implies
+                    #[trigger] look(n, ks, h, k) == if k == key { value } else { look(e, kids, h, k) }
+                by { if route(e, k, e.len()) == i { assert(find_in(ts, out.second(), g, k) is None); } }
+            } else {
+                assert forall|k: Key| inside(k, lo, hi) implies
+                    None::<Value> == if k == key { value } else { #[trigger] look(e, kids, h, k) }
+                by { lemma_route(e, k, e.len()); assert(find_in(ts, out.second(), g, k) is None); }
+            }
+            assert(forall|j: int| 0 <= j < n.len() ==> #[trigger] n[j] == e[if j < i { j } else { j + 1 }]);
+        }
+        Out::One(_) => {
+            assert(ks =~= kids.update(i, ts[0]));
+            lemma_replace(e, kids, h, lo, hi, i, v, ts[0]);
+            assert forall|k: Key| inside(k, lo, hi) implies
+                #[trigger] look(n, ks, h, k) == if k == key { value } else { look(e, kids, h, k) }
+            by { if route(e, k, e.len()) == i { assert(find_in(ts, out.second(), g, k) == find(ts[0], g, k)); } }
+            assert(forall|j: int| 0 <= j < n.len() && j != i ==> #[trigger] n[j] == e[j]);
+        }
+        Out::Two(_, second, _) => {
+            assert(ks =~= kids.update(i, ts[0]).insert(i + 1, ts[1]));
+            lemma_put_in(e, kids, h, lo, hi, i, second@, v, ts[0], w, ts[1]);
+            assert forall|k: Key| inside(k, lo, hi) implies
+                #[trigger] look(n, ks, h, k) == if k == key { value } else { look(e, kids, h, k) }
+            by {
+                if route(e, k, e.len()) == i {
+                    assert(find_in(ts, out.second(), g, k) == if less(k, second@) { find(ts[0], g, k) } else { find(ts[1], g, k) });
+                }
+            }
+            let u = e.update(i, (e[i].0, v));
+            lemma_total_changes(u, i + 1, (second@, w));
+            assert(forall|j: int| 0 <= j < n.len() && j != i && j != i + 1 ==> #[trigger] n[j] == e[if j < i { j } else { j - 1 }]);
+        }
+    }
+}
+
+/// Put what has come out of a change into the node above.
+fn replace_entry(v: &mut Vec<Entry>, i: usize, out: &Out, ts: Ghost<Seq<Tree>>) -> (values: Ghost<(Value, Value)>)
+    requires i < old(v)@.len(), out.is(ts@),
+    ensures
+        pairs(final(v)@) == node_after(pairs(old(v)@), i as int, *out, values@.0, values@.1),
+        ts@.len() > 0 ==> points_to(values@.0, ts@[0]), ts@.len() == 2 ==> points_to(values@.1, ts@[1]),
+{
+    let ghost e = pairs(v@);
+    let ghost mut x: Value = seq![];
+    let ghost mut y: Value = seq![];
+    match out {
+        Out::Nothing => { v.remove(i); }
+        Out::One(c) => {
+            let (c, k) = (pointer(*c), copy_of(v[i].key.as_slice(), 0, v[i].key.len()));
+            proof { x = c@; assert(k@ =~= e[i as int].0); }
+            v.set(i, Entry { key: k, value: c });
+        }
+        Out::Two(c, k2, d) => {
+            let (c, k) = (pointer(*c), copy_of(v[i].key.as_slice(), 0, v[i].key.len()));
+            let (d, k2) = (pointer(*d), copy_of(k2.as_slice(), 0, k2.len()));
+            proof { x = c@; y = d@; assert(k@ =~= e[i as int].0); assert(k2@ =~= out.second()); }
+            v.set(i, Entry { key: k, value: c });
+            v.insert(i + 1, Entry { key: k2, value: d });
+        }
+    }
+    proof { assert(pairs(v@) =~= node_after(e, i as int, *out, x, y)); }
+    let ghost values = (x, y);
+    Ghost(values)
+}
+
+/// Tree `i` below has changed, with the store going from `s1` to `s2`.
+pub open spec fn kid_changed<D: Device>(s2: Store<D>, s1: Store<D>, t: Tree, h: nat, i: int, ts: Seq<Tree>) -> bool {
+    let (g, ks) = ((h - 1) as nat, swapped(t.kids, i, ts));
+    &&& forall|x: int| #[trigger] any_has(ts, g, x) ==> has_block(t.kids[i], g, x) || !s1.uses(x)
+    &&& forall|x: int| #[trigger] s2.live().contains_key(x) <==>
+            s1.live().contains_key(x) && !has_block(t.kids[i], g, x) || any_has(ts, g, x)
+    &&& forall|x: int| #[trigger] any_has(ks, g, x) ==> any_has(t.kids, g, x) || !s1.uses(x)
+    &&& forall|x: int| #[trigger] any_has(t.kids, g, x) && !has_block(t.kids[i], g, x) ==> any_has(ks, g, x)
+    &&& forall|x: int| #[trigger] any_has(ts, g, x) ==> any_has(ks, g, x)
+}
+
+/// Write the node, with entries `v`, after its tree `i` has changed. `s0` is the store before that.
+fn write_above<D: Device>(store: &mut Store<D>, b: u64, v: Vec<Entry>, t: Ghost<Tree>, h: Ghost<nat>,
+    lo: Ghost<Key>, hi: Ghost<Option<Key>>, i: Ghost<int>, ts: Ghost<Seq<Tree>>, s1: Ghost<Store<D>>, s0: Ghost<Store<D>>)
+    -> (r: Result<(Out, Ghost<Seq<Tree>>), Problem>)
+    requires
+        h@ > 0, old(store).ok(), !old(store).failed, s0@.ok(), s1@.ok(), !s0@.failed, !s1@.failed,
+        is_later(s1@, s0@), is_later(*old(store), s1@), is_later(*old(store), s0@),
+        s1@.live() == s0@.live(), s1@.log == s0@.log,
+        t@.block == b, is_on(s0@.live(), t@, h@), 0 <= i@ < t@.kids.len(),
+        kid_changed(*old(store), s1@, t@, h@, i@, ts@), old(store).live().contains_key(b as int),
+        !any_has(swapped(t@.kids, i@, ts@), (h@ - 1) as nat, b as int),
+        all_on(old(store).live(), swapped(t@.kids, i@, ts@), (h@ - 1) as nat),
+        v@.len() > 0, are_short(pairs(v@)), 2 + total(pairs(v@)) <= BLOCK + LARGEST,
+        in_order(pairs(v@), swapped(t@.kids, i@, ts@), h@, lo@, hi@),
+    ensures
+        final(store).ok(), is_later(*final(store), s0@),
+        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Ok((out, us)) ==> {
+            &&& !final(store).failed && out.is(us@) && out_ok(us@, out.second(), h@, lo@, hi@)
+            &&& all_on(final(store).live(), us@, h@)
+            &&& forall|x: int| #[trigger] any_has(us@, h@, x) ==> has_block(t@, h@, x) || !s0@.uses(x)
+            &&& forall|x: int| #[trigger] final(store).live().contains_key(x) <==>
+                    s0@.live().contains_key(x) && !has_block(t@, h@, x) || any_has(us@, h@, x)
+            &&& forall|k: Key| #[trigger] find_in(us@, out.second(), h@, k)
+                    == look(pairs(v@), swapped(t@.kids, i@, ts@), h@, k)
+        },
+{
+    let ghost s2 = *store;
+    let ghost ks = swapped(t@.kids, i@, ts@);
+    let (out, us) = match emit(store, v, Ghost(ks), h, lo, hi) {
+        Ok(x) => x,
+        Err(p) => {
+            proof { lemma_later(*store, s2, s0@); }
+            return Err(p);
+        }
+    };
+    let ghost s3 = *store;
+    proof {
+        assert(s2.uses(b as int));
+        assert(!any_has(us@, h@, b as int));
+        assert(s3.live().contains_key(b as int));
+    }
+    store.release(b);
+    proof {
+        lemma_later(s3, s2, s0@);
+        lemma_later(*store, s3, s0@);
+        lemma_all_stay(s3.live(), store.live(), us@, h@);
+        lemma_changed_above(*store, s3, s2, s1@, s0@, t@, h@, i@, ts@, us@);
+    }
+    Ok((out, us))
+}
+
+/// The same if nothing is left in the node.
+fn drop_node<D: Device>(store: &mut Store<D>, b: u64, t: Ghost<Tree>, h: Ghost<nat>, ts: Ghost<Seq<Tree>>,
+    s1: Ghost<Store<D>>, s0: Ghost<Store<D>>)
+    requires
+        h@ > 0, old(store).ok(), !old(store).failed, s0@.ok(), !s0@.failed, is_later(*old(store), s0@),
+        s1@.live() == s0@.live(), t@.block == b, t@.kids.len() == 1, ts@.len() == 0,
+        kid_changed(*old(store), s1@, t@, h@, 0, ts@), old(store).live().contains_key(b as int),
+    ensures
+        final(store).ok(), is_later(*final(store), s0@), !final(store).failed,
+        forall|x: int| #[trigger] final(store).live().contains_key(x) <==> s0@.live().contains_key(x) && !has_block(t@, h@, x),
+{
+    let ghost (s2, g) = (*store, (h@ - 1) as nat);
+    store.release(b);
+    proof {
+        lemma_later(*store, s2, s0@);
+        assert forall|x: int| #[trigger] has_block(t@, h@, x) <==> x == b || has_block(t@.kids[0], g, x) by {}
+        assert(forall|x: int| !#[trigger] any_has(ts@, g, x));
+        assert forall|x: int| #[trigger] store.live().contains_key(x) <==> s0@.live().contains_key(x) && !has_block(t@, h@, x) by {
+            assert(store.live().contains_key(x) <==> x != b && s2.live().contains_key(x));
+        }
+    }
+}
+
+/// Change the entry for this key: `None` removes it.
+fn change<D: Device>(store: &mut Store<D>, b: u64, h: u64, key: &Vec<u8>, value: &Option<Vec<u8>>,
+    t: Ghost<Tree>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
+    -> (r: Result<(Out, Ghost<Seq<Tree>>), Problem>)
+    requires
+        old(store).ok(), !old(store).failed, t@.block == b, shape(t@, h as nat, lo@, hi@),
+        is_on(old(store).live(), t@, h as nat),
+        inside(key@, lo@, hi@), key@.len() <= LONGEST_KEY, value matches Some(v) ==> v@.len() <= LONGEST_VALUE,
+    ensures
+        final(store).ok(), is_later(*final(store), *old(store)),
+        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Ok((out, ts)) ==>
+            changed(*final(store), *old(store), t@, h as nat, lo@, hi@, key@, wanted(value), out, ts@),
+    decreases h,
+{
+    hide(is_later);
+    hide(Store::ok);
+    hide(less);
+    if h == 0 { return change_leaf(store, b, key, value, t, lo, hi); }
+    let ghost (s0, e, kids, g) = (*old(store), t@.entries, t@.kids, (h - 1) as nat);
+    let mut v = load(store, b, Ghost(e))?;
+    let ghost s1 = *store;
+    let i = route_to(&v, key);
+    let ghost (low, high) = (low(e, i as int, lo@), high(e, i as int, hi@));
+    proof {
+        lemma_route_bounds(e, key@, lo@, hi@);
+        assert(shape(kids[i as int], g, low, high));
+        assert(points_to(e[i as int].1, kids[i as int]));
+        assert(pairs(v@)[i as int] == v@[i as int].pair());
+        assert(is_on(s1.live(), kids[i as int], g));
+    }
+    let kid = read_pointer(&v[i].value);
+    let (out, ts) = match change(store, kid, h - 1, key, value, Ghost(kids[i as int]), Ghost(low), Ghost(high)) {
+        Ok(x) => x,
+        Err(p) => {
+            proof { lemma_later(*store, s1, s0); }
+            return Err(p);
+        }
+    };
+    let ghost s2 = *store;
+    let ghost ks = swapped(kids, i as int, ts@);
+    let values = replace_entry(&mut v, i, &out, ts);
+    let ghost n = pairs(v@);
+    proof {
+        lemma_node_after(e, kids, h as nat, lo@, hi@, i as int, out, ts@, values@.0, values@.1, key@, wanted(value));
+        lemma_later(s2, s1, s0);
+        lemma_swapped(s1, s2, kids, g, i as int, ts@);
+        lemma_own_block(s0, s1, s2, t@, h as nat, i as int, ts@);
+        assert(kid_changed(s2, s1, t@, h as nat, i as int, ts@));
+        assert(n.len() == v@.len());
+    }
+    if v.len() == 0 {
+        assert(kids.len() == 1 && i == 0);
+        drop_node(store, b, t, Ghost(h as nat), ts, Ghost(s1), Ghost(s0));
+        let ghost ts0: Seq<Tree> = seq![];
+        proof {
+            assert forall|k: Key| inside(k, lo@, hi@) implies #[trigger] find_in(ts0, seq![], h as nat, k)
+                == if k == key@ { wanted(value) } else { find(t@, h as nat, k) }
+            by { assert(find(t@, h as nat, k) == look(e, kids, h as nat, k)); }
+            assert(all_on(store.live(), ts0, h as nat));
+            assert(forall|x: int| !#[trigger] any_has(ts0, h as nat, x));
+        }
+        return Ok((Out::Nothing, Ghost(ts0)));
+    }
+    let (out2, us) = write_above(store, b, v, t, Ghost(h as nat), lo, hi, Ghost(i as int), ts, Ghost(s1), Ghost(s0))?;
+    proof {
+        assert forall|k: Key| inside(k, lo@, hi@) implies #[trigger] find_in(us@, out2.second(), h as nat, k)
+            == if k == key@ { wanted(value) } else { find(t@, h as nat, k) }
+        by {
+            assert(find_in(us@, out2.second(), h as nat, k) == look(n, ks, h as nat, k));
+            assert(find(t@, h as nat, k) == look(e, kids, h as nat, k));
+        }
+    }
+    Ok((out2, us))
+}
+
+/// The node itself is still there after its tree `i` has changed, and is not a part of the others.
+proof fn lemma_own_block<D: Device>(s0: Store<D>, s1: Store<D>, s2: Store<D>, t: Tree, h: nat, i: int, ts: Seq<Tree>)
+    requires
+        h > 0, s1.live() == s0.live(), is_on(s0.live(), t, h), 0 <= i < t.kids.len(),
+        s1.ok(), !s1.failed,
+        forall|x: int| #[trigger] any_has(swapped(t.kids, i, ts), (h - 1) as nat, x) ==> any_has(t.kids, (h - 1) as nat, x) || !s1.uses(x),
+        forall|x: int| #[trigger] s2.live().contains_key(x) <==>
+            s1.live().contains_key(x) && !has_block(t.kids[i], (h - 1) as nat, x) || any_has(ts, (h - 1) as nat, x),
+    ensures s2.live().contains_key(t.block), !any_has(swapped(t.kids, i, ts), (h - 1) as nat, t.block),
+{
+    let g = (h - 1) as nat;
+    if has_block(t.kids[i], g, t.block) { assert(any_has(t.kids, g, t.block)); }
+    assert(s1.live().contains_key(t.block));
+    assert(s1.uses(t.block));
+}
+
+/// The blocks after a change, put together from the steps.
+proof fn lemma_changed_above<D: Device>(s4: Store<D>, s3: Store<D>, s2: Store<D>, s1: Store<D>, s0: Store<D>,
+    t: Tree, h: nat, i: int, ts: Seq<Tree>, us: Seq<Tree>)
+    requires
+        h > 0, s0.ok(), s1.ok(), s2.ok(), !s0.failed, !s1.failed, !s2.failed,
+        is_later(s1, s0), is_later(s2, s1), is_later(s2, s0), s1.live() == s0.live(), s1.log == s0.log,
+        is_on(s0.live(), t, h), 0 <= i < t.kids.len(),
+        s4.live() == s3.live().remove(t.block),
+        !any_has(us, h, t.block),
+        ({
+            let (g, ks) = ((h - 1) as nat, swapped(t.kids, i, ts));
+            &&& forall|x: int| #[trigger] any_has(ts, g, x) ==> has_block(t.kids[i], g, x) || !s1.uses(x)
+            &&& forall|x: int| #[trigger] s2.live().contains_key(x) <==>
+                    s1.live().contains_key(x) && !has_block(t.kids[i], g, x) || any_has(ts, g, x)
+            &&& forall|x: int| #[trigger] any_has(ks, g, x) ==> any_has(t.kids, g, x) || !s1.uses(x)
+            &&& forall|x: int| #[trigger] any_has(t.kids, g, x) && !has_block(t.kids[i], g, x) ==> any_has(ks, g, x)
+            &&& forall|x: int| #[trigger] any_has(ts, g, x) ==> any_has(ks, g, x)
+            &&& forall|x: int| #[trigger] any_has(us, h, x) ==> any_has(ks, g, x) || !s2.uses(x)
+            &&& forall|x: int| #[trigger] any_has(ks, g, x) ==> any_has(us, h, x)
+            &&& forall|x: int| #[trigger] s3.live().contains_key(x) <==> s2.live().contains_key(x) || any_has(us, h, x)
+        }),
+    ensures
+        forall|x: int| #[trigger] any_has(us, h, x) ==> has_block(t, h, x) || !s0.uses(x),
+        forall|x: int| #[trigger] s4.live().contains_key(x) <==>
+            s0.live().contains_key(x) && !has_block(t, h, x) || any_has(us, h, x),
+{
+    let (g, ks) = ((h - 1) as nat, swapped(t.kids, i, ts));
+    assert forall|x: int| #[trigger] has_block(t, h, x) <==> x == t.block || any_has(t.kids, g, x) by {}
+    assert forall|x: int| #[trigger] has_block(t.kids[i], g, x) implies any_has(t.kids, g, x) by {}
+    assert forall|x: int| s1.uses(x) == #[trigger] s0.uses(x) by {}
+    assert forall|x: int| #[trigger] s0.uses(x) implies s2.uses(x) by {
+        lemma_in_use_grows(s2.saved@.blocks.dom(), s2.log@, s0.log@.len() as int, x);
+    }
+    assert forall|x: int| #[trigger] any_has(us, h, x) implies has_block(t, h, x) || !s0.uses(x) by {
+        if s0.uses(x) { assert(s2.uses(x)); assert(any_has(ks, g, x)); assert(s1.uses(x)); }
+    }
+    assert forall|x: int| #[trigger] s4.live().contains_key(x) <==>
+        s0.live().contains_key(x) && !has_block(t, h, x) || any_has(us, h, x)
+    by {
+        assert(s4.live().contains_key(x) <==> x != t.block && s3.live().contains_key(x));
+        if s0.live().contains_key(x) { assert(s0.uses(x)); }
+        if s2.live().contains_key(x) && x != t.block && has_block(t, h, x) {
+            assert(any_has(t.kids, g, x));
+            if has_block(t.kids[i], g, x) { assert(any_has(ts, g, x)); }
+            assert(any_has(ks, g, x));
+        }
+    }
+}
+
 } // verus!
