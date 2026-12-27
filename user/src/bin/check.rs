@@ -85,19 +85,24 @@ fn check_files() {
     println!("I can lend a part of it, and take that back");
 }
 
-/// `check FILE +FILE`: we may read the first and change the second.
-fn check_given() {
+/// `check FILE +FILE NOTHING`: we may read the first and change the second. The others may be
+/// missing.
+fn check_given(arguments: usize) {
     let mut buffer = [0; 100];
     let mut first = session::given(0).unwrap();
     assert!(first.read("", 0, &mut buffer).unwrap() > 0);
     assert_eq!(first.write("", b"x"), Err(FileError::NotAllowed));
     assert_eq!(first.size(".."), Err(FileError::NotAllowed));
+    println!("I can read the file that you have named");
+    if arguments < 2 {
+        return;
+    }
     let mut second = session::given(1).unwrap();
     second.write("", b"check was here\n").unwrap();
     assert_eq!(second.size(""), Ok(Some(15)));
     // The third argument was no file.
     assert_eq!(session::given(2).err(), Some(FileError::NotAllowed));
-    println!("I can use the files that you have named");
+    println!("I can change the file with a + before its name");
 }
 
 /// The fourth argument is like `HOST:PORT`: we may connect to there, and nothing else.
@@ -162,7 +167,7 @@ extern "C" fn main() -> ! {
     check_clock();
     check_files();
     if session::given(0).is_ok() {
-        check_given();
+        check_given(arguments.split_whitespace().count());
     }
     if let Some(word) = arguments.split_whitespace().nth(3) {
         check_network(word);

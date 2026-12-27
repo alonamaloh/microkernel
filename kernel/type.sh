@@ -63,7 +63,7 @@ cp target/disk.img "$disk"
     printf 'check welcome.txt +new/check.txt nothing\r'
     wait_for 'everything works'
     # Without names, it still has its own folder, with what it has left there.
-    printf 'show new/check.txt\rlist data/check\rcheck\r'
+    printf 'show new/check.txt\rlist data/check\rcheck welcome.txt\rcheck\r'
     wait_for 'my arguments are ""'
     sleep 1
     # A program that reads what we type.
@@ -99,7 +99,7 @@ for line in 'Welcome! This text is a file on the disk.' 'there is no such file' 
     'this is not a program' 'hello from a program that was loaded from the disk' 'stopped' \
     'my arguments are "welcome.txt new/check.txt nothing"' 'all alarms came' 'check was here' \
     'there is no way out of my own folder' 'I can lend a part of it, and take that back' \
-    'I can use the files that you have named' ' *4  a note' 'my arguments are ""' \
+    'I can read the file that you have named' 'I can change the file with a + before its name' ' *4  a note' 'my arguments are ""' \
     'I can borrow memory' '4 helpers worked in my memory' 'everything works' \
     '9592 prime numbers below 100000, found by 3 threads in [0-9]* ms' \
     '\[1\] primes  *[0-9]* KB  *1 threads' '\[1\] primes continues in the background' \
