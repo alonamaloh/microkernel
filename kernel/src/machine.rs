@@ -250,8 +250,10 @@ pub fn set_up_interrupts() {
         asm!("msr icc_sre_el1, {on}", "isb", // use the registers below
              "msr icc_pmr_el1, {all}",       // accept every priority
              "msr icc_igrpen1_el1, {on}",
-             "msr cntkctl_el1, xzr",         // user code may not touch the timer
-             "isb", on = in(reg) 1u64, all = in(reg) 0xffu64);
+             "msr cntkctl_el1, {clock}",     // user code may not touch the timer
+             "isb", on = in(reg) 1u64, all = in(reg) 0xffu64,
+             // The program that measures things may read it.
+             clock = in(reg) if cfg!(feature = "bench") { 3u64 } else { 0 });
     }
 }
 

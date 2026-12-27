@@ -359,6 +359,11 @@ impl Drop for WriteView {
     }
 }
 
+/// Take back all copies of what we own in this slot, also if somebody waits there.
+pub fn revoke(slot: u64) -> Result<(), Error> {
+    page_call(10, slot, 0, 1)
+}
+
 /// Split what is in this slot after its first `at` pages or threads. The rest goes to
 /// slot `into`.
 fn cut(slot: u64, at: usize, into: u64) -> Result<(), Error> {

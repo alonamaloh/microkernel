@@ -285,7 +285,10 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
         },
         #[cfg(not(feature = "hostile"))]
         Program { // creates and destroys other programs, with its own pages
+            #[cfg(not(feature = "bench"))]
             image: image!("parent"),
+            #[cfg(feature = "bench")]
+            image: image!("bench"),
             serial_port: false,
             caps: slots([
                 send(TO_CONSOLE, 4),

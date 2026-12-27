@@ -19,6 +19,8 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
     ./attack.sh             # run hostile user programs
     ./attack.sh tcg         # the same, emulated: this notices more kinds of bugs
     ./stability.sh          # check the proofs under several solver seeds
+    ./bench.sh              # measure system calls next to 10, 100 and 1000 programs
+    MEMORY=4G ./bench.sh    # and next to 8000
 
 After booting, you can type numbers at a small shell. Ctrl-D ends the session;
 Ctrl-A followed by X stops QEMU at any time.
