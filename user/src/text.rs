@@ -1,0 +1,59 @@
+//! Short texts of a fixed size, such as a line that the user types.
+
+use crate::session::LAST_PART;
+use core::str::from_utf8;
+
+#[derive(Clone, Copy)]
+pub struct Text {
+    pub bytes: [u8; 100],
+    pub length: usize,
+}
+
+impl Text {
+    pub const EMPTY: Text = Text { bytes: [0; 100], length: 0 };
+
+    pub fn new(s: &str) -> Text {
+        let mut t = Self::EMPTY;
+        t.length = s.len().min(t.bytes.len());
+        t.bytes[..t.length].copy_from_slice(&s.as_bytes()[..t.length]);
+        t
+    }
+
+    pub fn number(n: u16) -> Text {
+        let mut t = Self::EMPTY;
+        let _ = core::fmt::Write::write_fmt(&mut t, format_args!("{n}"));
+        t
+    }
+
+    /// What does not fit is lost.
+    pub fn add(&mut self, s: &str) {
+        let n = s.len().min(self.bytes.len() - self.length);
+        self.bytes[self.length..][..n].copy_from_slice(&s.as_bytes()[..n]);
+        self.length += n;
+    }
+
+    pub fn as_str(&self) -> &str {
+        from_utf8(&self.bytes[..self.length]).unwrap_or("")
+    }
+
+    pub fn is_number(&self) -> bool {
+        self.length > 0 && self.bytes[..self.length].iter().all(u8::is_ascii_digit)
+    }
+
+    /// Up to 7 characters from here on, as an answer to a program.
+    pub fn part(&self, from: usize) -> u64 {
+        let rest = &self.bytes[from.min(self.length)..self.length];
+        let mut word = [0; 8];
+        let n = rest.len().min(7);
+        word[..n].copy_from_slice(&rest[..n]);
+        word[7] = n as u8;
+        u64::from_le_bytes(word) | if n == rest.len() { LAST_PART } else { 0 }
+    }
+}
+
+impl core::fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.add(s);
+        Ok(())
+    }
+}

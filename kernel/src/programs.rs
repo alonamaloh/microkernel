@@ -32,7 +32,7 @@ pub const DISK_INTERRUPT: usize = 12; // the disk has done something
 const TO_DISK: usize = 13;
 const REPLY_TO_FILES: usize = 14;
 pub const TO_FILES: usize = 15;
-const FILES_TO_SHELL: usize = 16;
+const REPLY_TO_LAUNCHER: usize = 16;
 /// The clock server hears from its clients here, and from the kernel's clock.
 pub const TO_CLOCK: usize = 17;
 /// The network driver hears from its clients here, from the card, and about the time.
@@ -46,8 +46,9 @@ pub const EXCHANGE_INTERRUPT: usize = 23;
 const TO_EXCHANGE_DISK: usize = 24;
 const REPLY_TO_EXCHANGE: usize = 25;
 const TO_EXCHANGE: usize = 26;
+const TO_LAUNCHER: usize = 27;
 /// The others are spare.
-pub const USED_ENDPOINTS: usize = 27;
+pub const USED_ENDPOINTS: usize = 28;
 
 // ------------------------------------------------------------- Capabilities
 
@@ -325,7 +326,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
         l.add(image!("net"), 2, 16 * BOOT_SLOTS, caps).is = Role::NetworkDriver;
     }
 
-    // The shell starts programs, and gives them parts of what it has. With the demo, the
+    // The launcher starts programs, and gives them parts of what it has. With the demo, the
     // programs there get the largest part.
     let part = if demo { 16 } else { 1 };
     let threads = l.supplies.threads.len() / part;
@@ -335,29 +336,40 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
         (n / 2, n / 4)
     };
     let caps = slots([
-        own_to_send(TO_CONSOLE, 3),
-        own(INPUT),
+        own_to_send(TO_CONSOLE, 15),
+        own(TO_LAUNCHER),
         l.supplies.threads(threads),
         // Large pages have to fit.
         l.supplies.memory(if demo { pages / 512 * 512 } else { (pages - 512) / 512 * 512 }, false),
         l.supplies.endpoints(l.supplies.endpoints.len() / part),
         l.supplies.slots(for_others),
-        send(TO_SQUARE, 2),
-        own(REPLY_TO_SHELL),
+        // Programs read what the user types: from the shell, which receives there.
+        own_to_send(INPUT, 3),
+        None,
         // Everything on the disk, to pass on parts of that: badge 1 is the first handle.
         Some(Cap { grant: true, ..send(TO_FILES, 1).unwrap() }),
-        own(FILES_TO_SHELL),
+        own(REPLY_TO_LAUNCHER),
         own_to_send(TO_CLOCK, 1),
         // 11 is for its files.
         None,
-        // If nobody listened there, then the shell would wait for ever.
+        // If nobody listened there, then the launcher would wait for ever.
         if demo { None } else { Some(Cap { grant: true, ..send(TO_NETWORK, 1).unwrap() }) },
         // The same for the second disk.
         Some(Cap { grant: true, ..send(TO_EXCHANGE, 1).unwrap() }),
-        if demo { None } else { receive(POWER) },
         own_to_send(TO_RANDOMNESS, 1),
     ]);
-    l.add(image!("shell"), 2, own_slots, caps);
+    l.add(image!("launcher"), 2, own_slots, caps);
+
+    // The shell cannot give programs anything: it controls no threads, and may pass on nothing but the
+    // right to answer it. Even for files, it has to ask the launcher.
+    l.add(image!("shell"), 2, 18 * BOOT_SLOTS, slots([
+        send(TO_CONSOLE, 3),
+        receive(INPUT),
+        send(TO_LAUNCHER, 1),
+        own(REPLY_TO_SHELL),
+        send(TO_SQUARE, 2),
+        if demo { None } else { receive(POWER) },
+    ]));
 
     if demo {
         add_demo(&mut l);

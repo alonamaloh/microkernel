@@ -169,6 +169,6 @@ A program that others start is made in another way: add its name to `children` i
 
 To put a program on the disk, add it to `programs` in `kernel/make-disk.sh` too. It can
 print, read what the user types, ask the clock server for the time and date, get random numbers, have a heap, read files, use the network, and
-borrow memory and more threads from the shell: see `session` in the library, and `primes.rs`.
+borrow memory and more threads from the launcher: see `session` in the library, and `primes.rs`.
 
 `trial/` is the first experiment with Verus, kept for reference.

@@ -1,6 +1,6 @@
 # The shell in two parts: the design
 
-State: step 1 below is done. The rest is planned.
+State: steps 1 and 3 below are done, and there are two programs. What is left is to verify the launcher.
 
 ## The problem
 
@@ -9,8 +9,8 @@ State: step 1 below is done. The rest is planned.
 - `begins_with_named`: a program starts with rights only for what its command line names.
 - `nobody_adds`: nobody gives it more later.
 
-Today, one program of 812 lines has all rights to files *and* does everything else: it edits lines, shows
-files, copies them, answers programs. So a mistake in any of these lines could break the assumptions.
+At first, one program of 812 lines had all rights to files *and* did everything else: it edited lines, showed
+files, copied them, answered programs. So a mistake in any of these lines could break the assumptions.
 Proving all of them would be much work, and we would have to do it again after every change.
 
 ## The idea
@@ -31,14 +31,14 @@ a program more than the command line says.
 1. **Handles that nobody can pass on** (done). The kernel already refuses to pass on a capability without
    `GRANT`. But whoever had a handle could ask the file server for a new one (`NARROW`), and that came with
    `GRANT`. So now there are *final* handles, from which no others can be made (`theorem_final`, and
-   `theorem_final_stays_alone` for the server). All programs get such handles. The shell will get one too, when
-   it is a program of its own. Then `nobody_adds` follows for it from the theorems, without looking at its code.
+   `theorem_final_stays_alone` for the server). All programs get such handles, and the shell too.
+   So `nobody_adds` follows for it from the theorems, without looking at its code.
 2. **The launcher.** What it decides goes into a verified library, with a trait for its system calls, like
    `front.rs` for the file server. To prove, for each thread:
    - before a program starts, none of its slots has a right to files;
    - it gets one handle for each of `grants(program, line)`, or fewer, without `GRANT`, and no others;
    - when it ends, its slots are emptied and its handles withdrawn, before the thread is used again.
-3. **Input for programs.** They ask the shell for keys and lines, and the launcher for memory and helpers.
+3. **Input for programs** (done). They ask the shell for keys and lines, and the launcher for memory and helpers.
 
 ## What stays unproved then
 

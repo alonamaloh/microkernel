@@ -61,9 +61,10 @@ If something here is wrong, then they may not be true for the real machine.
 
 The kernel keeps them apart, whatever they do. But each can damage what it has been trusted with.
 
-- [ ] **The shell** (812 lines): which rights a command gives is proved, but not that the shell gives
-      exactly these to the program. The plan is to split it, so that only a small part has to be proved:
-      see `user/SHELL.md`.
+- [ ] **The launcher** (503 lines) starts programs: which rights a command gives is proved, but not that the
+      launcher gives exactly these to the program. The next step is in `user/SHELL.md`.
+- [ ] **The shell** (419): it speaks for the user, so it can change all files, or run another command than the one
+      typed. But the kernel keeps it from giving rights to programs, whatever it does.
 - [ ] **The file server** (135): only its system calls are left. If they are wrong, an answer could go to the
       wrong program, or somebody could still change a request while the server looks at it.
 - [ ] **The disk driver** (222): it sees and writes everything on the disk. The disk itself

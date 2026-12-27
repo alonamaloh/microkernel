@@ -1288,7 +1288,7 @@ pub enum FileError {
 }
 
 impl FileError {
-    fn from_number(n: u64) -> FileError {
+    pub fn from_number(n: u64) -> FileError {
         match n.wrapping_sub(file_request::FAILED) {
             2 => FileError::NotFound,
             3 => FileError::WrongKind,
@@ -1722,9 +1722,13 @@ impl Team {
     }
 }
 
-/// What programs from the disk can ask of the shell, which starts them. It gives them slots
+/// What the shell can ask of the launcher.
+pub mod launcher;
+pub mod text;
+
+/// What programs from the disk can ask of the launcher, which starts them, and of the shell. It gives them slots
 /// with some capabilities, and lends them more memory and threads on request. When a program
-/// ends, the shell takes everything back.
+/// ends, the launcher takes everything back.
 pub mod session {
     use super::*;
     use core::alloc::{GlobalAlloc, Layout};
@@ -1738,11 +1742,14 @@ pub mod session {
     pub const OWN: Receiver = Receiver(2);
     /// A folder of its own, where it may change everything.
     pub const FILE_SERVER: Sender = Sender(3);
-    pub const SHELL: Sender = Sender(4);
+    pub const LAUNCHER: Sender = Sender(4);
     pub const FILE_BUFFER: u64 = 5;
     pub const RANDOMNESS: Randomness = Randomness { server: Sender(6), reply: OWN };
-    /// These are empty, for whatever the program likes: up to 10, and from 16 on.
+    /// These are empty, for whatever the program likes: up to 9, and from 16 on.
     pub const FIRST_FREE: u64 = 7;
+    /// The shell, for reading what the user types.
+    pub const INPUT_SLOT: u64 = 10;
+    pub const SHELL: Sender = Sender(INPUT_SLOT);
     /// How many slots it has.
     pub const ALL_SLOTS: u64 = 48;
     /// If one of the first arguments names a file, a folder, or something in the network, then
@@ -1773,7 +1780,8 @@ pub mod session {
     pub const END_OF_INPUT: u64 = 0x40 << 56;
 
     fn ask(kind: u64, value: u64) -> Result<u64, Error> {
-        match SHELL.call(kind << 56 | value, OWN)? {
+        let server = if kind == LINE || kind == KEY { SHELL } else { LAUNCHER };
+        match server.call(kind << 56 | value, OWN)? {
             FAILED => Err(Error::InUse),
             answer => Ok(answer),
         }
@@ -1864,7 +1872,7 @@ pub mod session {
 
     /// Borrow more memory, until we end. It comes into this slot.
     pub fn memory(pages: usize, slot: u64) -> Result<Memory, Error> {
-        match SHELL.call_into(MEMORY << 56 | pages as u64, OWN, slot)? {
+        match LAUNCHER.call_into(MEMORY << 56 | pages as u64, OWN, slot)? {
             Message { value: FAILED, .. } => Err(Error::InUse),
             // The answer says which page is the first one, so we know where large ones fit.
             m => Ok(super::Memory { slot, pages, first: m.value as usize }),
@@ -1874,7 +1882,7 @@ pub mod session {
     /// Memory for things whose sizes we do not know in advance, for Rust's `alloc`. A program
     /// that wants this says: `#[global_allocator] static HEAP: Heap = Heap::new(FIRST_SLOT, SLOTS);`
     ///
-    /// It borrows memory from the shell when it needs more, each time as much as it has already.
+    /// It borrows memory from the launcher when it needs more, each time as much as it has already.
     /// So it needs few slots. All sizes are powers of 2, and there is a list of free pieces
     /// for each size, so everything takes the same few steps, however much there is.
     ///
@@ -2069,7 +2077,7 @@ pub mod session {
             }
             let mut failed = false;
             for i in 0..started {
-                // If the shell does not answer, then we cannot know whether it still runs.
+                // If the launcher does not answer, then we cannot know whether it still runs.
                 ask(WAIT, numbers[i]).expect("a helper that we cannot wait for");
                 failed |= !unsafe { Job::is_done(job(i)) };
             }

@@ -45,7 +45,7 @@ These steps from the theorems to the running system are not proved:
 - **`user/src/bin/files.rs`** (about 135 lines) makes the system calls for the library. It has to do what the
   library says at `Post`, and what `is_careful` and `fits` say. For example, it must answer whoever has
   sent the message, and must have taken back a buffer before the library looks at it.
-- **`user/src/bin/shell.rs`** asks for the rights that the library lists, and gives them to the program that
+- **`user/src/bin/launcher.rs`** asks for the rights that the library lists, and gives them to the program that
   it starts, and to nobody else (`begins_with_named`). It may give fewer: words that mean something in the
   network are no files.
 - **The disk driver** has to be right, and the disk as in our model.
