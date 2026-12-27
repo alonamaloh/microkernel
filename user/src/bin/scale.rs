@@ -37,9 +37,10 @@ struct Ours {
     memory: Memory,
 }
 
-/// How often all of `n` programs together do `what`, per second. If it takes a partner,
-/// then there are twice as many programs.
-fn measure(ours: &mut Ours, n: usize, what: u64) -> u64 {
+/// How often all of `n` programs together do `what`, per second, and how much the one that
+/// got the least did, in percent of a fair part. If it takes a partner, then there are
+/// twice as many programs.
+fn measure(ours: &mut Ours, n: usize, what: u64) -> (u64, u64) {
     let results = ours.endpoints.open(RESULTS, 0).unwrap();
     let length = ticks_per_second() / 20 >> 10;
     // Enough time to start them all.
@@ -81,7 +82,12 @@ fn measure(ours: &mut Ours, n: usize, what: u64) -> u64 {
         running[i] = Some((loaded, some, page));
     }
     let late = clock() >> 10 > start;
-    let total: u64 = (0..n).map(|_| results.receive().unwrap().value).sum();
+    let (mut total, mut least) = (0, u64::MAX);
+    for _ in 0..n {
+        let done = results.receive().unwrap().value;
+        total += done;
+        least = least.min(done);
+    }
     for i in 0..programs {
         let (loaded, some, page) = running[i].take().unwrap();
         ours.memory = ours.threads.get(i).clean_up(loaded.with_rest(ours.memory)).unwrap();
@@ -99,7 +105,8 @@ fn measure(ours: &mut Ours, n: usize, what: u64) -> u64 {
         }
     }
     ours.endpoints.close(results).unwrap();
-    if late { 0 } else { total * ticks_per_second() / (length << 10) }
+    assert!(!late && total > 0);
+    (total * ticks_per_second() / (length << 10), least * n as u64 * 100 / total)
 }
 
 fn pair_slots(i: usize) -> (u64, u64) {
@@ -121,16 +128,18 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         slots: Slots { slot: SPARE_SLOTS, count: spare_slots },
         memory: Memory { slot: MEMORY, pages, first },
     };
-    println!("thousands per second, all programs together, on {cores} cores:");
-    println!(" programs | computing   simplest call   call after 10 us   messages   map+unmap");
+    println!("Thousands per second, all programs together, on {cores} cores. Behind it: how");
+    println!("much the unluckiest program did, compared with a fair part.");
+    println!(" programs |   computing  simplest call  call after 10 us   messages   map+unmap");
     for n in 1..=cores.min(MOST) {
         // The median of 5.
         let r = [5, 0, 1, 2, 4].map(|what| {
-            let mut all = [0; 5].map(|_: u64| measure(&mut ours, n, what) / 1000);
+            let mut all = [0; 5].map(|_| measure(&mut ours, n, what));
             all.sort_unstable();
-            all[2]
+            (all[2].0 / 1000, all[2].1)
         });
-        println!("{n:>9} | {:>9} {:>15} {:>18} {:>10} {:>11}", r[0], r[1], r[2], r[3], r[4]);
+        println!("{n:>9} | {:>6} {:>3}% {:>9} {:>3}% {:>12} {:>3}% {:>5} {:>3}% {:>6} {:>3}%",
+            r[0].0, r[0].1, r[1].0, r[1].1, r[2].0, r[2].1, r[3].0, r[3].1, r[4].0, r[4].1);
     }
     exit()
 }

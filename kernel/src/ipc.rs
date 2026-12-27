@@ -2675,11 +2675,54 @@ pub proof fn theorem_memory_needs_capabilities(s: Abs, core: int, r: int, n: int
         }
     }),
 {
+    hide(syscall_spec);
+    match request(s.regs[s.current[core].unwrap() as int]) {
+        Request::Map { .. } => { lemma_map_needs_capability(s, core, r, n, luck); }
+        Request::Unmap { .. } | Request::Drop { .. } | Request::Revoke { .. } => {
+            lemma_memory_only_goes(s, core, r, n, luck);
+        }
+        _ => { lemma_memory_stays(s, core, luck); }
+    }
+}
+
+proof fn lemma_map_only_adds(s: Abs, core: int, luck: Luck)
+    requires
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
+        request(s.regs[s.current[core].unwrap() as int]) is Map,
+    ensures grew(s.maps, syscall_spec(s, core, luck).maps),
+{
+}
+
+/// All other calls leave address spaces alone.
+proof fn lemma_memory_stays(s: Abs, core: int, luck: Luck)
+    requires
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
+        !(request(s.regs[s.current[core].unwrap() as int]) is Map),
+        !(request(s.regs[s.current[core].unwrap() as int]) is Unmap),
+        !(request(s.regs[s.current[core].unwrap() as int]) is Drop),
+        !(request(s.regs[s.current[core].unwrap() as int]) is Revoke),
+    ensures syscall_spec(s, core, luck).maps == s.maps,
+{
+}
+
+/// These calls only take memory out of address spaces.
+proof fn lemma_memory_only_goes(s: Abs, core: int, r: int, n: int, luck: Luck)
+    requires
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
+        ({
+            let request = request(s.regs[s.current[core].unwrap() as int]);
+            request is Unmap || request is Drop || request is Revoke
+        }),
+    ensures ({
+        let (before, after) = (s.maps[r], syscall_spec(s, core, luck).maps[r]);
+        &&& syscall_spec(s, core, luck).maps.dom() =~= s.maps.dom()
+        &&& after.contains_key(n) ==> before.contains_key(n) && after[n] == before[n]
+    }),
+{
     let a = s.current[core].unwrap() as int;
     assert(caps_ok(s.caps[a]));
     assert(s.maps.contains_key(s.spaces[a] as int));
     match request(s.regs[a]) {
-        Request::Map { .. } => { lemma_map_needs_capability(s, core, r, n, luck); }
         Request::Unmap { target, slot } => {
             lemma_whom(s, a, target);
             if let Some(t) = whom(s, a, target) {
@@ -3668,20 +3711,55 @@ proof fn lemma_unlinked(old: Queue, new: Queue, a: Seq<Thread>, b: Seq<Thread>, 
     requires unlinked(old, new, a, b, i),
     ensures new.wf(b),
 {
+    assert forall|j: int| 0 <= j < new.items@.len() implies #[trigger] linked(new.items@, b, j) by {
+        lemma_unlinked_member(old, new, a, b, i, j);
+    }
+    lemma_unlinked_ends(old, new, a, b, i);
+    lemma_linked_is_wf(new, b);
+}
+
+/// Does member `j` of `q` have the right neighbours?
+spec fn linked(q: Seq<usize>, ts: Seq<Thread>, j: int) -> bool {
+    &&& q[j] < ts.len()
+    &&& ts[q[j] as int].next == (if j + 1 < q.len() { Some(q[j + 1]) } else { None })
+    &&& ts[q[j] as int].prev == (if j > 0 { Some(q[j - 1]) } else { None })
+}
+
+/// Has the queue the right ends?
+spec fn ends_ok(o: Queue) -> bool {
+    let q = o.items@;
+    &&& o.head == (if q.len() > 0 { Some(q[0]) } else { None })
+    &&& o.tail == (if q.len() > 0 { Some(q.last()) } else { None })
+}
+
+proof fn lemma_linked_is_wf(o: Queue, ts: Seq<Thread>)
+    requires
+        forall|j: int| 0 <= j < o.items@.len() ==> #[trigger] linked(o.items@, ts, j),
+        ends_ok(o), o.items@.no_duplicates(),
+    ensures o.wf(ts),
+{
+    reveal(Queue::wf);
+    let q = o.items@;
+    assert forall|j: int| 0 <= j < q.len() implies {
+        &&& (#[trigger] q[j]) < ts.len()
+        &&& ts[q[j] as int].next == (if j + 1 < q.len() { Some(q[j + 1]) } else { None })
+        &&& ts[q[j] as int].prev == (if j > 0 { Some(q[j - 1]) } else { None })
+    } by { assert(linked(q, ts, j)); }
+}
+
+proof fn lemma_unlinked_ends(old: Queue, new: Queue, a: Seq<Thread>, b: Seq<Thread>, i: int)
+    requires unlinked(old, new, a, b, i),
+    ensures ends_ok(new), new.items@.no_duplicates(),
+{
     let (q, r) = (old.items@, new.items@);
-    assert forall|j: int| 0 <= j < r.len() implies {
-        &&& (#[trigger] r[j]) < b.len()
-        &&& b[r[j] as int].next == (if j + 1 < r.len() { Some(r[j + 1]) } else { None })
-        &&& b[r[j] as int].prev == (if j > 0 { Some(r[j - 1]) } else { None })
-    } by { lemma_unlinked_member(old, new, a, b, i, j); }
     lemma_link(old, a, i);
-    assert(q.no_duplicates()) by { reveal(Queue::wf); }
+    assert(q.no_duplicates() && old.head == Some(q[0]) && old.tail == Some(q.last())) by {
+        reveal(Queue::wf);
+    }
     assert forall|j: int, k: int| 0 <= j < k < r.len() implies r[j] != r[k] by {
         assert(r[j] == q[if j < i { j } else { j + 1 }]);
         assert(r[k] == q[if k < i { k } else { k + 1 }]);
     }
-    assert(old.head == Some(q[0]) && old.tail == Some(q.last())) by { reveal(Queue::wf); }
-    reveal(Queue::wf);
 }
 
 /// What `wf` says about member `k`.
@@ -4265,6 +4343,19 @@ impl Kernel {
             MmuChange::Removed => true,
         },
     {
+        hide(syscall_spec);
+        proof {
+            let request = request(self@.regs[self@.current[core as int].unwrap() as int]);
+            assert forall|luck: Luck| !(request is Map || request is Unmap || request is Drop
+                || request is Revoke) implies
+                (#[trigger] syscall_spec(self@, core as int, luck)).maps == self@.maps by {
+                lemma_memory_stays(self@, core as int, luck);
+            }
+            assert forall|luck: Luck| request is Map implies
+                grew(self@.maps, (#[trigger] syscall_spec(self@, core as int, luck)).maps) by {
+                lemma_map_only_adds(self@, core as int, luck);
+            }
+        }
         match self.threads[self.current[core].unwrap()].ctx.request() {
             Request::Map { exec, .. } => MmuChange::Added { code: exec },
             // MMUs may also remember where tables were.

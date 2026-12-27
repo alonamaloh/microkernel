@@ -15,12 +15,14 @@ You need an Apple silicon Mac with `rustup` and QEMU (`brew install rustup qemu`
     ./run.sh                # verify everything, build and boot (about 2 minutes)
     ./boot.sh               # boot the last build; `./boot.sh tcg` emulates
     MEMORY=4G ./boot.sh     # with more memory: this also runs a 3 GB program
+    CORES=8 ./boot.sh       # with more cores: normally there are 4
     ./type.sh               # type at the shell, and check its answers
     ./attack.sh             # run hostile user programs
     ./attack.sh tcg         # the same, emulated: this notices more kinds of bugs
     ./stability.sh          # check the proofs under several solver seeds
     ./bench.sh              # measure system calls next to 10, 100 and 1000 programs
     MEMORY=4G ./bench.sh    # and next to 8000
+    CORES=8 ./scale.sh      # measure how much several cores get done together
 
 After booting, you can type numbers at a small shell. Ctrl-D ends the session;
 Ctrl-A followed by X stops QEMU at any time.
@@ -33,10 +35,10 @@ Ctrl-A followed by X stops QEMU at any time.
 |---|---|
 | `system.rs` | The main theorems, about every possible run of the whole machine |
 | `ipc.rs` | Threads, endpoints, capabilities, messages, scheduling |
-| `lock.rs` | The kernel lock, and the one way into the kernel |
+| `lock.rs` | The kernel lock, for which cores queue, and the one way into the kernel |
 | `captable.rs` | The slots for capabilities of all threads |
 | `context.rs` | Saved registers and system-call decoding |
-| `sizes.rs` | How many threads and endpoints there are: the proofs hold for any number |
+| `sizes.rs` | How many cores, threads and endpoints there are: the proofs hold for any number |
 | `rings.rs` | Which slots hold capabilities for the same object |
 | `spaces.rs` | All address spaces |
 | `space.rs` | The page tables of one address space |
@@ -72,7 +74,7 @@ Its theorems say that every item arrives, in order, and that neither side sleeps
 through a wake-up, if both use this library. If one side does not, the other may
 receive nonsense, but it never goes out of bounds.
 
-Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `mmu.rs`,
+Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `cores.rs`, `mmu.rs`,
 `device_tree.rs`, `image.rs`, `log.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
 
 ## User programs
