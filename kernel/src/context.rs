@@ -94,6 +94,8 @@ pub const FURNISH: u64 = 19;
 pub const STRIP: u64 = 20;
 pub const OPEN: u64 = 21;    // make a spare endpoint usable
 pub const CLOSE: u64 = 22;   // undo that
+pub const EQUIP: u64 = 23;   // give a thread slots for capabilities
+pub const UNEQUIP: u64 = 24; // take them back
 
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
@@ -138,6 +140,8 @@ pub enum Request {
     Strip { thread: u64, slot: u64 },
     Open { slot: u64, badge: u64 },
     Close { slot: u64 },
+    Equip { thread: u64, slot: u64 },
+    Unequip { thread: u64 },
     Unknown,
 }
 
@@ -209,6 +213,8 @@ pub open spec fn request(r: Regs) -> Request {
     else if r.x[7] == STRIP { Request::Strip { thread: slot, slot: msg } }
     else if r.x[7] == OPEN { Request::Open { slot, badge: msg } }
     else if r.x[7] == CLOSE { Request::Close { slot } }
+    else if r.x[7] == EQUIP { Request::Equip { thread: slot, slot: msg } }
+    else if r.x[7] == UNEQUIP { Request::Unequip { thread: slot } }
     else { Request::Unknown }
 }
 
@@ -301,6 +307,8 @@ impl Context {
         else if self.x[7] == STRIP { Request::Strip { thread: slot, slot: msg } }
         else if self.x[7] == OPEN { Request::Open { slot, badge: msg } }
         else if self.x[7] == CLOSE { Request::Close { slot } }
+        else if self.x[7] == EQUIP { Request::Equip { thread: slot, slot: msg } }
+        else if self.x[7] == UNEQUIP { Request::Unequip { thread: slot } }
         else { Request::Unknown }
     }
 

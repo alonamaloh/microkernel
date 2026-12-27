@@ -25,13 +25,14 @@ Ctrl-A followed by X stops QEMU at any time.
 
 ## What is verified
 
-`kernel/src/lib.rs` and the eight files it includes are verified:
+`kernel/src/lib.rs` and the nine files it includes are verified:
 
 | File | Contents |
 |---|---|
 | `system.rs` | The main theorems, about every possible run of the whole machine |
 | `ipc.rs` | Threads, endpoints, capabilities, messages, scheduling |
 | `lock.rs` | The kernel lock, and the one way into the kernel |
+| `captable.rs` | The slots for capabilities of all threads |
 | `context.rs` | Saved registers and system-call decoding |
 | `sizes.rs` | How many threads and endpoints there are: the proofs hold for any number |
 | `rings.rs` | Which slots hold capabilities for the same object |
@@ -56,8 +57,8 @@ checker:
 and of the translations that the cores remember. `theorem_revoke` says that when
 an owner takes something back, no copy is left anywhere.
 
-Programs can start others, on thread slots that the boot table gives them, and
-with pages that they own. Whoever controls a thread can also stop it, and take
+Programs can start others, with threads, endpoints, slots for capabilities and pages
+that they own. One capability covers a whole range of these, and can be split. Whoever controls a thread can also stop it, and take
 back everything that it had. This includes memory for its page tables: whoever
 creates a program provides that, and cannot touch it until the program is gone.
 A program can map up to 128 TB, with pages of 4 KB, 2 MB and 1 GB.

@@ -3,14 +3,20 @@
 #![no_std]
 #![no_main]
 
-use user::{exit, println, Endpoints, Error, Gift, Loaded, Memory, Receiver, Thread, Threads, LAST_WORDS, NEWS, SEND};
+use user::{exit, println, Endpoints, Error, Gift, Loaded, Memory, Receiver, Slots, Thread, Threads, LAST_WORDS, NEWS, SEND, SLOTS};
 
 const FROM_CHILD: Receiver = Receiver(1);
 const THREADS: u64 = 2;
 const MEMORY: u64 = 3;
 const ENDPOINTS: u64 = 4;
-const EMPTY_SLOTS: [u64; 9] = [5, 6, 7, 8, 9, 10, 11, 12, 13];
-const ONE_MORE: u64 = 14;
+const SPARE_SLOTS: u64 = 5;
+const EMPTY_SLOTS: [u64; 9] = [7, 8, 9, 10, 11, 12, 13, 14, 15];
+const ONE_MORE: u64 = 16;
+const FOR_CHILD: u64 = 17;
+/// From here on, `many_at_once` uses this many slots for each program.
+const FIRST_OF_MANY: u64 = 32;
+const EACH: usize = 10;
+const MANY: usize = 1000;
 
 static CHILD: &[u8] = include_bytes!("../../target/images/child");
 static GIANT: &[u8] = include_bytes!("../../target/images/giant");
@@ -29,6 +35,43 @@ fn start_with(
     thread.load(program, memory, &EMPTY_SLOTS, 0, argument, 1).unwrap()
 }
 
+/// Start very many programs, and end the first one only when all of them are there.
+fn many_at_once(
+    threads: Threads, endpoints: &mut Endpoints, slots: &mut Slots, mut memory: Memory) -> Memory {
+    static mut LOADED: [Option<(Loaded, Slots)>; MANY] = [const { None }; MANY];
+    let programs = unsafe { &mut *(&raw mut LOADED) };
+    let total = memory.pages;
+    let answers = endpoints.open(ONE_MORE, 0).unwrap();
+    for (n, place) in programs.iter_mut().enumerate() {
+        let thread = threads.get(n);
+        let ours: [u64; EACH] = core::array::from_fn(|i| FIRST_OF_MANY + (n * EACH + i) as u64);
+        let some = slots.take(SLOTS as usize, ours[0]).unwrap();
+        thread.equip(some).unwrap();
+        thread.give(Gift { slot: answers.0, rights: SEND }, 0).unwrap();
+        let loaded = thread.load(CHILD, memory, &ours[1..], 0, n as u64 + 2, 1).unwrap();
+        memory = loaded.rest();
+        *place = Some((loaded, some));
+    }
+    let used = (total - memory.pages) / 256;
+    // They all wait until we listen, in one long queue.
+    let mut sum = 0;
+    for _ in 0..MANY {
+        sum += answers.receive().unwrap().value;
+    }
+    assert_eq!(sum, (2..MANY as u64 + 2).map(|n| n * n).sum::<u64>());
+    for (n, place) in programs.iter_mut().enumerate().rev() {
+        let thread = threads.get(n);
+        let (loaded, some) = place.take().unwrap();
+        memory = thread.clean_up(loaded.with_rest(memory)).unwrap();
+        thread.unequip().unwrap();
+        slots.put_back(some).unwrap();
+    }
+    assert_eq!(memory.pages, total);
+    endpoints.close(answers).unwrap();
+    println!("had {MANY} programs at the same time, with {used} MB of memory");
+    memory
+}
+
 /// What the child sends us. It must not be a signal that an earlier child has ended.
 fn answer() -> u64 {
     answer_from(FROM_CHILD)
@@ -45,10 +88,12 @@ fn wait_until_it_ends() {
 }
 
 #[no_mangle]
-extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoints: usize) -> ! {
+extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoints: usize,
+    spare_slots: usize, our_slots: usize) -> ! {
     let mut endpoints = Endpoints { slot: ENDPOINTS, count: endpoints };
     let threads = Threads { slot: THREADS, count: threads };
     let thread = threads.get(0);
+    let mut slots = Slots { slot: SPARE_SLOTS, count: spare_slots };
     let mut memory = Memory { slot: MEMORY, pages: free_pages, first: first_page };
     const TIMES: u64 = 1000;
     for n in 2..2 + TIMES {
@@ -56,14 +101,25 @@ extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoin
         let thread = threads.get(n as usize % threads.count);
         // Its answer comes through an endpoint that did not exist before.
         let from_child = endpoints.open(ONE_MORE, n).unwrap();
+        let some = slots.take(SLOTS as usize, FOR_CHILD).unwrap();
+        thread.equip(some).unwrap();
         let loaded = start_with(from_child, thread, CHILD, memory, n);
         assert_eq!(answer_from(from_child), n * n);
         while from_child.receive().unwrap().badge != NEWS {}
         memory = thread.clean_up(loaded).unwrap();
         endpoints.close(from_child).unwrap();
+        thread.unequip().unwrap();
+        slots.put_back(some).unwrap();
     }
     println!("created and destroyed {TIMES} programs, on {} threads, each with a new endpoint",
         threads.count.min(TIMES as usize));
+
+    if threads.count >= MANY && our_slots >= FIRST_OF_MANY as usize + MANY * EACH {
+        memory = many_at_once(threads, &mut endpoints, &mut slots, memory);
+    }
+    // For everything that follows.
+    let some = slots.take(SLOTS as usize, FOR_CHILD).unwrap();
+    thread.equip(some).unwrap();
 
     let loaded = start(thread, CHILD, memory, 1);
     wait_until_it_ends();

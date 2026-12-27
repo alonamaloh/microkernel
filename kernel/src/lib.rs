@@ -3,6 +3,7 @@
 #![no_std]
 #![allow(non_shorthand_field_patterns)] // caused by the verus! macro
 
+pub mod captable; // portable: the slots for capabilities of all threads
 pub mod context; // Arm-specific: saved registers and system-call decoding
 pub mod ipc;     // portable: threads, queues, messages, scheduling
 #[allow(dead_code)] // one field is only for proofs

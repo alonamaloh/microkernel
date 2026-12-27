@@ -9,7 +9,8 @@
 // 4 is a page of memory that we own, 5 another one, which is live, 6 is a page
 // that we can only read, 7 sends to victim.rs, 8 controls two threads that have no
 // program, 9 is three pages that we own, and
-// 10 four more. 11 is two spare endpoints. The others are empty.
+// 10 four more. 11 is two spare endpoints, and 14
+// twenty slots that no thread has. The others are empty.
 
 .macro syscall number
     mov  x7, #\number
@@ -471,6 +472,17 @@ move_pages:
     syscall 15
     expect x0, \result
 .endm
+.macro equip which, slot, result // give a thread slots
+    ldr  x0, =\which
+    mov  x1, #\slot
+    syscall 23
+    expect x0, \result
+.endm
+.macro unequip which, result
+    ldr  x0, =\which
+    syscall 24
+    expect x0, \result
+.endm
 .macro open slot, badge, result // make a spare endpoint usable
     mov  x0, #\slot
     ldr  x1, =\badge
@@ -602,7 +614,26 @@ threads:
     merge 11, 13, 6
     close 0, 6                  // the console: not ours
     close 11, 6
-    pass_to_thread 13, 1, 5, 0  // let the other thread send there
+    pass_to_thread 13, 1, 5, 3  // it does not have any slots yet
+    equip 8, 9, 6               // pages are not slots
+    equip 8, 12, 3
+    equip 14, 14, 3             // slots are not threads
+    equip 8, 14, 0              // now it has 20
+    equip 8, 14, 6
+    equip 0x100000008, 14, 6    // nobody else can have the same ones
+    split 14, 19, 12, 0
+    equip 0x100000008, 12, 6    // not even the last one
+    merge 14, 12, 0
+    pass_to_thread 13, 1, 20, 3 // this one does not exist
+    pass_to_thread 13, 1, 19, 0 // let the other thread send there
+    unequip 8, 6                // it has something
+    revoke 13, 1, 0
+    unequip 8, 0
+    equip 0x100000008, 14, 0    // so now somebody else can have them
+    equip 8, 14, 6
+    unequip 0x100000008, 0
+    equip 8, 14, 0
+    pass_to_thread 13, 1, 5, 0
     close 13, 6                 // so it is still in use
     revoke 13, 1, 0
     close 13, 0

@@ -422,17 +422,52 @@ impl Endpoints {
     }
 }
 
+/// A capability for so many slots, to give to threads.
+#[derive(Clone, Copy, Debug)]
+pub struct Slots {
+    pub slot: u64,
+    pub count: usize,
+}
+
+impl Slots {
+    /// Put `n` of them in a capability of their own, in slot `into`, for `equip`. This has
+    /// to leave some.
+    pub fn take(&mut self, n: usize, into: u64) -> Result<Slots, Error> {
+        cut(self.slot, self.count - n, into)?;
+        self.count -= n;
+        Ok(Slots { slot: into, count: n })
+    }
+
+    /// Return the ones that we have taken last.
+    pub fn put_back(&mut self, piece: Slots) -> Result<(), Error> {
+        page_call(18, self.slot, piece.slot, 0)?;
+        self.count += piece.count;
+        Ok(())
+    }
+}
+
 /// Control over another thread: an empty shell with slots and an address space. Which
 /// one: the slot of the capability, and in the upper half, which of its threads.
 #[derive(Clone, Copy)]
 pub struct Thread(u64);
 
+/// So many slots are enough for the programs that `load` starts.
 pub const SLOTS: u64 = 16;
 /// If this slot allows sending somewhere, then the kernel signals there when the
 /// thread ends, for whatever reason.
 pub const LAST_WORDS: u64 = SLOTS - 1;
 
 impl Thread {
+    /// Give it slots for capabilities. It must not have any yet.
+    pub fn equip(self, slots: Slots) -> Result<(), Error> {
+        page_call(23, self.0, slots.slot, 0)
+    }
+
+    /// Take them back. They have to be empty.
+    pub fn unequip(self) -> Result<(), Error> {
+        page_call(24, self.0, 0, 0)
+    }
+
     /// Put a capability in one of its slots.
     pub fn give(self, gift: Gift, slot: u64) -> Result<(), Error> {
         let result: u64;
@@ -595,6 +630,16 @@ impl Loaded {
         self.used += 1;
         self.rest = rest;
         Ok(piece)
+    }
+
+    /// The memory that is left over.
+    pub fn rest(&self) -> Memory {
+        self.rest
+    }
+
+    /// After others have used that, and given it back.
+    pub fn with_rest(self, rest: Memory) -> Loaded {
+        Loaded { rest, ..self }
     }
 
     pub fn pages(&self) -> usize {

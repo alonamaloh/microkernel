@@ -13,7 +13,8 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kernel::context::Context;
-use kernel::ipc::{Cap, Caps, Endpoint, Event, Kernel, Kind, Object, Tables, Thread, CORES, SLOTS};
+use kernel::ipc::{Cap, Caps, Endpoint, Event, Kernel, Kind, Object, Tables, Thread, BOOT_SLOTS, CORES};
+use kernel::captable::Segment;
 use kernel::lock::Lock;
 use kernel::space::Space;
 
@@ -126,7 +127,7 @@ const fn constant_page(address: u64) -> Option<Cap> {
 }
 /// These capabilities in the first slots, and nothing in the others.
 const fn slots<const N: usize>(list: [Option<Cap>; N]) -> Caps {
-    let mut caps = [None; SLOTS];
+    let mut caps = [None; BOOT_SLOTS];
     let mut i = 0;
     while i < N {
         caps[i] = list[i];
@@ -135,17 +136,32 @@ const fn slots<const N: usize>(list: [Option<Cap>; N]) -> Caps {
     caps
 }
 
+/// So many slots that no thread has yet.
+const fn spare_slots(first: usize, count: usize) -> Option<Cap> {
+    let object = Object::Range { of: Kind::Slots, first, count };
+    Some(Cap { object, grant: true, own: true, ..NOTHING })
+}
+/// The programs that are there at boot get the first slots. The last one, which can start
+/// others, may get many.
+const fn used_slots(total_slots: usize) -> usize {
+    (PROGRAMS - 1) * BOOT_SLOTS
+        + if cfg!(feature = "hostile") { BOOT_SLOTS } else { total_slots / 4 }
+}
+
 struct Program {
     image: image::Image,
     serial_port: bool,
     caps: Caps,
+    /// How many slots for capabilities it has.
+    slots: usize,
     priority: usize,
 }
 
 /// Every user program. Servers run ahead of their clients, so that they answer
 /// at once. The busy program gets whatever time is left.
 const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 9 };
-fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; PROGRAMS] {
+#[allow(unused_variables)]
+fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAMS] {
     let hostile = cfg!(feature = "hostile");
     [
         Program { // console server
@@ -162,6 +178,7 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
                 page(free_page!(), false),
                 kernel_log(),
             ]),
+            slots: BOOT_SLOTS,
             priority: 3,
         },
         Program { // keyboard driver
@@ -173,6 +190,7 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
                 if hostile { None } else { send(INPUT, 1) },
                 receive(NEVER),
             ]),
+            slots: BOOT_SLOTS,
             priority: 3,
         },
         Program { // square server
@@ -180,6 +198,7 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
             serial_port: false,
             // Clients say where to send the reply. That goes into slot 1.
             caps: slots([receive(TO_SQUARE)]),
+            slots: BOOT_SLOTS,
             priority: 2,
         },
         Program { // shell
@@ -191,6 +210,7 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
                 send(TO_SQUARE, 2),
                 reply(REPLY_TO_SHELL),
             ]),
+            slots: BOOT_SLOTS,
             priority: 2,
         },
         Program { // sender, or a hostile program in its place
@@ -221,7 +241,14 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
                 memory(free.start + 3 * 4096, 4, false),
                 #[cfg(feature = "hostile")]
                 spare_endpoints(USED_ENDPOINTS, 2),
+                #[cfg(feature = "hostile")]
+                None,
+                #[cfg(feature = "hostile")]
+                None,
+                #[cfg(feature = "hostile")]
+                spare_slots(used_slots(total_slots), 20),
             ]),
+            slots: BOOT_SLOTS,
             priority: 1,
         },
         Program { // busy
@@ -231,6 +258,7 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
             caps: if hostile { slots([]) } else {
                 slots([send(TO_CONSOLE, 2), send(INPUT, 2), receive(NEVER)])
             },
+            slots: BOOT_SLOTS,
             priority: 0,
         },
         #[cfg(not(feature = "hostile"))]
@@ -238,6 +266,7 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
             image: image!("producer"),
             serial_port: false,
             caps: slots([None, send(TO_CONSUMER, 1), reply(TO_PRODUCER)]),
+            slots: BOOT_SLOTS,
             priority: 1,
         },
         #[cfg(not(feature = "hostile"))]
@@ -251,6 +280,7 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
                 page(free_page!(), true),
                 page(free_page!(), true),
             ]),
+            slots: BOOT_SLOTS,
             priority: 1,
         },
         #[cfg(not(feature = "hostile"))]
@@ -263,7 +293,10 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
                 spare_threads(PROGRAMS, threads - PROGRAMS),
                 free_memory(free),
                 spare_endpoints(USED_ENDPOINTS, threads - USED_ENDPOINTS),
+                spare_slots(
+                    used_slots(total_slots), total_slots - used_slots(total_slots)),
             ]),
+            slots: total_slots / 4,
             priority: 1,
         },
         #[cfg(feature = "hostile")]
@@ -271,6 +304,7 @@ fn programs(free: Free, #[allow(unused_variables)] threads: usize) -> [Program; 
             image: image!("victim"),
             serial_port: false,
             caps: slots([receive(TO_VICTIM)]),
+            slots: BOOT_SLOTS,
             priority: 1,
         },
     ]
@@ -303,10 +337,14 @@ impl Free {
 /// can be, and as many endpoints.
 const FOR_TABLES: u64 = 64;
 
+/// On average. How many a thread really has is up to whoever starts a program there.
+const SLOTS_PER_THREAD: usize = 32;
+
 fn number_of_threads(ram: u64) -> usize {
     use core::mem::size_of;
     let each = size_of::<Thread>() + size_of::<Endpoint>() + size_of::<Option<Space>>()
-        + SLOTS * 2 * size_of::<usize>();
+        + size_of::<Segment>()
+        + SLOTS_PER_THREAD * (size_of::<Option<Cap>>() + 3 * size_of::<usize>());
     ((ram / FOR_TABLES) as usize / each).max(USED_ENDPOINTS + 2)
 }
 
@@ -319,26 +357,31 @@ extern "C" fn kmain() -> ! {
     // The tables come right behind the kernel, and are protected like the kernel itself.
     let mut free = Free { start: machine::layout().kernel_end, end: end_of_ram };
     let threads = number_of_threads(end_of_ram - device_tree::RAM);
+    let total_slots = threads * SLOTS_PER_THREAD;
     let tables = Tables {
         threads: free.table(threads, Kernel::unused),
         endpoints: free.table(threads, |_| Kernel::quiet()),
-        next: free.table(threads * SLOTS, |_| 0),
-        prev: free.table(threads * SLOTS, |_| 0),
+        cells: free.table(total_slots, |_| None),
+        holders: free.table(total_slots, |_| 0),
+        next: free.table(total_slots, |_| 0),
+        prev: free.table(total_slots, |_| 0),
+        segments: free.table(threads, |_| Segment { first: 0, count: 0 }),
     };
     let list = free.table(threads, |_| None);
     free.start = free.start.next_multiple_of(2 << 20); // so that large pages fit
-    let programs = programs(free, threads);
+    let programs = programs(free, threads, total_slots);
     let kernel_space = mmu::kernel_space(end_of_ram);
     let memory = |p: &Program| mmu::Memory { image: p.image, serial_port: p.serial_port };
     let spaces = mmu::user_spaces(&programs.each_ref().map(memory), list, free.start);
     unsafe { machine::use_kernel_tables(kernel_space.base) };
     println!("kernel: core 0 running at EL{}, on verified page tables, with {} MB of memory",
         machine::exception_level(), (end_of_ram - device_tree::RAM) >> 20);
-    println!("kernel: room for {threads} threads and as many endpoints");
+    println!("kernel: room for {threads} threads, as many endpoints, and {total_slots} capabilities");
     mmu::compare_with_hardware(&kernel_space, &spaces);
     machine::set_up_shared_interrupts();
 
     let mut k = Kernel::new(DEVICES, spaces, tables);
+    let mut next_slot = 0;
     for (t, p) in programs.into_iter().enumerate() {
         #[allow(unused_mut)]
         let mut ctx = Context::starting_at(p.image.entry());
@@ -360,6 +403,14 @@ extern "C" fn kmain() -> ! {
         if let Some(Cap { object: Object::Range { count, .. }, .. }) = p.caps[4] {
             ctx.x[3] = count as u64;
         }
+        // How many slots it can give to others, from slot 5, and how many it has.
+        if let Some(Cap { object: Object::Range { count, .. }, .. }) = p.caps[5] {
+            ctx.x[4] = count as u64;
+        }
+        ctx.x[5] = p.slots as u64;
+        let ok = k.give_slots(t, Segment { first: next_slot, count: p.slots });
+        assert!(ok, "program {t} cannot have its slots");
+        next_slot += p.slots;
         let ok = k.start(t, ctx, t, p.caps, p.priority);
         assert!(ok, "program {t} has a page that somebody else has too");
     }

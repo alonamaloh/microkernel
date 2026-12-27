@@ -5,17 +5,20 @@ use vstd::prelude::*;
 
 verus! {
 
-pub ghost struct Sizes { pub threads: int, pub endpoints: int }
+pub ghost struct Sizes { pub threads: int, pub endpoints: int, pub slots: int }
 
 /// The upper limit only makes sure that slot numbers fit in 32 bits. (The lower one is
 /// for the examples that show that our theorems are about something.)
 pub open spec fn size_ok(n: int) -> bool { 3 <= n <= 0x800_0000 }
 
+/// Every program that is there at boot gets 16 slots at least, and our examples have a few, and our examples have a few, and our examples have a few, and our examples have a few, and our examples have a few, and our examples have a few, and our examples have a few.
+pub open spec fn slots_ok(n: int) -> bool { 64 <= n <= 0x8000_0000 }
+
 /// The sizes on this machine: some that are allowed. No proof can find out which, so
 /// what we prove holds for all of them. Whoever calls `Kernel::new` provides tables of
 /// this size, which just gives the number a name.
 closed spec fn sizes() -> Sizes {
-    choose|s: Sizes| size_ok(#[trigger] s.threads) && size_ok(s.endpoints)
+    choose|s: Sizes| size_ok(#[trigger] s.threads) && size_ok(s.endpoints) && slots_ok(s.slots)
 }
 
 pub closed spec fn threads() -> int { sizes().threads }
@@ -25,17 +28,29 @@ pub closed spec fn endpoints() -> int { sizes().endpoints }
 pub broadcast proof fn lemma_threads()
     ensures size_ok(#[trigger] threads()),
 {
-    let s = Sizes { threads: 3, endpoints: 3 };
-    assert(size_ok(s.threads) && size_ok(s.endpoints));
+    let s = Sizes { threads: 3, endpoints: 3, slots: 64 };
+    assert(size_ok(s.threads) && size_ok(s.endpoints) && slots_ok(s.slots));
 }
 
 pub broadcast proof fn lemma_endpoints()
     ensures size_ok(#[trigger] endpoints()),
 {
-    let s = Sizes { threads: 3, endpoints: 3 };
-    assert(size_ok(s.threads) && size_ok(s.endpoints));
+    let s = Sizes { threads: 3, endpoints: 3, slots: 64 };
+    assert(size_ok(s.threads) && size_ok(s.endpoints) && slots_ok(s.slots));
 }
 
-pub broadcast group group_sizes { lemma_threads, lemma_endpoints }
+/// How many slots for capabilities there are, for all threads together. In the
+/// specification, every single thread has that many, but most of them are always empty:
+/// see `Segment` for which ones really exist.
+pub closed spec fn slots() -> int { sizes().slots }
+
+pub broadcast proof fn lemma_slots()
+    ensures slots_ok(#[trigger] slots()),
+{
+    let s = Sizes { threads: 3, endpoints: 3, slots: 64 };
+    assert(size_ok(s.threads) && size_ok(s.endpoints) && slots_ok(s.slots));
+}
+
+pub broadcast group group_sizes { lemma_threads, lemma_endpoints, lemma_slots }
 
 } // verus!
