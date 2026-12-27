@@ -194,6 +194,8 @@ pub open spec fn good(t: Look, ids: Items, next: u64) -> bool {
     &&& forall|p: Place| #[trigger] ids.contains_key(p) ==> ids[p].id < next && (p.len() > 0 ==> entry_ok(t, ids, p))
             && (!ids[p].is_folder ==> has_pieces(t, ids[p].id, ids[p].size))
     &&& forall|p: Place, q: Place| #[trigger] ids.contains_key(p) && #[trigger] ids.contains_key(q) && ids[p].id == ids[q].id ==> p == q
+    // Only what has no name is to be removed.
+    &&& forall|id: u64| (#[trigger] t(note_key(id))) is Some ==> is_unused(ids, id)
     // No entry that we do not know about.
     &&& forall|f: u64, n: Name| (#[trigger] t(entry_key(f, n))) is Some ==>
             exists|p: Place| #[trigger] ids.contains_key(p) && ids[p].is_folder && ids[p].id == f && ids.contains_key(p.push(n))
@@ -260,6 +262,7 @@ proof fn lemma_unnoticed(t: Look, u: Look, ids: Items, next: u64, more: u64)
         good(t, ids, next), next <= more,
         forall|f: u64, n: Name| #[trigger] u(entry_key(f, n)) == t(entry_key(f, n)),
         forall|f: u64, i: u64| !is_unused(ids, f) ==> #[trigger] u(piece_key(f, i)) == t(piece_key(f, i)),
+        forall|id: u64| (#[trigger] u(note_key(id))) is Some ==> is_unused(ids, id),
     ensures good(u, ids, more), files_of(u, ids) == files_of(t, ids),
 {
     assert forall|p: Place| #[trigger] ids.contains_key(p) implies ids[p].id < more && (p.len() > 0 ==> entry_ok(u, ids, p))
@@ -291,6 +294,7 @@ proof fn lemma_named(t: Look, u: Look, ids: Items, next: u64, more: u64, p: Plac
         u(entry_key(ids[p.drop_last()].id, p.last())) matches Some(v) && item_in(v) == Some(item),
         forall|f: u64, n: Name| !(f == ids[p.drop_last()].id && n == p.last()) ==> #[trigger] u(entry_key(f, n)) == t(entry_key(f, n)),
         forall|f: u64, i: u64| !is_unused(ids, f) ==> #[trigger] u(piece_key(f, i)) == t(piece_key(f, i)),
+        forall|id: u64| (#[trigger] u(note_key(id))) is Some ==> is_unused(ids.insert(p, item), id),
     ensures
         good(u, ids.insert(p, item), more),
         files_of(u, ids.insert(p, item)) == files_of(t, ids).insert(p,
@@ -363,6 +367,7 @@ proof fn lemma_unnamed(t: Look, u: Look, ids: Items, next: u64, p: Place)
         u(entry_key(ids[p.drop_last()].id, p.last())) is None,
         forall|f: u64, n: Name| !(f == ids[p.drop_last()].id && n == p.last()) ==> #[trigger] u(entry_key(f, n)) == t(entry_key(f, n)),
         forall|f: u64, i: u64| #[trigger] u(piece_key(f, i)) == t(piece_key(f, i)),
+        forall|id: u64| (#[trigger] u(note_key(id))) is Some ==> is_unused(ids.remove(p), id),
     ensures good(u, ids.remove(p), next), files_of(u, ids.remove(p)) == files_of(t, ids).remove(p),
 {
     let new = ids.remove(p);
@@ -515,6 +520,552 @@ proof fn lemma_survives_files(h: Seq<Disk>, from: int, one: Snap, other: Snap)
     assert forall|i: int| from <= i < h.len() implies is_safe_for(#[trigger] h[i], one.files(), other.files()) by {
         assert(survives(h[i], one.saved, other.saved));
     }
+}
+
+proof fn lemma_safe_weaker_too(h: Seq<Disk>, from: int, one: Files, other: Files)
+    requires always_safe(h, from, other, other),
+    ensures always_safe(h, from, one, other),
+{
+    assert forall|i: int| from <= i < h.len() implies is_safe_for(#[trigger] h[i], one, other) by { assert(is_safe_for(h[i], other, other)); }
+}
+
+// ---------------------------------------------------------------- 5. Code
+
+fn push_number(v: &mut Vec<u8>, n: u64)
+    ensures final(v)@ == old(v)@ + le(n),
+{
+    v.push(n as u8);
+    v.push((n >> 8) as u8);
+    v.push((n >> 16) as u8);
+    v.push((n >> 24) as u8);
+    v.push((n >> 32) as u8);
+    v.push((n >> 40) as u8);
+    v.push((n >> 48) as u8);
+    v.push((n >> 56) as u8);
+    assert(v@ =~= old(v)@ + le(n));
+}
+
+fn prefix_of(kind: u8, id: u64) -> (v: Vec<u8>)
+    ensures v@ == seq![kind] + le(id),
+{
+    let mut v = Vec::with_capacity(32);
+    v.push(kind);
+    push_number(&mut v, id);
+    assert(v@ =~= seq![kind] + le(id));
+    v
+}
+
+fn push_all(v: &mut Vec<u8>, s: &[u8])
+    ensures final(v)@ == old(v)@ + s@,
+{
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant i <= s@.len(), v@ == old(v)@ + s@.take(i as int),
+        decreases s@.len() - i,
+    {
+        v.push(s[i]);
+        i += 1;
+        assert(v@ =~= old(v)@ + s@.take(i as int));
+    }
+    assert(s@.take(i as int) =~= s@);
+    assert(v@ =~= old(v)@ + s@);
+}
+
+fn entry_key_of(folder: u64, name: &[u8]) -> (v: Vec<u8>)
+    ensures v@ == entry_key(folder, name@),
+{
+    reveal(entry_key);
+    let mut v = prefix_of(1, folder);
+    push_all(&mut v, name);
+    v
+}
+
+fn piece_key_of(id: u64, i: u64) -> (v: Vec<u8>)
+    ensures v@ == piece_key(id, i), v@.len() <= LONGEST_KEY,
+{
+    reveal(piece_key);
+    let mut v = prefix_of(2, id);
+    push_number(&mut v, i);
+    v
+}
+
+fn note_key_of(id: u64) -> (v: Vec<u8>)
+    ensures v@ == note_key(id), v@.len() <= LONGEST_KEY,
+{
+    reveal(note_key);
+    prefix_of(3, id)
+}
+
+fn item_bytes(item: Item) -> (v: Vec<u8>)
+    ensures item_in(v@) == Some(item), v@.len() == 17,
+{
+    let mut v = Vec::with_capacity(17);
+    push_number(&mut v, item.id);
+    push_number(&mut v, item.size);
+    v.push(if item.is_folder { 1 } else { 0 });
+    proof {
+        lemma_le(item.id, 0);
+        lemma_le(item.size, 0);
+        assert forall|i: int| 0 <= i < 8 implies v@[i] == le(item.id)[i] && v@[8 + i] == le(item.size)[i] by {}
+        assert(word(v@, 0) == word(le(item.id), 0));
+        assert(word(v@, 8) == word(le(item.size), 0));
+    }
+    v
+}
+
+fn read_item(v: &Vec<u8>) -> (r: Option<Item>)
+    ensures r == item_in(v@),
+{
+    if v.len() != 17 { return None; }
+    Some(Item { is_folder: v[16] == 1, id: read_word(v, 0), size: read_word(v, 8) })
+}
+
+/// Does this key begin like that?
+fn begins_with(k: &Vec<u8>, p: &Vec<u8>) -> (r: bool)
+    ensures r == starts_with(k@, p@),
+{
+    if k.len() < p.len() { return false; }
+    let mut i: usize = 0;
+    while i < p.len()
+        invariant i <= p@.len() <= k@.len(), forall|j: int| 0 <= j < i ==> k@[j] == p@[j],
+        decreases p@.len() - i,
+    {
+        if k[i] != p[i] {
+            assert(k@.take(p@.len() as int)[i as int] != p@[i as int]);
+            return false;
+        }
+        i += 1;
+    }
+    assert(k@.take(p@.len() as int) =~= p@);
+    true
+}
+
+/// Something to change in the table: `None` removes the entry.
+pub struct Change {
+    pub key: Vec<u8>,
+    pub value: Option<Vec<u8>>,
+}
+
+pub open spec fn puts(t: Look, cs: Seq<Change>) -> Look
+    decreases cs.len(),
+{
+    if cs.len() == 0 { t } else { put(puts(t, cs.drop_last()), cs.last().key@, wanted(&cs.last().value)) }
+}
+
+pub open spec fn are_small(cs: Seq<Change>) -> bool {
+    forall|i: int| 0 <= i < cs.len() ==> (#[trigger] cs[i]).key@.len() <= LONGEST_KEY
+        && (cs[i].value matches Some(v) ==> v@.len() <= LONGEST_VALUE)
+}
+
+pub open spec fn table_look<D: Device>(t: Table<D>) -> Look { look_of(t.tree@, t.height) }
+
+/// Make all of these changes, or none if there is not enough room.
+fn apply<D: Device>(table: &mut Table<D>, cs: &Vec<Change>) -> (r: Result<(), Problem>)
+    requires old(table).ok(), !old(table).store.failed, are_small(cs@),
+    ensures
+        final(table).ok(), is_later(final(table).store, old(table).store), final(table).saved == old(table).saved,
+        r is Ok ==> !final(table).store.failed && table_look(*final(table)) == puts(table_look(*old(table)), cs@),
+        r matches Err(p) ==> error_ok(p, final(table).store) && (p == Problem::Full ==> final(table).same(*old(table))),
+{
+    let n = table.store.log.len();
+    let (top, height) = (table.top, table.height);
+    let ghost t0 = *table;
+    let mut i: usize = 0;
+    proof {
+        lemma_same_store(table.store);
+        assert(cs@.take(0) =~= seq![]);
+    }
+    while i < cs.len()
+        invariant
+            i <= cs@.len(), are_small(cs@), table.ok(), !table.store.failed, is_later(table.store, t0.store), t0.ok(), !t0.store.failed,
+            table.saved == t0.saved, n == t0.store.log@.len(), top == t0.top, height == t0.height, t0 == *old(table),
+            table_look(*table) == puts(table_look(t0), cs@.take(i as int)),
+        decreases cs@.len() - i,
+    {
+        let ghost t1 = *table;
+        let c = &cs[i];
+        assert(cs@[i as int] == c);
+        let r = table.set(&c.key, &c.value);
+        proof { lemma_later(table.store, t1.store, t0.store); }
+        match r {
+            Ok(()) => {}
+            Err(Problem::Full) => {
+                table.undo(n, top, height, Ghost(t0));
+                return Err(Problem::Full);
+            }
+            Err(p) => return Err(p),
+        }
+        i += 1;
+        proof {
+            let part = cs@.take(i as int);
+            assert(part.drop_last() =~= cs@.take(i - 1));
+            assert(part.last() == c);
+            assert forall|k: Key| #[trigger] table_look(*table)(k) == puts(table_look(t0), part)(k) by {
+                assert(table.at(k) == if k == c.key@ { wanted(&c.value) } else { t1.at(k) });
+                assert(t1.at(k) == table_look(t1)(k));
+            }
+            assert(table_look(*table) =~= puts(table_look(t0), part));
+        }
+    }
+    assert(cs@.take(i as int) =~= cs@);
+    Ok(())
+}
+
+/// A file that somebody is still writing. Only we know its number.
+pub struct NewFile {
+    pub id: u64,
+    pub size: u64,
+    pub data: Ghost<Seq<u8>>,
+}
+
+pub struct Volume<D: Device> {
+    pub table: Table<D>,
+    /// The number for the next folder or file.
+    pub next: u64,
+    pub ids: Ghost<Items>,
+    /// The same, after the last commit.
+    pub saved_ids: Ghost<Items>,
+}
+
+/// Commit when so much has changed: only this makes old blocks free.
+const MANY: usize = 1000;
+
+/// We need so many free blocks to be able to remove something: an eighth of a small disk.
+const RESERVE: u64 = 300;
+
+impl<D: Device> Volume<D> {
+    pub open spec fn failed(self) -> bool { self.table.store.failed }
+
+    pub open spec fn look(self) -> Look { table_look(self.table) }
+
+    pub open spec fn history(self) -> Seq<Disk> { self.table.store.disk.history() }
+
+    /// All files that there are.
+    pub open spec fn files(self) -> Files { files_of(self.look(), self.ids@) }
+
+    pub open spec fn snap(self) -> Snap {
+        Snap { saved: self.table.store.saved@, blocks: self.table.saved@, ids: self.saved_ids@ }
+    }
+
+    pub open spec fn ok(self) -> bool {
+        &&& self.table.ok()
+        &&& !self.failed() ==> good(self.look(), self.ids@, self.next) && self.snap().ok() && self.snap().files() == self.files()
+    }
+
+    pub open spec fn has_new(self, n: NewFile) -> bool {
+        &&& n.id < self.next && is_unused(self.ids@, n.id)
+        &&& has_pieces(self.look(), n.id, n.size) && contents(self.look(), n.id, n.size) == n.data@
+    }
+
+    /// All other new files are still as they were.
+    pub open spec fn keeps(self, old: Volume<D>, id: u64) -> bool {
+        !self.failed() ==> forall|n: NewFile| #[trigger] old.has_new(n) && n.id != id ==> self.has_new(n)
+    }
+
+    /// From the old files to `new`, all at once, also if the power fails.
+    pub open spec fn becomes(self, old: Volume<D>, new: Files) -> bool {
+        &&& self.ok() && goes_on(self.history(), old.history())
+        &&& old.failed() ==> self.failed()
+        &&& !old.failed() ==> always_safe(self.history(), old.history().len() as int, old.files(), new)
+        &&& !self.failed() ==> self.files() == new
+    }
+
+    /// Nobody notices anything.
+    pub open spec fn quiet(self, old: Volume<D>) -> bool { self.becomes(old, old.files()) }
+
+    pub open spec fn same(self, old: Volume<D>) -> bool {
+        self.quiet(old) && (!self.failed() ==> self.look() == old.look() && self.ids == old.ids && self.next == old.next)
+    }
+
+    fn get(&mut self, key: &Vec<u8>) -> (r: Result<Option<Vec<u8>>, Problem>)
+        requires old(self).ok(),
+        ensures
+            final(self).same(*old(self)),
+            r matches Ok(x) ==> !final(self).failed() && wanted(&x) == old(self).look()(key@),
+            r matches Err(p) ==> p != Problem::Format && (final(self).failed() <==> p == Problem::Disk),
+    {
+        let r = self.table.get(key);
+        proof {
+            lemma_later_is_quiet(*self, *old(self));
+            assert(old(self).table.at(key@) == old(self).look()(key@));
+        }
+        r
+    }
+
+    fn first(&mut self, key: &Vec<u8>) -> (r: Result<Option<Entry>, Problem>)
+        requires old(self).ok(),
+        ensures
+            final(self).same(*old(self)),
+            r matches Err(p) ==> p != Problem::Format && (final(self).failed() <==> p == Problem::Disk),
+            r matches Ok(x) ==> !final(self).failed() && match x {
+                Some(x) => !less(x.key@, key@) && old(self).look()(x.key@) == Some(x.value@)
+                    && forall|k: Key| !less(k, key@) && less(k, x.key@) ==> (#[trigger] old(self).look()(k)) is None,
+                None => forall|k: Key| !less(k, key@) ==> (#[trigger] old(self).look()(k)) is None,
+            },
+    {
+        let r = self.table.first(key);
+        proof {
+            lemma_later_is_quiet(*self, *old(self));
+            assert(forall|k: Key| old(self).table.at(k) == #[trigger] old(self).look()(k));
+        }
+        r
+    }
+
+    /// Make these changes, and make them valid.
+    fn change(&mut self, cs: &Vec<Change>, next: u64, ids: Ghost<Items>) -> (r: Result<(), Problem>)
+        requires
+            old(self).ok(), are_small(cs@), !old(self).failed(),
+            good(puts(old(self).look(), cs@), ids@, next),
+        ensures
+            r matches Err(p) ==> p != Problem::Format && (final(self).failed() <==> p == Problem::Disk),
+            r == Err::<(), _>(Problem::Full) ==> final(self).same(*old(self)),
+            final(self).ok(), goes_on(final(self).history(), old(self).history()),
+            always_safe(final(self).history(), old(self).history().len() as int, old(self).files(), files_of(puts(old(self).look(), cs@), ids@)),
+            r is Ok ==> !final(self).failed() && final(self).look() == puts(old(self).look(), cs@)
+                && final(self).ids == ids && final(self).next == next,
+    {
+        let ghost (v0, new) = (*self, files_of(puts(self.look(), cs@), ids@));
+        let ghost s0 = v0.snap();
+        let r = apply(&mut self.table, cs);
+        proof {
+            lemma_survives_files(self.history(), v0.history().len() as int, s0, s0);
+            lemma_safe_weaker(self.history(), v0.history().len() as int, v0.files(), new);
+        }
+        if let Err(p) = r {
+            proof { if !self.failed() { assert(self.look() =~= v0.look()); } }
+            return Err(p);
+        }
+        let ghost v1 = *self;
+        let r = self.table.commit(next);
+        self.next = next;
+        self.ids = ids;
+        proof {
+            let s1 = Snap { saved: v1.table.next_saved(next), blocks: v1.table.tree@, ids: ids@ };
+            assert(s1.look() =~= v1.look());
+            assert(s1.ok());
+            lemma_survives_files(self.history(), v1.history().len() as int, s0, s1);
+            lemma_safe_joined(self.history(), v1.history(), v0.history(), v0.files(), new);
+            assert(self.look() =~= v1.look());
+        }
+        if r.is_ok() { self.saved_ids = ids; }
+        r
+    }
+
+    /// One change that nobody with a name notices. It need not be safe at once.
+    fn step(&mut self, key: Vec<u8>, value: Option<Vec<u8>>, next: u64) -> (r: Result<(), Problem>)
+        requires
+            old(self).ok(), key@.len() <= LONGEST_KEY, value matches Some(v) ==> v@.len() <= LONGEST_VALUE, !old(self).failed(),
+            good(put(old(self).look(), key@, wanted(&value)), old(self).ids@, next),
+            files_of(put(old(self).look(), key@, wanted(&value)), old(self).ids@) == old(self).files(),
+        ensures
+            final(self).quiet(*old(self)),
+            r matches Err(p) ==> p != Problem::Format && (final(self).failed() <==> p == Problem::Disk),
+            r == Err::<(), _>(Problem::Full) ==> final(self).same(*old(self)),
+            r is Ok ==> !final(self).failed() && final(self).look() == put(old(self).look(), key@, wanted(&value))
+                && final(self).ids == old(self).ids && final(self).next == next,
+    {
+        let mut cs = Vec::new();
+        cs.push(Change { key, value });
+        let ghost v0 = *self;
+        proof {
+            reveal_with_fuel(puts, 2);
+            assert(cs@.drop_last() =~= seq![]);
+            assert(puts(v0.look(), cs@) == put(v0.look(), key@, wanted(&value)));
+        }
+        if self.table.store.log.len() >= MANY { return self.change(&cs, next, self.ids); }
+        let r = apply(&mut self.table, &cs);
+        proof {
+            let s0 = v0.snap();
+            lemma_survives_files(self.history(), v0.history().len() as int, s0, s0);
+            if r is Err && !self.failed() { assert(self.look() =~= v0.look()); }
+        }
+        if r.is_ok() { self.next = next; }
+        r
+    }
+
+    // -------------------------------------------------------------- Finding
+
+    /// What has this name in this folder?
+    fn child(&mut self, folder: Item, name: &[u8], p: Ghost<Place>) -> (r: Result<Option<Item>, Problem>)
+        requires old(self).ok(), !old(self).failed() ==> item_at(old(self).ids@, p@) == Some(folder),
+        ensures
+            final(self).same(*old(self)),
+            r matches Ok(x) ==> !final(self).failed() && x == item_at(old(self).ids@, p@.push(name@)),
+            r matches Err(p) ==> p != Problem::Format && (final(self).failed() <==> p == Problem::Disk),
+    {
+        proof { if !self.failed() { lemma_child(self.look(), self.ids@, self.next, p@, name@); } }
+        let r = if folder.is_folder && name.len() > 0 && name.len() <= LONGEST_NAME {
+            let key = entry_key_of(folder.id, name);
+            self.get(&key)?
+        } else {
+            let nothing: Vec<u8> = Vec::new();
+            self.get(&nothing)?;
+            None
+        };
+        match r {
+            Some(v) => Ok(read_item(&v)),
+            None => Ok(None),
+        }
+    }
+
+    /// What is at this place?
+    pub fn find(&mut self, path: &[u8]) -> (r: Result<Option<Item>, Problem>)
+        requires old(self).ok(),
+        ensures
+            final(self).same(*old(self)),
+            r matches Ok(x) ==> !final(self).failed() && x == item_at(old(self).ids@, names_of(path@)),
+            r matches Err(p) ==> p != Problem::Format && (final(self).failed() <==> p == Problem::Disk),
+    {
+        let ghost (v0, s) = (*self, path@);
+        let nothing: Vec<u8> = Vec::new();
+        self.get(&nothing)?;
+        let mut now = Some(Item { is_folder: true, id: 0, size: 0 });
+        let (mut start, mut i) = (0usize, 0usize);
+        assert(s.take(0) =~= seq![]);
+        assert(s.subrange(0, 0) =~= seq![]);
+        while i < path.len()
+            invariant
+                start <= i <= s.len(), s == path@, v0.ok(), !v0.failed(), !self.failed(), self.same(v0), v0 == *old(self),
+                last_name(s.take(i as int)) == s.subrange(start as int, i as int),
+                now == item_at(v0.ids@, names_before(s.take(i as int))),
+            decreases s.len() - i,
+        {
+            let ghost (a, b) = (s.take(i as int), s.take(i + 1));
+            assert(b.drop_last() =~= a && b.last() == s[i as int]);
+            if path[i] == SLASH {
+                now = self.go_down(now, path, start, i, Ghost(v0))?;
+                start = i + 1;
+                assert(s.subrange(i + 1, i + 1) =~= seq![]);
+            } else {
+                assert(s.subrange(start as int, i + 1) =~= s.subrange(start as int, i as int).push(s[i as int]));
+            }
+            i += 1;
+        }
+        assert(s.take(i as int) =~= s);
+        self.go_down(now, path, start, i, Ghost(v0))
+    }
+
+    /// Go on to the name at `start..i`, if there is one.
+    fn go_down(&mut self, now: Option<Item>, path: &[u8], start: usize, i: usize, v0: Ghost<Volume<D>>) -> (r: Result<Option<Item>, Problem>)
+        requires
+            old(self).same(v0@), v0@.ok(), !v0@.failed(), !old(self).failed(), start <= i <= path@.len(),
+            last_name(path@.take(i as int)) == path@.subrange(start as int, i as int),
+            now == item_at(v0@.ids@, names_before(path@.take(i as int))),
+        ensures
+            final(self).same(v0@),
+            r matches Ok(x) ==> !final(self).failed() && x == item_at(v0@.ids@, names_of(path@.take(i as int))),
+            r matches Err(p) ==> p != Problem::Format && (final(self).failed() <==> p == Problem::Disk),
+    {
+        if start == i { return Ok(now); }
+        let ghost (p, n, v1) = (names_before(path@.take(i as int)), path@.subrange(start as int, i as int), *self);
+        match now {
+            Some(folder) => {
+                let r = self.child(folder, vstd::slice::slice_subrange(path, start, i), Ghost(p));
+                proof { lemma_same_joined(*self, v1, v0@); }
+                r
+            }
+            None => {
+                proof { lemma_child(v1.look(), v1.ids@, v1.next, p, n); }
+                Ok(None)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- Reading
+
+    /// Some bytes of a file.
+    pub fn read(&mut self, file: Item, from: u64, count: usize, p: Ghost<Place>) -> (r: Result<Vec<u8>, Problem>)
+        requires old(self).ok(), !old(self).failed() ==> item_at(old(self).ids@, p@) == Some(file) && !file.is_folder,
+        ensures
+            final(self).same(*old(self)),
+            r matches Ok(v) ==> !final(self).failed()
+                && v@ == part_of(contents(old(self).look(), file.id, file.size), from as nat, count as nat),
+            r matches Err(p) ==> p != Problem::Format && (final(self).failed() <==> p == Problem::Disk),
+    {
+        let nothing: Vec<u8> = Vec::new();
+        self.get(&nothing)?;
+        let ghost (v0, data) = (*old(self), contents(old(self).look(), file.id, file.size));
+        let start = if from < file.size { from } else { file.size };
+        let end = if file.size - start < count as u64 { file.size } else { start + count as u64 };
+        let mut out: Vec<u8> = Vec::with_capacity((end - start) as usize);
+        let mut at = start;
+        assert(out@ =~= data.subrange(start as int, start as int));
+        while at < end
+            invariant
+                start <= at <= end <= file.size, self.same(v0), !self.failed(), v0.ok(), !v0.failed(), v0 == *old(self),
+                item_at(v0.ids@, p@) == Some(file), !file.is_folder, data == contents(v0.look(), file.id, file.size),
+                out@ == data.subrange(start as int, at as int), data.len() == file.size,
+            decreases end - at,
+        {
+            let (i, skip) = (at / 1024, (at % 1024) as usize);
+            let ghost v1 = *self;
+            let key = piece_key_of(file.id, i);
+            let r = self.get(&key);
+            proof { lemma_same_joined(*self, v1, v0); }
+            let Some(piece) = r? else {
+                proof {
+                    assert(v0.ids@.contains_key(p@));
+                    assert(1024 * i < file.size);
+                    assert(v0.look()(piece_key(file.id, i)) is Some);
+                    assert(false);
+                }
+                return Err(Problem::Full);
+            };
+            proof {
+                assert(v0.ids@.contains_key(p@));
+                assert(1024 * i < file.size);
+                assert(v0.look()(piece_key(file.id, i)) == Some(piece@));
+                assert(piece@.len() == piece_len(file.size as int, i as int));
+            }
+            let stop = if ((piece.len() - skip) as u64) < end - at { piece.len() } else { skip + (end - at) as usize };
+            let mut j = skip;
+            let ghost first = at;
+            while j < stop
+                invariant
+                    skip <= j <= stop <= piece@.len(), piece@.len() <= 1024, at == first + (j - skip), first % 1024 == skip, first / 1024 == i,
+                    start <= first, at <= end <= file.size, first + (stop - skip) <= end,
+                    data == contents(v0.look(), file.id, file.size), v0.look()(piece_key(file.id, i)) == Some(piece@),
+                    out@ == data.subrange(start as int, at as int), data.len() == file.size,
+                decreases stop - j,
+            {
+                proof {
+                    assert(at as int / 1024 == i && at as int % 1024 == j);
+                    assert(data[at as int] == piece@[j as int]);
+                }
+                out.push(piece[j]);
+                at += 1;
+                j += 1;
+                assert(out@ =~= data.subrange(start as int, at as int));
+            }
+        }
+        Ok(out)
+    }
+}
+
+proof fn lemma_same_store<D: Device>(s: Store<D>)
+    ensures is_later(s, s),
+{
+    assert(s.log@.take(s.log@.len() as int) =~= s.log@);
+    assert(s.disk.history().take(s.disk.history().len() as int) =~= s.disk.history());
+}
+
+/// Reading changes nothing.
+proof fn lemma_later_is_quiet<D: Device>(new: Volume<D>, old: Volume<D>)
+    requires
+        old.ok(), new.table.ok(), is_later(new.table.store, old.table.store), new.table.saved == old.table.saved,
+        new.ids == old.ids, new.next == old.next, new.saved_ids == old.saved_ids,
+        !new.failed() ==> new.table.same(old.table),
+    ensures new.same(old),
+{
+    if !old.failed() { lemma_survives_files(new.history(), old.history().len() as int, old.snap(), old.snap()); }
+    if !new.failed() { assert(new.look() =~= old.look()); }
+}
+
+proof fn lemma_same_joined<D: Device>(c: Volume<D>, b: Volume<D>, a: Volume<D>)
+    requires c.same(b), b.same(a), !b.failed(),
+    ensures c.same(a),
+{
+    lemma_safe_joined(c.history(), b.history(), a.history(), a.files(), a.files());
 }
 
 } // verus!

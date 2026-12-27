@@ -338,6 +338,9 @@ pub struct Store<D: Device> {
     pub log: Vec<Event>,
     /// We look for free blocks from here on.
     pub hint: u64,
+    /// About how many are free. The proofs do not rely on this: it only tells us when to refuse
+    /// new files, so that there is always enough room to remove some.
+    pub free: u64,
     pub failed: bool,
     /// What is there after a power failure.
     pub saved: Ghost<Saved>,
@@ -534,7 +537,7 @@ pub fn find_root<D: Device>(disk: &mut D) -> (r: Result<(Root, u64), Problem>)
         r matches Err(p) ==> p != Problem::Full && (p == Problem::Format ==> !is_clear(old(disk).history().last().now)),
         r matches Ok((root, place)) ==> {
             let d = final(disk).history().last();
-            &&& d == old(disk).history().last().flush() && d.now.len() >= 2 && place < 2
+            &&& final(disk).history() == old(disk).history().push(d) && d == old(disk).history().last().flush() && d.now.len() >= 2 && place < 2
             &&& current(d.now) == Some(place as int) && root_in(d.now[place as int]) == Some(root)
             &&& root_in(d.now[1 - place]) matches Some(other) ==> other.number < root.number
         },
@@ -680,8 +683,16 @@ impl<D: Device> Store<D> {
             s.ok(), !s.failed, s.root == root, s.live() == blocks@, s.log@.len() == 0, s.saved@ == (Saved { root, blocks: blocks@ }),
             s.disk == disk, survives(s.now(), s.saved@, s.saved@),
     {
+        let (mut free, mut i) = (0u64, 0u64);
+        while i < used.size
+            invariant i <= used.size, used.ok(), free <= i,
+            decreases used.size - i,
+        {
+            if !used.get(i) { free += 1; }
+            i += 1;
+        }
         let s = Store {
-            disk, root, place, used, log: Vec::new(), hint: 2, failed: false,
+            disk, root, place, used, log: Vec::new(), hint: 2, free, failed: false,
             saved: Ghost(Saved { root, blocks: blocks@ }),
         };
         proof {
@@ -801,6 +812,7 @@ impl<D: Device> Store<D> {
         proof { lemma_push(self.saved@.blocks.dom(), self.log@, e); }
         self.log.push(e);
         self.used.set(b, true);
+        self.free = self.free.wrapping_sub(1);
         self.hint = b + 1;
         proof {
             assert(self.log@.take(old(self).log@.len() as int) =~= old(self).log@);
@@ -864,6 +876,7 @@ impl<D: Device> Store<D> {
                     assert(last.used.has(e.block as int));
                 }
                 self.used.set(e.block, false);
+                self.free = self.free.wrapping_add(1);
                 if e.block < self.hint { self.hint = e.block; }
             }
         }
@@ -989,6 +1002,7 @@ impl<D: Device> Store<D> {
             if !e.is_new {
                 assert(is_released(log, e.block as int));
                 self.used.set(e.block, false);
+                self.free = self.free.wrapping_add(1);
                 if e.block < self.hint { self.hint = e.block; }
             }
             proof {

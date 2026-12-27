@@ -948,7 +948,7 @@ fn load<D: Device>(store: &mut Store<D>, p: Ptr, e: Ghost<Seq<Pair>>) -> (r: Res
     ensures
         final(store).ok(), is_later(*final(store), *old(store)), final(store).live() == old(store).live(),
         r matches Ok(v) ==> !final(store).failed && pairs(v@) == e@ && final(store).log == old(store).log,
-        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Err(p) ==> p == Problem::Disk && final(store).failed,
 {
     let mut block = [0u8; BLOCK];
     store.read(p.block, &mut block)?;
@@ -1920,7 +1920,7 @@ fn first_from<D: Device>(store: &mut Store<D>, ptr: Ptr, h: u64, key: &Vec<u8>, 
         is_on(old(store).live(), t@, h as nat),
     ensures
         final(store).ok(), is_later(*final(store), *old(store)), final(store).live() == old(store).live(),
-        r matches Err(p) ==> error_ok(p, *final(store)),
+        r matches Err(p) ==> p == Problem::Disk && final(store).failed,
         r matches Ok(x) ==> !final(store).failed && final(store).log == old(store).log
             && is_first(pair_of(x), t@.entries, t@.kids, h as nat, key@),
     decreases h,
@@ -2022,7 +2022,7 @@ impl<D: Device> Table<D> {
         requires old(self).ok(),
         ensures
             final(self).ok(), is_later(final(self).store, old(self).store), final(self).saved == old(self).saved,
-            r matches Err(p) ==> error_ok(p, final(self).store),
+            r matches Err(p) ==> p == Problem::Disk && final(self).store.failed,
             r matches Ok(x) ==> !old(self).store.failed && !final(self).store.failed && final(self).same(*old(self)) && match x {
                 Some(x) => !less(x.key@, key@) && old(self).at(x.key@) == Some(x.value@)
                     && forall|k: Key| !less(k, key@) && less(k, x.key@) ==> #[trigger] old(self).at(k) is None,
@@ -2040,7 +2040,7 @@ impl<D: Device> Table<D> {
         requires old(self).ok(),
         ensures
             final(self).ok(), is_later(final(self).store, old(self).store), final(self).saved == old(self).saved,
-            r matches Err(p) ==> error_ok(p, final(self).store),
+            r matches Err(p) ==> p == Problem::Disk && final(self).store.failed,
             r matches Ok(x) ==> !old(self).store.failed && !final(self).store.failed && final(self).same(*old(self))
                 && wanted(&x) == old(self).at(key@),
     {
@@ -2452,7 +2452,10 @@ impl<D: Device> Table<D> {
             r matches Ok(t) ==> {
                 &&& t.ok() && !t.store.failed && t.saved == t.tree && t.store.log@.len() == 0
                 &&& forall|x: int| #[trigger] t.store.live().contains_key(x) <==> t.owns(x)
-                &&& t.store.now().now == disk.history().last().now
+                &&& t.store.now().now == disk.history().last().now && is_clear(t.store.now().now)
+                &&& t.height == t.store.root.height && t.store.saved@.root == t.store.root
+                &&& t.store.disk.history() == disk.history().push(disk.history().last().flush())
+                &&& survives(t.store.now(), t.store.saved@, t.store.saved@)
                 &&& want@ matches Some((s, w)) ==> t.tree@ == w && t.store.root == s.root
             },
     {
@@ -2499,6 +2502,7 @@ impl<D: Device> Table<D> {
         ensures
             r matches Ok(t) ==> {
                 &&& t.ok() && !t.store.failed && t.store.log@.len() == 0 && t.store.root.next == next && t.saved == t.tree
+                &&& t.height == t.store.root.height && t.store.saved@.root == t.store.root
                 &&& forall|x: int| #[trigger] t.store.live().contains_key(x) <==> t.owns(x)
                 &&& forall|k: Key| #[trigger] t.at(k) is None
             },
