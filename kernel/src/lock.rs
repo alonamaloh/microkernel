@@ -272,7 +272,10 @@ impl Lock {
             },
     {
         let r = k.handle(machine, core, ctx, event);
-        if let Some(next) = &r { machine.update_mmu(next.mmu); }
+        if let Some(next) = &r {
+            if let Some((space, root)) = next.tables { machine.load_tables(space, root); }
+            machine.update_mmu(next.mmu);
+        }
         proof {
             if r is Some {
                 lemma_reachable_step(self.boot(), old(k)@, core as int, old(ctx)@, event,

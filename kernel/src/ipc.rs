@@ -196,6 +196,10 @@ pub trait Machine {
 
     /// Make all cores' MMUs notice how the page tables have changed.
     fn update_mmu(&self, change: MmuChange);
+
+    /// From now on, this address space has its page tables at `root`, or has none. If a
+    /// device uses it, make the IOMMU notice.
+    fn load_tables(&self, space: usize, root: Option<u64>);
 }
 
 /// Why a core entered the kernel.
@@ -213,7 +217,59 @@ pub enum Event {
 pub enum MmuChange {
     Nothing,
     Added { code: bool },  // pages were only added, perhaps with instructions
-    Removed,  // MMUs may remember pages that are gone, so they must forget them
+    /// Address spaces with these numbers may have lost pages, or their page tables, and no
+    /// others. MMUs may remember those, so they must forget them.
+    Removed(Lost),
+}
+
+/// Address spaces from number `from` up to but not including `to`.
+#[derive(Clone, Copy)]
+pub struct Lost { pub from: usize, pub to: usize }
+
+impl Lost {
+    pub open spec fn has(self, r: int) -> bool { self.from <= r < self.to }
+
+    /// Have all the others kept what they had?
+    pub open spec fn covers(
+        self, a: Map<int, IMap<int, Mapping>>, b: Map<int, IMap<int, Mapping>>) -> bool {
+        &&& a.dom() =~= b.dom()
+        &&& forall|r: int| !self.has(r) ==> #[trigger] b[r] == a[r]
+    }
+
+    fn nothing() -> (l: Lost)
+        ensures forall|r: int| !l.has(r),
+    {
+        Lost { from: 0, to: 0 }
+    }
+
+    fn one(x: usize) -> (l: Lost)
+        requires x < usize::MAX,
+        ensures forall|r: int| l.has(r) <==> r == x,
+    {
+        Lost { from: x, to: x + 1 }
+    }
+
+    /// The same, and this one, and perhaps some that lie between.
+    fn and(self, x: usize) -> (l: Lost)
+        requires x < usize::MAX,
+        ensures l.has(x as int), forall|r: int| self.has(r) ==> l.has(r),
+    {
+        if self.from >= self.to { return Self::one(x); }
+        Lost {
+            from: if x < self.from { x } else { self.from },
+            to: if x >= self.to { x + 1 } else { self.to },
+        }
+    }
+
+    fn change(self) -> (m: MmuChange)
+        ensures match m {
+            MmuChange::Nothing => forall|r: int| !self.has(r),
+            MmuChange::Removed(lost) => lost == self,
+            _ => false,
+        },
+    {
+        if self.from >= self.to { MmuChange::Nothing } else { MmuChange::Removed(self) }
+    }
 }
 
 /// Did thread `t`, which is running, get told to stop?
@@ -234,12 +290,24 @@ pub open spec fn halt_spec(s: Abs, core: int) -> Option<usize> {
     }
 }
 
+/// If the current thread's system call can change where an address space has its page
+/// tables: which one.
+pub open spec fn moved_spec(s: Abs, core: int) -> Option<usize> {
+    let a = s.current[core].unwrap() as int;
+    match request(s.regs[a]) {
+        Request::Furnish { thread, .. } | Request::Strip { thread, .. } =>
+            whom(s, a, Some(thread)),
+        _ => None,
+    }
+}
+
 /// What an event asks for, besides changing the kernel's state. See `Next`.
 struct Effects {
     stopped: Option<usize>,
     rearm: Option<usize>,
     mmu: MmuChange,
     halt: Option<usize>,
+    moved: Option<usize>,
     luck: Ghost<Luck>,
 }
 
@@ -253,6 +321,9 @@ pub struct Next {
     pub stopped: Option<usize>,    // a thread that was stopped for a fault
     pub rearm: Option<usize>,      // allow this endpoint's device to interrupt again
     pub mmu: MmuChange,            // what all cores' MMUs have to notice
+    /// This address space got other page tables, or lost them: where they are now. If a
+    /// device uses it, then the IOMMU has to know.
+    pub tables: Option<(usize, Option<u64>)>,
     pub luck: Ghost<Luck>,         // proof-only: see `Luck`
     pub finished: bool,            // nothing runs, and no device can change that
 }
@@ -1783,6 +1854,66 @@ proof fn lemma_halt_in_call(s: Abs, core: int, luck: Luck, t: int)
     }
 }
 
+/// Does `tables` say which address space got other page tables, and where they are?
+#[verifier::opaque]
+pub open spec fn tables_said(
+    before: Abs, after: Abs, tables: Option<(usize, Option<u64>)>) -> bool {
+    forall|x: int| 0 <= x < threads() && #[trigger] after.homes[x] != before.homes[x] ==>
+        tables is Some && is_home_of(tables.unwrap(), x, after.homes[x])
+}
+
+/// Address space `x`, and where it has its page tables.
+pub open spec fn is_home_of(said: (usize, Option<u64>), x: int, home: Option<Home>) -> bool {
+    said.0 == x && match home {
+        Some(h) => said.1 is Some && said.1.unwrap() == h.frame,
+        None => said.1 is None,
+    }
+}
+
+proof fn lemma_moved_in_call(s: Abs, core: int, luck: Luck, x: int)
+    requires
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= x < threads(),
+        syscall_spec(s, core, luck).homes[x] != s.homes[x],
+    ensures moved_spec(s, core) == Some(x as usize),
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]));
+    if let Request::Revoke { slot, force } = request(s.regs[a]) {
+        if let Some(c) = cap_at(s.caps[a], slot) {
+            assert(s.caps[a][slot as int] == Some(c));
+            lemma_lose_all(s, c.object, some_copies(s, c.object, luck.order));
+        }
+    }
+}
+
+proof fn lemma_tables_said(
+    s: Abs, core: int, regs: Regs, event: Event, luck: Luck,
+    tables: Option<(usize, Option<u64>)>)
+    requires
+        s.inv(), 0 <= core < cores(), event_ok(s, core, regs, event),
+        ({
+            let after = handle_spec(s, core, regs, event, luck);
+            let moved = if is_call(s, core, event) {
+                moved_spec(user_ran(s, core, regs), core)
+            } else { None };
+            moved matches Some(x) ==> x < threads() && tables is Some
+                && is_home_of(tables.unwrap(), x as int, after.homes[x as int])
+        }),
+    ensures tables_said(s, handle_spec(s, core, regs, event, luck), tables),
+{
+    reveal(tables_said);
+    let after = event_spec(s, core, regs, event, luck);
+    assert(schedule_spec(after, core).homes == after.homes);
+    if is_call(s, core, event) {
+        let ran = user_ran(s, core, regs);
+        theorem_user_code_is_harmless(s, core, regs);
+        assert forall|x: int| 0 <= x < threads() && #[trigger] after.homes[x] != s.homes[x]
+            implies moved_spec(ran, core) == Some(x as usize) by {
+            lemma_moved_in_call(ran, core, luck, x);
+        }
+    }
+}
+
 /// When a running thread gets orders to stop, `halt_spec` says which core has to hear
 /// of it.
 proof fn lemma_halt(s: Abs, core: int, regs: Regs, event: Event, luck: Luck, t: int)
@@ -2413,8 +2544,41 @@ proof fn lemma_quiet_priorities(s: Abs, core: int, t: int, luck: Luck)
             }
     }),
 {
+    hide(syscall_spec);
+    let a = s.current[core].unwrap() as int;
+    if request(s.regs[a]) is Start {
+        lemma_start_priorities(s, core, t, luck);
+    } else {
+        lemma_priorities_stay(s, core, luck);
+    }
+}
+
+proof fn lemma_start_priorities(s: Abs, core: int, t: int, luck: Luck)
+    requires
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(),
+        request(s.regs[s.current[core].unwrap() as int]) is Start,
+    ensures ({
+        let after = syscall_spec(s, core, luck);
+        &&& after.spaces == s.spaces
+        &&& after.priorities[t] == s.priorities[t] || {
+                let a = s.current[core].unwrap() as int;
+                may_control(s.caps[a], t as usize) && after.priorities[t] <= s.priorities[a]
+            }
+    }),
+{
     let a = s.current[core].unwrap() as int;
     if let Request::Start { thread, .. } = request(s.regs[a]) { lemma_whom(s, a, Some(thread)); }
+}
+
+proof fn lemma_priorities_stay(s: Abs, core: int, luck: Luck)
+    requires
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
+        is_quiet(request(s.regs[s.current[core].unwrap() as int])),
+        !(request(s.regs[s.current[core].unwrap() as int]) is Start),
+    ensures
+        syscall_spec(s, core, luck).spaces == s.spaces,
+        syscall_spec(s, core, luck).priorities == s.priorities,
+{
 }
 
 proof fn lemma_page_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
@@ -2691,6 +2855,39 @@ proof fn lemma_map_only_adds(s: Abs, core: int, luck: Luck)
         request(s.regs[s.current[core].unwrap() as int]) is Map,
     ensures grew(s.maps, syscall_spec(s, core, luck).maps),
 {
+}
+
+/// Whose memory UNMAP or DROP is about.
+pub open spec fn unmap_target(s: Abs, core: int) -> Option<usize> {
+    let a = s.current[core].unwrap() as int;
+    match request(s.regs[a]) {
+        Request::Unmap { target, .. } | Request::Drop { target, .. } => whom(s, a, target),
+        _ => None,
+    }
+}
+
+/// Have all address spaces but this one kept what they had?
+pub open spec fn only_changed(
+    who: Option<usize>, a: Map<int, IMap<int, Mapping>>, b: Map<int, IMap<int, Mapping>>) -> bool {
+    &&& a.dom() =~= b.dom()
+    &&& forall|r: int| !(who is Some && who.unwrap() == r) ==> #[trigger] b[r] == a[r]
+}
+
+proof fn lemma_unmap_elsewhere(s: Abs, core: int, luck: Luck)
+    requires
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
+        ({
+            let request = request(s.regs[s.current[core].unwrap() as int]);
+            request is Unmap || request is Drop
+        }),
+    ensures only_changed(unmap_target(s, core), s.maps, syscall_spec(s, core, luck).maps),
+{
+    let a = s.current[core].unwrap() as int;
+    let request = request(s.regs[a]);
+    let target = if request is Unmap { request->Unmap_target } else { request->Drop_target };
+    lemma_memory_only_goes(s, core, 0, 0, luck);
+    lemma_whom(s, a, target);
+    if let Some(t) = whom(s, a, target) { assert(s.spaces[t as int] == t); }
 }
 
 /// All other calls leave address spaces alone.
@@ -4182,11 +4379,15 @@ impl Kernel {
                     &&& match effects.mmu {
                         MmuChange::Nothing => after.maps == old(self)@.maps,
                         MmuChange::Added { .. } => grew(old(self)@.maps, after.maps),
-                        MmuChange::Removed => true,
+                        MmuChange::Removed(lost) => lost.covers(old(self)@.maps, after.maps),
                     }
                     &&& event_ok(old(self)@, core as int, ctx@, event)
                     &&& is_call(old(self)@, core as int, event) ==>
                             effects.halt == halt_spec(user_ran(old(self)@, core as int, ctx@), core as int)
+                    &&& effects.moved matches Some(t) ==> t < threads()
+                    &&& effects.moved == if is_call(old(self)@, core as int, event) {
+                            moved_spec(user_ran(old(self)@, core as int, ctx@), core as int)
+                        } else { None }
                     &&& effects.rearm is Some ==> before is Some
                         && may_receive(
                             old(self)@.caps[before.unwrap() as int], effects.rearm.unwrap())
@@ -4198,6 +4399,7 @@ impl Kernel {
         let mut rearm = None;
         let mut mmu = MmuChange::Nothing;
         let mut halt = None;
+        let mut moved = None;
         let mut luck = no_luck();
         if let Event::Interrupt { endpoint } = event {
             if endpoint >= self.endpoints.len() { return None; }
@@ -4215,9 +4417,14 @@ impl Kernel {
                             match event {
                                 Event::SystemCall => {
                                     rearm = self.acknowledged(core);
-                                    mmu = self.mmu_change(core);
+                                    let takes_back = self.is_revoke(core);
+                                    if !takes_back { mmu = self.mmu_change(core); }
                                     halt = self.core_to_stop(core);
-                                    luck = self.syscall(machine, core);
+                                    moved = self.space_to_move(core);
+                                    let (l, lost) = self.syscall(machine, core);
+                                    luck = l;
+                                    if takes_back { mmu = lost.change(); }
+                                    assert(mmu is Nothing ==> self@.maps =~= old(self)@.maps);
                                 }
                                 Event::Fault => {
                                     self.end(core, State::Faulted);
@@ -4236,7 +4443,7 @@ impl Kernel {
                 }
             }
         }
-        Some(Effects { stopped, rearm, mmu, halt, luck })
+        Some(Effects { stopped, rearm, mmu, halt, moved, luck })
     }
 
     /// Do everything that one kernel entry does. Returns `None`, having changed
@@ -4266,13 +4473,15 @@ impl Kernel {
                             after.current[core as int] == old(self)@.current[core as int]
                     &&& next.interrupt is None ==>
                         forall|c: int| 0 <= c < cores() ==> !#[trigger] outranked(after, c)
+                    // If an address space gets other page tables, we say so.
+                    &&& tables_said(old(self)@, after, next.tables)
                     // If a running thread has to stop from now on, its core hears of it.
                     &&& forall|t: int| #[trigger] must_halt(old(self)@, after, t) ==>
                             next.halt == Some(after.states[t]->Running_0)
                     &&& match next.mmu {
                         MmuChange::Nothing => after.maps == old(self)@.maps,
                         MmuChange::Added { .. } => grew(old(self)@.maps, after.maps),
-                        MmuChange::Removed => true,
+                        MmuChange::Removed(lost) => lost.covers(old(self)@.maps, after.maps),
                     }
                     &&& next.finished ==> {
                         &&& forall|c: int| 0 <= c < cores() ==> #[trigger] after.current[c] is None
@@ -4289,11 +4498,22 @@ impl Kernel {
     {
         let before = self.current[core];
         let Some(effects) = self.event(machine, core, ctx, event) else { return None; };
-        let Effects { stopped, rearm, mmu, halt, luck } = effects;
+        let Effects { stopped, rearm, mmu, halt, moved, luck } = effects;
         self.schedule(core);
         // Perhaps there is work for several cores. It is enough to tell one: when it has
         // taken a thread, it comes back here, and tells the next.
         let interrupt = self.whom_to_interrupt();
+        let tables = match moved {
+            None => None,
+            Some(x) => Some((x, match &self.spaces.list[x] {
+                Some(s) => Some(s.base), None => None,
+            })),
+        };
+        assert(moved matches Some(x) ==>
+            self@.homes[x as int] == home_of(self.spaces.list@[x as int]));
+        proof {
+            lemma_tables_said(old(self)@, core as int, old(ctx)@, event, luck@, tables);
+        }
         assert forall|t: int| #[trigger] must_halt(old(self)@, self@, t) implies
             halt == Some(self@.states[t]->Running_0) by {
             lemma_halt(old(self)@, core as int, old(ctx)@, event, luck@, t);
@@ -4307,14 +4527,14 @@ impl Kernel {
                 assert(self@.homes[t as int] == home_of(self.spaces.list@[t as int]));
                 Some(Next {
                     space: Some(self.threads[t].space), root, changed, interrupt, halt, stopped,
-                    rearm, mmu, luck, finished: false,
+                    rearm, mmu, tables, luck, finished: false,
                 })
             }
             None => {
                 let finished = self.is_finished();
                 Some(Next {
                     space: None, root: None, changed: true, interrupt, halt, stopped, rearm, mmu,
-                    luck, finished,
+                    tables, luck, finished,
                 })
             }
         }
@@ -4334,15 +4554,39 @@ impl Kernel {
         None
     }
 
-    /// What the current thread's system call will do to the page tables.
-    fn mmu_change(&self, core: usize) -> (m: MmuChange)
+    fn space_to_move(&self, core: usize) -> (x: Option<usize>)
         requires self.inv(), core < cores(), self@.current[core as int] is Some,
+        ensures x == moved_spec(self@, core as int), x matches Some(t) ==> t < threads(),
+    {
+        let a = self.current[core].unwrap();
+        match self.threads[a].ctx.request() {
+            Request::Furnish { thread, .. } | Request::Strip { thread, .. } =>
+                self.whom(a, Some(thread)),
+            _ => None,
+        }
+    }
+
+    fn is_revoke(&self, core: usize) -> (b: bool)
+        requires self.inv(), core < cores(), self@.current[core as int] is Some,
+        ensures
+            b == (request(self@.regs[self@.current[core as int].unwrap() as int]) is Revoke),
+    {
+        matches!(self.threads[self.current[core].unwrap()].ctx.request(), Request::Revoke { .. })
+    }
+
+    /// What the current thread's system call will do to the page tables, unless it takes
+    /// something back: `revoke` finds out what that does.
+    fn mmu_change(&self, core: usize) -> (m: MmuChange)
+        requires
+            self.inv(), core < cores(), self@.current[core as int] is Some,
+            !(request(self@.regs[self@.current[core as int].unwrap() as int]) is Revoke),
         ensures match m {
             MmuChange::Nothing => forall|luck: Luck|
                 (#[trigger] syscall_spec(self@, core as int, luck)).maps == self@.maps,
             MmuChange::Added { .. } => forall|luck: Luck|
                 grew(self@.maps, (#[trigger] syscall_spec(self@, core as int, luck)).maps),
-            MmuChange::Removed => true,
+            MmuChange::Removed(lost) => forall|luck: Luck| lost.covers(
+                self@.maps, (#[trigger] syscall_spec(self@, core as int, luck)).maps),
         },
     {
         hide(syscall_spec);
@@ -4357,12 +4601,26 @@ impl Kernel {
                 grew(self@.maps, (#[trigger] syscall_spec(self@, core as int, luck)).maps) by {
                 lemma_map_only_adds(self@, core as int, luck);
             }
+            let a = self@.current[core as int].unwrap() as int;
+            assert forall|luck: Luck| request is Unmap || request is Drop implies
+                only_changed(unmap_target(self@, core as int), self@.maps,
+                    (#[trigger] syscall_spec(self@, core as int, luck)).maps) by {
+                lemma_unmap_elsewhere(self@, core as int, luck);
+            }
         }
-        match self.threads[self.current[core].unwrap()].ctx.request() {
+        let a = self.current[core].unwrap();
+        match self.threads[a].ctx.request() {
             Request::Map { exec, .. } => MmuChange::Added { code: exec },
+            Request::Unmap { target, .. } | Request::Drop { target, .. } =>
+                match self.whom(a, target) {
+                    Some(t) => MmuChange::Removed(Lost::one(t)),
+                    None => MmuChange::Nothing,
+                },
             // MMUs may also remember where tables were.
-            Request::Unmap { .. } | Request::Drop { .. } | Request::Revoke { .. }
-            | Request::Strip { .. } => MmuChange::Removed,
+            Request::Strip { thread, .. } => match self.whom(a, Some(thread)) {
+                Some(t) => MmuChange::Removed(Lost::one(t)),
+                None => MmuChange::Nothing,
+            },
             _ => MmuChange::Nothing,
         }
     }
@@ -4796,9 +5054,13 @@ impl Kernel {
     }
 
     /// Carry out the system call the thread on `core` has just made.
-    pub fn syscall<M: Machine>(&mut self, machine: &M, core: usize) -> (luck: Ghost<Luck>)
+    /// For REVOKE, the second result says which address spaces may have lost something.
+    pub fn syscall<M: Machine>(&mut self, machine: &M, core: usize) -> (r: (Ghost<Luck>, Lost))
         requires old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
-        ensures final(self).inv(), final(self)@ == syscall_spec(old(self)@, core as int, luck@),
+        ensures
+            final(self).inv(), final(self)@ == syscall_spec(old(self)@, core as int, r.0@),
+            request(old(self)@.regs[old(self)@.current[core as int].unwrap() as int]) is Revoke ==>
+                r.1.covers(old(self)@.maps, final(self)@.maps),
     {
         let a = self.current[core].unwrap();
         assert(caps_ok(self@.caps[a as int]));
@@ -4846,7 +5108,8 @@ impl Kernel {
             },
             Request::Map { target, slot, address, write, live, exec } =>
                 match self.whom(a, target) {
-                    Some(t) => return self.map(core, t, slot, address, write, live, exec),
+                    Some(t) => return (
+                        self.map(core, t, slot, address, write, live, exec), Lost::nothing()),
                     None => self.finish(core, NO_CAPABILITY),
                 },
             Request::Unmap { target, slot } => match self.whom(a, target) {
@@ -4910,7 +5173,7 @@ impl Kernel {
             Request::Revoke { slot, force } => return self.revoke(core, slot, force),
             Request::Unknown => self.finish(core, BAD_CALL),
         }
-        no_luck()
+        (no_luck(), Lost::nothing())
     }
 
     fn lookup(&self, t: usize, slot: u64) -> (c: Option<Cap>)
@@ -5501,32 +5764,34 @@ impl Kernel {
 
     /// Take back what others have of this: a limited number of copies, so that this call
     /// does not take long.
-    fn revoke(&mut self, core: usize, slot: u64, force: bool) -> (luck: Ghost<Luck>)
+    fn revoke(&mut self, core: usize, slot: u64, force: bool) -> (r: (Ghost<Luck>, Lost))
         requires old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
         ensures
             final(self).inv(),
-            final(self)@ == revoke_spec(old(self)@, core as int, slot, force, luck@),
+            final(self)@ == revoke_spec(old(self)@, core as int, slot, force, r.0@),
+            r.1.covers(old(self)@.maps, final(self)@.maps),
     {
         let a = self.current[core].unwrap();
         assert(caps_ok(self@.caps[a as int]));
-        let Some(c) = self.lookup(a, slot) else { self.finish(core, NO_CAPABILITY); return no_luck(); };
-        if !c.own { self.finish(core, NO_CAPABILITY); return no_luck(); }
+        let Some(c) = self.lookup(a, slot) else { self.finish(core, NO_CAPABILITY); return (no_luck(), Lost::nothing()); };
+        if !c.own { self.finish(core, NO_CAPABILITY); return (no_luck(), Lost::nothing()); }
         if c.mapped.is_some() && !c.send || !force && self.is_lent(a, slot as usize) {
             self.finish(core, IN_USE);
-            return no_luck();
+            return (no_luck(), Lost::nothing());
         }
         let ghost s = self@;
         let ghost o = c.object;
         proof { assert(cap_ok(c)); }
         let ghost mut order = Seq::<(int, int)>::empty();
         let mut work: usize = 0;
+        let mut lost = Lost::nothing();
         while work < WORK_AT_ONCE
             invariant
                 self.inv(), s.inv(), a < threads(), slot < slots(), core < cores(),
                 s.current[core as int] == Some(a), self@.current == s.current, c.own, cap_ok(c), o == c.object, work <= 2 * WORK_AT_ONCE,
                 s.caps[a as int][slot as int] == Some(c), self@ == lose_all_spec(s, o, order),
                 self@.caps[a as int][slot as int] == Some(c),
-                work > 0 ==> order.len() > 0,
+                work > 0 ==> order.len() > 0, lost.covers(s.maps, self@.maps),
                 order.len() > 0 ==> is_copy_at(s, order[0].0, order[0].1, o),
             ensures
                 order.len() > 0 || !is_lent(self@.caps, o),
@@ -5534,8 +5799,12 @@ impl Kernel {
         {
             let Some((u, j)) = self.next_copy(a, slot as usize) else { break; };
             let is_mapped = self.table.get(u, j).unwrap().mapped.is_some();
+            let ghost before = self@;
             self.lose(u, j);
+            if is_mapped { lost = lost.and(u); }
             proof {
+                lemma_lose(before, u as int, j as int);
+                assert(before.spaces[u as int] == u);
                 let next = order.push((u as int, j as int));
                 assert(next.drop_last() =~= order);
                 order = next;
@@ -5545,27 +5814,27 @@ impl Kernel {
             work = work + if is_mapped { 16 } else { 1 };
         }
         let ghost luck = Luck { room: true, order };
-        let ghost lost = self@;
+        let ghost taken = self@;
         proof {
             lemma_lose_all(s, o, order);
             assert(some_copies(s, o, order) == order) by {
-                if order.len() == 0 { assert(lost == s); }
+                if order.len() == 0 { assert(taken == s); }
             }
         }
         if self.next_copy(a, slot as usize).is_some() {
-                        self.mark(c.object, true);
+            self.mark(c.object, true);
             self.finish(core, UNFINISHED);
-            return Ghost(luck);
+            return (Ghost(luck), lost);
         }
         proof { lemma_restore_inv(self@, a as int, slot as int, c); }
         let new = if let Object::Memory { .. } = c.object {
             Cap { send: true, receive: true, ..c }
         } else { c };
         self.table.set(a, slot as usize, Some(new));
-        assert(self@ =~= restore_spec(lost, a as int, slot as int, c));
+        assert(self@ =~= restore_spec(taken, a as int, slot as int, c));
         self.mark(c.object, false);
         self.finish(core, OK);
-        Ghost(luck)
+        (Ghost(luck), lost)
     }
 
     fn is_lent(&self, t: usize, i: usize) -> (b: bool)

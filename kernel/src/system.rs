@@ -34,14 +34,20 @@ pub ghost struct System {
     /// The page tables that each core has loaded: the address of the top one. Its
     /// MMU uses whatever is there, even if they are not page tables any more.
     pub roots: Seq<Option<int>>,
-    /// Translations that the cores' MMUs remember. They can use these instead of
-    /// the tables, even when the tables have changed.
+    /// The page tables that the IOMMU has loaded for each address space, in the same way.
+    /// That is the MMU through which devices access memory. In reality it knows only the
+    /// few address spaces that boot has connected with devices, but the proofs need not
+    /// know which: here, devices can use all of them.
+    pub iommu: Seq<Option<int>>,
+    /// Translations that the cores' MMUs and the IOMMU remember. They can use these
+    /// instead of the tables, even when the tables have changed.
     pub cached: spec_fn(Cached) -> bool,
     /// Addresses of device registers, which can change by themselves.
     pub devices: spec_fn(int) -> bool,
 }
 
-/// Core `core` remembers that in address space `space`, `va` means `pa`.
+/// Core `core` remembers that in address space `space`, `va` means `pa`. For any other
+/// number, it is the IOMMU that does.
 pub ghost struct Cached {
     pub core: int,
     pub space: int,
@@ -56,9 +62,12 @@ pub ghost enum Step {
     User { core: int },
     /// A core enters the kernel, which does what its specification says.
     Kernel { core: int, event: Event, luck: Luck },
-    /// A device changes its own registers. (No device writes to memory: that
-    /// would need an IOMMU to control, and we have neither.)
+    /// A device changes its own registers.
     Device,
+    /// A device writes to memory, wherever the page tables of address space `space` let
+    /// it. It can do so at any time, whether or not a thread runs there. This counts as
+    /// something that thread `space` does.
+    Dma { space: usize },
 }
 
 /// Is this what the MMU finds if it reads the tables in memory now?
@@ -78,8 +87,21 @@ pub open spec fn is_loaded(s: System, c: Cached) -> bool {
             == (Walk::Page { pa: c.pa, rights: c.rights })
 }
 
+/// Can the IOMMU find this translation in what it has loaded?
+pub open spec fn is_loaded_for_devices(s: System, c: Cached) -> bool {
+    0 <= c.space < threads() && s.iommu[c.space] is Some
+        && walk(s.mem, s.iommu[c.space].unwrap(), c.va)
+            == (Walk::Page { pa: c.pa, rights: c.rights })
+}
+
+/// The address of the top page table, if there are any.
+pub open spec fn root_of(h: Option<Home>) -> Option<int> {
+    match h { Some(h) => Some(h.frame as int), None => None }
+}
+
 /// The real MMU of some core translates `va` for thread `t` to physical address
-/// `pa` with these rights: from the tables in memory, or because it remembers.
+/// `pa` with these rights: from the tables in memory, or because it remembers. Or the
+/// IOMMU does that, for a device.
 pub open spec fn reaches(s: System, t: int, va: int, pa: int, rights: Rights) -> bool {
     ||| is_current(s.mem, s.tables, translation(s, t, 0, va, pa, rights))
     ||| exists|core: int| (s.cached)(#[trigger] translation(s, t, core, va, pa, rights))
@@ -117,9 +139,10 @@ pub open spec fn in_kernel(s: System, pa: int) -> bool {
 pub open spec fn next(s: System, s2: System, step: Step) -> bool {
     &&& s2.devices == s.devices
     // MMUs can remember anything they find in the tables, at any time.
-    &&& !(step is Kernel) ==> s2.tables == s.tables && s2.roots == s.roots
+    &&& !(step is Kernel) ==> s2.tables == s.tables && s2.roots == s.roots && s2.iommu == s.iommu
             && forall|c: Cached| #[trigger] (s2.cached)(c)
             ==> (s.cached)(c) || is_current(s.mem, s.tables, c) || is_loaded(s, c)
+                || is_loaded_for_devices(s, c)
     &&& match step {
         Step::User { core } => {
             let t = s.kernel.current[core].unwrap() as int;
@@ -145,23 +168,36 @@ pub open spec fn next(s: System, s2: System, step: Step) -> bool {
                     },
                     None => None,
                 })
+            // The IOMMU loads the tables of an address space when the kernel says that
+            // there are other ones, or none. (The code is proved to say so: see
+            // `Next::tables`. That the IOMMU obeys is trusted.)
+            &&& s2.iommu == Seq::new(threads() as nat, |x: int|
+                    if s2.kernel.homes[x] == s.kernel.homes[x] { s.iommu[x] }
+                    else { root_of(s2.kernel.homes[x]) })
             // The kernel writes only its own memory, and page tables. Afterwards
             // these say what the specification says. (The code is proved to
             // build them. That its writes reach the MMU is trusted.)
             &&& forall|pa: int| #[trigger] (s2.mem)(pa) != (s.mem)(pa) ==>
                     in_kernel(s, pa) || in_tables(s.kernel, pa) || in_tables(s2.kernel, pa)
             &&& tables_match(s2.kernel, s2.tables) && in_memory(s2.tables, s2.mem)
-            // If pages were removed, the kernel makes all MMUs forget what they
+            // If pages were removed, the kernel makes all MMUs, and the IOMMU, forget what they
             // remember. (The code is proved to ask for that: see `Next::mmu`.
             // That they do is trusted.) They never remember that nothing was
-            // there, so adding pages needs no such thing.
+            // there, so adding pages needs no such thing. And what they remember of other
+            // address spaces, they may keep.
             &&& forall|c: Cached| #[trigger] (s2.cached)(c) ==>
                     is_current(s2.mem, s2.tables, c)
-                    || (s.cached)(c) && grew(s.kernel.maps, s2.kernel.maps)
+                    || (s.cached)(c) && (grew(s.kernel.maps, s2.kernel.maps)
+                        || s2.kernel.maps[c.space] == s.kernel.maps[c.space])
         }
         Step::Device => {
             &&& s2.kernel == s.kernel && s2.cpu == s.cpu
             &&& forall|pa: int| #[trigger] (s2.mem)(pa) != (s.mem)(pa) ==> (s.devices)(pa)
+        }
+        Step::Dma { space } => {
+            &&& s2.kernel == s.kernel && s2.cpu == s.cpu && space < threads()
+            &&& forall|pa: int| #[trigger] (s2.mem)(pa) != (s.mem)(pa) ==>
+                    can_write(s, space as int, pa)
         }
     }
 }
@@ -192,6 +228,9 @@ pub open spec fn inv(s: System) -> bool {
             is_current(s.mem, s.tables, c)
     // What a core has loaded are the page tables of the thread that it runs.
     &&& roots_ok(s)
+    // The same for the IOMMU.
+    &&& s.iommu.len() == threads()
+    &&& forall|x: int| 0 <= x < threads() ==> #[trigger] s.iommu[x] == root_of(s.kernel.homes[x])
     &&& s.cpu.len() == cores()
     &&& forall|c: int| 0 <= c < cores() && s.kernel.current[c] is Some ==>
             user_mode(#[trigger] s.cpu[c])
@@ -324,6 +363,7 @@ pub open spec fn actor(s: System, step: Step) -> Option<usize> {
         Step::User { core } => s.kernel.current[core],
         Step::Kernel { core, .. } => s.kernel.current[core],
         Step::Device => None,
+        Step::Dma { space } => Some(space),
     }
 }
 
@@ -709,7 +749,8 @@ proof fn lemma_reaches(s: System, t: int, va: int, pa: int, rights: Rights)
 proof fn lemma_still_current(s: System, s2: System, c: Cached)
     requires
         inv(s), in_memory(s2.tables, s2.mem), tables_match(s2.kernel, s2.tables),
-        grew(s.kernel.maps, s2.kernel.maps),
+        grew(s.kernel.maps, s2.kernel.maps)
+            || s2.kernel.maps[c.space] == s.kernel.maps[c.space],
         s.kernel.maps.contains_key(c.space), s2.kernel.maps.contains_key(c.space),
         is_current(s.mem, s.tables, c),
     ensures is_current(s2.mem, s2.tables, c),
@@ -719,7 +760,8 @@ proof fn lemma_still_current(s: System, s2: System, c: Cached)
     assert(s.kernel.maps[c.space] == map_of(s.tables[c.space]));
     t.theorem_walk(s.mem, c.va);
     assert(s.kernel.maps[c.space].contains_key(n));
-    assert(s2.kernel.maps[c.space].contains_key(n));
+    assert(s2.kernel.maps[c.space].contains_key(n)
+        && s2.kernel.maps[c.space][n] == s.kernel.maps[c.space][n]);
     assert(s2.kernel.maps[c.space] == map_of(s2.tables[c.space]));
     s2.tables[c.space].unwrap().theorem_walk(s2.mem, c.va);
 }
@@ -1204,6 +1246,13 @@ proof fn lemma_step_caches(s: System, s2: System, step: Step)
             lemma_kernel_step(s, core, event, luck);
             lemma_maps_keep_spaces(s, s2, core, event, luck);
         }
+        Step::Dma { space } => {
+            assert forall|pa: int| in_tables(s.kernel, pa) implies
+                #[trigger] (s2.mem)(pa) == (s.mem)(pa) by {
+                if (s2.mem)(pa) != (s.mem)(pa) { lemma_user_cannot_access(s, space as int, pa); }
+            }
+            lemma_tables_stay(s, s2);
+        }
         Step::Device => {
             assert forall|pa: int| in_tables(s.kernel, pa) implies
                 #[trigger] (s2.mem)(pa) == (s.mem)(pa) by {
@@ -1307,6 +1356,13 @@ proof fn lemma_step_inv(s: System, s2: System, step: Step)
                 }
             }
         }
+        Step::Dma { space } => {
+            assert forall|pa: int| in_tables(s.kernel, pa) implies
+                #[trigger] (s2.mem)(pa) == (s.mem)(pa) by {
+                if (s2.mem)(pa) != (s.mem)(pa) { lemma_user_cannot_access(s, space as int, pa); }
+            }
+            lemma_tables_stay(s, s2);
+        }
         Step::Device => {
             assert forall|pa: int| in_tables(s.kernel, pa) implies
                 #[trigger] (s2.mem)(pa) == (s.mem)(pa) by {
@@ -1388,6 +1444,10 @@ proof fn lemma_step_integrity(s: System, s2: System, step: Step, v: int)
                 let a = s.kernel.current[core].unwrap() as int;
                 assert(can_write(s, a, pa) && can_read(s, v, pa));
                 assert(can_change_memory(s, a, v));
+            }
+            if let Step::Dma { space } = step {
+                assert(can_write(s, space as int, pa) && can_read(s, v, pa));
+                assert(can_change_memory(s, space as int, v));
             }
         }
     }
@@ -1637,6 +1697,7 @@ proof fn lemma_example(k: Abs, tables: Seq<Option<Space>>)
         mem: first.mem(),
         tables,
         roots: Seq::new(cores() as nat, |c: int| None),
+        iommu: Seq::new(threads() as nat, |x: int| root_of(k.homes[x])),
         cached: |c: Cached| false,
         devices: |pa: int| false,
     };

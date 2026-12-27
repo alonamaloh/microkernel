@@ -546,8 +546,9 @@ impl Thread {
         check(result)
     }
 
-    /// Map a page that is in its slot: 1 to write, 4 to execute, or 0 to read.
-    fn map(self, slot: u64, address: u64, how: u64) -> Result<(), Error> {
+    /// Map a page that is in its slot: 1 to write, 2 more if it is live, 4 to execute, or 0
+    /// to read.
+    pub fn map(self, slot: u64, address: u64, how: u64) -> Result<(), Error> {
         page_call_for(self.0 + 1, 7, slot, address, how)
     }
 

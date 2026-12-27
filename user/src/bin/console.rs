@@ -15,10 +15,10 @@ use user::{serial_port, stop, LiveView, Memory, Receiver, Sender, NEWS, PAGE_SIZ
 
 const CLIENTS: Receiver = Receiver(0);
 const REPLY: Sender = Sender(1); // to whoever wants to use its page
-const MAX_BADGE: usize = 4;
+const MAX_BADGE: usize = 5;
 
 /// The kernel's messages: see kernel/src/log.rs. We print them as client 0.
-const KERNEL_LOG: Memory = Memory::page(6);
+const KERNEL_LOG: Memory = Memory::page(7);
 const KERNEL: usize = 0;
 const DEVICE_BIT: u64 = 1 << 63;
 

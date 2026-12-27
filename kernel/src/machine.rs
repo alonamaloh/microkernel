@@ -1,11 +1,12 @@
 //! Unverified. Everything specific to Arm64 and QEMU's `virt` machine.
 //! Portable code must not depend on anything but the functions here.
 
+use crate::iommu;
 use crate::cores::{self, this_core, Core};
 use core::arch::{asm, global_asm};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
-use kernel::ipc::{Machine, MmuChange};
+use kernel::ipc::{Lost, Machine, MmuChange};
 
 global_asm!(include_str!("boot.s"));
 
@@ -169,7 +170,14 @@ impl Machine for Hardware {
     }
 
     fn update_mmu(&self, change: MmuChange) {
-        update_mmu(change)
+        update_mmu(change);
+        if let MmuChange::Removed(lost) = change {
+            iommu::forget_translations(lost);
+        }
+    }
+
+    fn load_tables(&self, space: usize, root: Option<u64>) {
+        iommu::load_tables(space, root);
     }
 }
 
@@ -186,7 +194,11 @@ pub fn update_mmu(change: MmuChange) {
         },
         // "is" makes this reach all cores. We also wait for accesses that began
         // with an old translation.
-        MmuChange::Removed => unsafe {
+        MmuChange::Removed(Lost { from, to }) if to - from == 1 => unsafe {
+            asm!("dsb ishst", "tlbi aside1is, {}", "dsb ish", "isb",
+                 in(reg) crate::mmu::space_id(from) << 48)
+        },
+        MmuChange::Removed(_) => unsafe {
             asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb")
         },
     }
@@ -209,11 +221,11 @@ const SERIAL_PORT: u64 = 33;
 const RESCHEDULE: u64 = 0;
 const TIME_SLICE_MS: u64 = 10;
 
-fn device_write(physical: u64, value: u32) {
+pub fn device_write(physical: u64, value: u32) {
     unsafe { asm!("str {v:w}, [{a}]", v = in(reg) value, a = in(reg) HIGH + physical) };
 }
 
-fn device_read(physical: u64) -> u32 {
+pub fn device_read(physical: u64) -> u32 {
     let v: u32;
     unsafe { asm!("ldr {v:w}, [{a}]", v = out(reg) v, a = in(reg) HIGH + physical) };
     v

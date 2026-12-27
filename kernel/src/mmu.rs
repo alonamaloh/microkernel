@@ -46,6 +46,7 @@ fn new_space_in(pages: &'static mut [[u64; 512]]) -> Space {
 pub struct Memory {
     pub image: Image,
     pub serial_port: bool,
+    pub disk: bool,
 }
 
 /// The TTBR0 value for a user address space. The top bits are its ID, which marks its
@@ -57,12 +58,16 @@ pub struct Memory {
 /// switching to them slower, but not wrong. Call this right before using the value,
 /// while no user tables are in use.
 pub fn ttbr0(space: usize, root: u64) -> u64 {
-    let last = machine::address_space_ids() - 1;
-    let id = (space + 1).min(last) as u64;
-    if space + 1 >= last {
+    let id = space_id(space);
+    if id as usize == machine::address_space_ids() - 1 {
         machine::forget_address_space(id);
     }
     root | id << 48
+}
+
+/// The ID of an address space. The highest one is for all that are left.
+pub fn space_id(space: usize) -> u64 {
+    (space + 1).min(machine::address_space_ids() - 1) as u64
 }
 
 const CODE: Perms = Perms { user: false, write: false, exec: true, device: false };
@@ -102,7 +107,8 @@ pub fn kernel_space(tables: &'static mut [Table], cores: usize, after_cores: u64
     for (start, end, perms) in regions {
         map(&mut s, start, end, start, perms);
     }
-    for (start, end) in interrupts {
+    let others = [crate::iommu::registers(), crate::pci::configuration()];
+    for (start, end) in interrupts.chain(others.into_iter().flatten()) {
         map(&mut s, start, end, start, DEVICE);
     }
     for (bottom, top) in l.stacks.into_iter().chain((0..cores).map(crate::cores::mapped)) {
@@ -120,6 +126,7 @@ const fn user(write: bool, exec: bool) -> Perms {
 /// for mapping memory at run time (see ipc.rs) comes after both.
 pub const USER_START: u64 = 0x1_0000;
 const USER_UART: u64 = 0x1f_0000;
+const USER_DISK: u64 = 0x1e_0000;
 
 /// The address spaces of the programs that are there from the start. The other
 /// threads get theirs from whoever creates a program on them.
@@ -139,6 +146,10 @@ pub fn user_spaces(
         if memory.serial_port {
             let perms = Perms { device: true, ..user(true, false) };
             map(&mut s, USER_UART, USER_UART + 4096, machine::UART, perms);
+        }
+        if let (true, Some((start, end))) = (memory.disk, crate::pci::disk_registers()) {
+            let perms = Perms { device: true, ..user(true, false) };
+            map(&mut s, USER_DISK, USER_DISK + (end - start), start, perms);
         }
         spaces.list[i] = Some(s);
     }

@@ -69,12 +69,18 @@ A program can map up to 128 TB, with pages of 4 KB, 2 MB and 1 GB.
 `theorem_code_is_constant` says that nobody can
 change a page while it can be executed.
 
+Devices follow the same rules. The disk accesses memory through an IOMMU, a page table for
+devices, and for the kernel this is the address space of a thread that never runs. Its
+driver, `user/src/bin/disk.rs`, is an ordinary program: it can only let the disk use memory
+that it could lend to any other program. In the proofs, a device can use *any* address
+space at any time (`Step::Dma` in `system.rs`), and all theorems hold regardless.
+
 `queue/` is verified too: a fast queue between two programs, through live pages.
 Its theorems say that every item arrives, in order, and that neither side sleeps
 through a wake-up, if both use this library. If one side does not, the other may
 receive nonsense, but it never goes out of bounds.
 
-Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `cores.rs`, `mmu.rs`,
+Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `cores.rs`, `mmu.rs`, `iommu.rs`, `pci.rs`,
 `device_tree.rs`, `image.rs`, `log.rs`, `main.rs` and the linker script. So are the compiler and Verus itself.
 
 ## User programs

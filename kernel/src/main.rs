@@ -6,9 +6,11 @@
 mod cores;
 mod device_tree;
 mod image;
+mod iommu;
 mod log;
 mod machine;
 mod mmu;
+mod pci;
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -96,10 +98,10 @@ const fn memory(address: u64, pages: u64, live: bool) -> Option<Cap> {
     let object = Object::Memory { frame: address, pages, live };
     Some(Cap { object, send: true, receive: true, grant: true, own: true, ..NOTHING })
 }
-/// All the memory that nobody else uses.
+/// All the memory that nobody else uses. The last part is for the disk driver.
 #[cfg(not(feature = "hostile"))]
 fn free_memory(free: Free) -> Option<Cap> {
-    memory(free.start, (free.end - free.start) / 4096, false)
+    memory(free.start, (free.end - free.start) / 4096 - DISK_PAGES, false)
 }
 /// Control over so many threads, which have no program at boot.
 const fn spare_threads(first: usize, count: usize) -> Option<Cap> {
@@ -149,6 +151,8 @@ const fn used_slots(total_slots: usize) -> usize {
 struct Program {
     image: image::Image,
     serial_port: bool,
+    /// Can it use the registers of the disk, if there is one?
+    disk: bool,
     caps: Caps,
     /// How many slots for capabilities it has.
     slots: usize,
@@ -157,7 +161,13 @@ struct Program {
 
 /// Every user program. Servers run ahead of their clients, so that they answer
 /// at once. The busy program gets whatever time is left.
-const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 9 };
+const PROGRAMS: usize = if cfg!(feature = "hostile") { 7 } else { 10 };
+/// The disk has an address space like a thread, but no program will ever run there. The
+/// other threads come behind.
+const DISK_SPACE: usize = PROGRAMS;
+/// How much memory the disk driver owns.
+#[cfg(not(feature = "hostile"))]
+const DISK_PAGES: u64 = 64;
 #[allow(unused_variables)]
 fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAMS] {
     let hostile = cfg!(feature = "hostile");
@@ -165,11 +175,13 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
         Program { // console server
             image: image!("console"),
             serial_port: true,
+            disk: false,
             // Slot 1 is for replying to a client. Then there is a page to lend
-            // to each of the clients 1 to 4.
+            // to each of the clients 1 to 5.
             caps: slots([
                 receive(TO_CONSOLE),
                 None,
+                page(free_page!(), false),
                 page(free_page!(), false),
                 page(free_page!(), false),
                 page(free_page!(), false),
@@ -182,6 +194,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
         Program { // keyboard driver
             image: image!("keyboard"),
             serial_port: true,
+            disk: false,
             // During the hostile tests, the shell must not wake up and print.
             caps: slots([
                 receive(KEYBOARD),
@@ -197,6 +210,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
             #[cfg(feature = "hostile")]
             image: image!("square_both"),
             serial_port: false,
+            disk: false,
             // Clients say where to send the reply. That goes into slot 1.
             caps: slots([receive(TO_SQUARE)]),
             slots: BOOT_SLOTS,
@@ -205,6 +219,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
         Program { // shell
             image: image!("shell"),
             serial_port: false,
+            disk: false,
             caps: slots([
                 send(TO_CONSOLE, 3),
                 receive(INPUT),
@@ -220,6 +235,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
             #[cfg(feature = "hostile")]
             image: image!("hostile"),
             serial_port: false,
+            disk: false,
             caps: slots([
                 send(TO_CONSOLE, 1),
                 send(TO_SQUARE, 1),
@@ -255,6 +271,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
         Program { // busy
             image: image!("busy"),
             serial_port: false,
+            disk: false,
             // It must not print during the hostile tests.
             caps: if hostile { slots([]) } else {
                 slots([send(TO_CONSOLE, 2), send(INPUT, 2), receive(NEVER)])
@@ -266,6 +283,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
         Program { // sends numbers to the next one, through shared memory
             image: image!("producer"),
             serial_port: false,
+            disk: false,
             caps: slots([None, send(TO_CONSUMER, 1), reply(TO_PRODUCER)]),
             slots: BOOT_SLOTS,
             priority: 1,
@@ -274,6 +292,7 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
         Program { // consumer. It owns both pages of the queue
             image: image!("consumer"),
             serial_port: false,
+            disk: false,
             caps: slots([
                 send(TO_CONSOLE, 4),
                 receive(TO_CONSUMER),
@@ -293,22 +312,40 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
             #[cfg(feature = "scale")]
             image: image!("scale"),
             serial_port: false,
+            disk: false,
             caps: slots([
                 send(TO_CONSOLE, 4),
                 reply(TO_PARENT),
-                spare_threads(PROGRAMS, threads - PROGRAMS),
+                spare_threads(DISK_SPACE + 1, threads - DISK_SPACE - 1),
                 free_memory(free),
                 spare_endpoints(USED_ENDPOINTS, threads - USED_ENDPOINTS),
-                spare_slots(
-                    used_slots(total_slots), total_slots - used_slots(total_slots)),
+                spare_slots(used_slots(total_slots) + BOOT_SLOTS,
+                    total_slots - used_slots(total_slots) - BOOT_SLOTS),
             ]),
             slots: total_slots / 4,
+            priority: 1,
+        },
+        #[cfg(not(feature = "hostile"))]
+        Program { // disk driver
+            image: image!("disk"),
+            serial_port: false,
+            disk: true,
+            caps: slots([
+                send(TO_CONSOLE, 5),
+                spare_threads(DISK_SPACE, 1),
+                spare_slots(used_slots(total_slots), BOOT_SLOTS),
+                memory(free.end - DISK_PAGES * 4096, DISK_PAGES, false),
+                page(free_page!(), true),
+                page(free_page!(), true),
+            ]),
+            slots: BOOT_SLOTS,
             priority: 1,
         },
         #[cfg(feature = "hostile")]
         Program { // borrows a page, and does not want to give it back
             image: image!("victim"),
             serial_port: false,
+            disk: false,
             caps: slots([receive(TO_VICTIM)]),
             slots: BOOT_SLOTS,
             priority: 1,
@@ -385,9 +422,10 @@ extern "C" fn kmain() -> ! {
         current: free.table(cores, |_| None),
     };
     let list = free.table(threads, |_| None);
+    let for_iommu = &free.table(1, |_| iommu::Tables::empty())[0];
     free.start = free.start.next_multiple_of(2 << 20); // so that large pages fit
     let programs = programs(free, threads, total_slots);
-    let memory = |p: &Program| mmu::Memory { image: p.image, serial_port: p.serial_port };
+    let memory = |p: &Program| mmu::Memory { image: p.image, serial_port: p.serial_port, disk: p.disk };
     let spaces = mmu::user_spaces(&programs.each_ref().map(memory), list, free.start);
     unsafe { machine::use_kernel_tables(kernel_space.base) };
     println!("kernel: core 0 running at EL{}, on verified page tables, with {} MB of memory",
@@ -397,6 +435,14 @@ extern "C" fn kmain() -> ! {
     tables.current = &mut core::mem::take(&mut tables.current)[..cores];
     println!("kernel: room for {threads} threads, as many endpoints, and {total_slots} capabilities");
     mmu::compare_with_hardware(&kernel_space, &spaces);
+
+    // Without an IOMMU, a disk could overwrite everything, so then we do not offer it.
+    iommu::start(for_iommu);
+    let disk = if iommu::is_running() { pci::find_disk() } else { None };
+    if let Some(d) = &disk {
+        iommu::connect(d.stream, DISK_SPACE);
+        println!("kernel: a disk, and an IOMMU that controls which memory it can access");
+    }
 
     let mut k = Kernel::new(DEVICES, spaces, tables);
     let mut next_slot = 0;
@@ -427,6 +473,17 @@ extern "C" fn kmain() -> ! {
         }
         ctx.x[5] = p.slots as u64;
         ctx.x[6] = cores as u64;
+        // The driver needs to know where in the disk's registers everything is. And where
+        // its memory is, only to check that the disk cannot use that address.
+        if p.disk {
+            if let Some(d) = &disk {
+                let first = ctx.x[1];
+                ctx.x[..6].copy_from_slice(
+                    &[1, d.common, d.notify, d.notify_step, d.device, first]);
+            } else {
+                ctx.x[0] = 0;
+            }
+        }
         let ok = k.give_slots(t, Segment { first: next_slot, count: p.slots });
         assert!(ok, "program {t} cannot have its slots");
         next_slot += p.slots;

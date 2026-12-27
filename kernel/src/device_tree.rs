@@ -41,7 +41,11 @@ impl Value {
 
 /// Call `f` for the property `reg` of every node whose name starts with `node`. This
 /// says where devices are, and it is the number of a core.
-fn for_each_reg(node: &str, mut f: impl FnMut(Value)) {
+fn for_each_reg(node: &str, f: impl FnMut(Value)) {
+    for_each(node, "reg\0", f)
+}
+
+fn for_each(node: &str, property: &str, mut f: impl FnMut(Value)) {
     assert!(word(RAM) == 0xd00d_feed, "no device tree at the start of RAM");
     let (mut at, names) = (RAM + word(RAM + 8) as u64, RAM + word(RAM + 12) as u64);
     let mut inside = false;
@@ -62,7 +66,7 @@ fn for_each_reg(node: &str, mut f: impl FnMut(Value)) {
                 // A property: its length, its name, and then its value.
                 let (length, name) = (word(at) as u64, names + word(at + 4) as u64);
                 at += 8;
-                if inside && starts_with(name, "reg\0") {
+                if inside && starts_with(name, property) {
                     f(Value { address: at, words: length / 4 });
                 }
                 at = (at + length + 3) & !3;
@@ -103,4 +107,33 @@ pub fn interrupts_per_core(i: u64) -> Option<(u64, u64)> {
     });
     // Some machines list other things behind these ranges, but `virt` does not.
     found
+}
+
+/// The IOMMU's registers: start and end.
+pub fn iommu() -> Option<(u64, u64)> {
+    let mut found = None;
+    for_each_reg("smmuv3@", |v| found = Some((v.range(0).0, v.range(0).0 + v.range(0).1)));
+    found
+}
+
+pub struct Pci {
+    /// The registers that say which devices there are.
+    pub configuration: u64,
+    /// From here on, there is room for the registers of the devices themselves.
+    pub registers: u64,
+}
+
+pub fn pci() -> Option<Pci> {
+    let (mut configuration, mut registers) = (None, None);
+    for_each_reg("pcie@", |v| configuration = Some(v.range(0).0));
+    for_each("pcie@", "ranges\0", |v| {
+        // Each has 7 words: the kind, the address on the bus, ours, and the size. Kind 2 is
+        // for registers with 32-bit addresses. These are the same on the bus.
+        for i in (0..v.words).step_by(7) {
+            if v.word(i) >> 24 == 2 {
+                registers = Some(v.word(i + 3) << 32 | v.word(i + 4));
+            }
+        }
+    });
+    Some(Pci { configuration: configuration?, registers: registers? })
 }
