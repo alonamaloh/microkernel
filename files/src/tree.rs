@@ -138,6 +138,13 @@ proof fn lemma_on_has(m: Map<int, Block>, t: Tree, h: nat, x: int)
     }
 }
 
+proof fn lemma_has_block(t: Tree, h: nat)
+    requires h > 0,
+    ensures forall|x: int| #[trigger] has_block(t, h, x) <==> x == t.block || any_has(t.kids, (h - 1) as nat, x),
+{
+    assert forall|x: int| #[trigger] has_block(t, h, x) <==> x == t.block || any_has(t.kids, (h - 1) as nat, x) by {}
+}
+
 /// A tree only depends on its own blocks.
 proof fn lemma_on_stays(m: Map<int, Block>, n: Map<int, Block>, t: Tree, h: nat)
     requires
@@ -1873,6 +1880,14 @@ pub struct Table<D: Device> {
     pub top: u64,
     pub height: u64,
     pub tree: Ghost<Tree>,
+    /// The same, as it was after the last commit.
+    pub saved: Ghost<Tree>,
+}
+
+/// This is what comes back after a power failure.
+pub open spec fn holds(s: Saved, t: Tree) -> bool {
+    let h = s.root.height as nat;
+    s.root.height <= HIGHEST && t.block == s.root.top && whole(t, h) && is_on(s.blocks, t, h)
 }
 
 /// Trees are never as high as this.
@@ -1886,6 +1901,7 @@ impl<D: Device> Table<D> {
         &&& !self.store.failed ==> {
             &&& self.height <= HIGHEST && self.tree@.block == self.top && whole(self.tree@, self.height as nat)
             &&& is_on(self.store.live(), self.tree@, self.height as nat)
+            &&& holds(self.store.saved@, self.saved@)
         }
     }
 
@@ -1905,7 +1921,7 @@ impl<D: Device> Table<D> {
     pub fn first(&mut self, key: &Vec<u8>) -> (r: Result<Option<Entry>, Problem>)
         requires old(self).ok(),
         ensures
-            final(self).ok(), is_later(final(self).store, old(self).store),
+            final(self).ok(), is_later(final(self).store, old(self).store), final(self).saved == old(self).saved,
             r matches Err(p) ==> error_ok(p, final(self).store),
             r matches Ok(x) ==> !old(self).store.failed && !final(self).store.failed && final(self).same(*old(self)) && match x {
                 Some(x) => !less(x.key@, key@) && old(self).at(x.key@) == Some(x.value@)
@@ -1923,7 +1939,7 @@ impl<D: Device> Table<D> {
     pub fn get(&mut self, key: &Vec<u8>) -> (r: Result<Option<Vec<u8>>, Problem>)
         requires old(self).ok(),
         ensures
-            final(self).ok(), is_later(final(self).store, old(self).store),
+            final(self).ok(), is_later(final(self).store, old(self).store), final(self).saved == old(self).saved,
             r matches Err(p) ==> error_ok(p, final(self).store),
             r matches Ok(x) ==> !old(self).store.failed && !final(self).store.failed && final(self).same(*old(self))
                 && wanted(&x) == old(self).at(key@),
@@ -1944,7 +1960,7 @@ impl<D: Device> Table<D> {
     pub fn set(&mut self, key: &Vec<u8>, value: &Option<Vec<u8>>) -> (r: Result<(), Problem>)
         requires old(self).ok(), key@.len() <= LONGEST_KEY, value matches Some(v) ==> v@.len() <= LONGEST_VALUE,
         ensures
-            final(self).ok(), is_later(final(self).store, old(self).store),
+            final(self).ok(), is_later(final(self).store, old(self).store), final(self).saved == old(self).saved,
             r matches Err(p) ==> error_ok(p, final(self).store) && (p == Problem::Full ==> final(self).same(*old(self))),
             r is Ok ==> {
                 &&& !old(self).store.failed && !final(self).store.failed
@@ -2118,6 +2134,348 @@ proof fn lemma_new_blocks<D: Device>(s2: Store<D>, s1: Store<D>, s0: Store<D>, b
         assert(s2.live().contains_key(x) <==> s2.live().dom().contains(x));
         assert(s1.live().contains_key(x) <==> s1.live().dom().contains(x));
     }
+}
+
+// ---------------------------------------------------------------- Opening
+
+/// All blocks of a disk.
+pub open spec fn blocks_of(s: Seq<Block>) -> Map<int, Block> {
+    Map::new(vstd::set_lib::set_int_range(0, s.len() as int), |b: int| s[b])
+}
+
+proof fn lemma_blocks_of(s: Seq<Block>, b: int)
+    ensures blocks_of(s).contains_key(b) <==> 0 <= b < s.len(), blocks_of(s).contains_key(b) ==> blocks_of(s)[b] == s[b],
+{
+    vstd::set_lib::lemma_int_range(0, s.len() as int);
+}
+
+/// Are these keys sorted, and inside? For entries from a disk that we do not trust.
+fn check_order(v: &Vec<Entry>, from: usize, lo: &Vec<u8>, hi: &Option<Vec<u8>>) -> (r: bool)
+    requires from <= 1,
+    ensures r == ordered(pairs(v@), from as int, lo@, wanted(hi)),
+{
+    let ghost e = pairs(v@);
+    let mut i = from;
+    while i < v.len()
+        invariant
+            from <= i, from <= 1, e == pairs(v@), i <= v@.len() || i == from,
+            forall|a: int, b: int| from <= a < b < i && b < e.len() ==> less((#[trigger] e[a]).0, (#[trigger] e[b]).0),
+            forall|a: int| from <= a < i && a < e.len() ==> inside((#[trigger] e[a]).0, lo@, wanted(hi)) && (from > 0 ==> less(lo@, e[a].0)),
+        decreases v@.len() - i,
+    {
+        let key = &v[i].key;
+        assert(e[i as int].0 == key@);
+        if is_less(key.as_slice(), lo.as_slice()) { return false; }
+        if from > 0 && !is_less(lo.as_slice(), key.as_slice()) { return false; }
+        if let Some(h) = hi {
+            if !is_less(key.as_slice(), h.as_slice()) { return false; }
+        }
+        if i > from {
+            assert(e[i - 1].0 == v@[i - 1].key@);
+            if !is_less(v[i - 1].key.as_slice(), key.as_slice()) { return false; }
+            assert forall|a: int| from <= a < i implies less((#[trigger] e[a]).0, e[i as int].0) by {
+                if a < i - 1 { lemma_less(e[a].0, e[i - 1].0, e[i as int].0); }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_room(v: &Vec<Entry>) -> (r: bool)
+    ensures r == fits(pairs(v@)),
+{
+    let ghost e = pairs(v@);
+    let (mut i, mut size) = (0usize, 0usize);
+    assert(e.take(0) =~= seq![]);
+    while i < v.len()
+        invariant
+            i <= v@.len(), e == pairs(v@), size == total(e.take(i as int)), 2 + size <= BLOCK,
+            forall|j: int| 0 <= j < i ==> (#[trigger] e[j]).0.len() <= LONGEST_KEY && e[j].1.len() <= LONGEST_VALUE,
+        decreases v@.len() - i,
+    {
+        let (k, l) = (v[i].key.len(), v[i].value.len());
+        assert(e[i as int] == v@[i as int].pair());
+        if k > LONGEST_KEY || l > LONGEST_VALUE { return false; }
+        proof { lemma_total(e, i as int); }
+        size = size + 4 + k + l;
+        if 2 + size > BLOCK { return false; }
+        i += 1;
+    }
+    assert(e.take(i as int) =~= e);
+    true
+}
+
+/// If there is a proper tree, then it is this one.
+pub open spec fn is_wanted(want: Option<Tree>, m: Map<int, Block>, b: int, h: nat, lo: Key, hi: Option<Key>, used: Bits) -> bool {
+    want matches Some(w) ==> w.block == b && shape(w, h, lo, hi) && is_on(m, w, h)
+        && forall|x: int| #[trigger] has_block(w, h, x) ==> !used.has(x)
+}
+
+/// Go through a tree on a disk, check everything, and mark its blocks as used. Whatever is on the
+/// disk, this ends without harm. `want` is for the proof: if a tree is there, we find it.
+fn walk<D: Device>(disk: &mut D, used: &mut Bits, b: u64, h: u64, lo: &Vec<u8>, hi: &Option<Vec<u8>>, want: Ghost<Option<Tree>>)
+    -> (r: Result<Ghost<Tree>, Problem>)
+    requires
+        old(disk).ok(), old(used).ok(), old(used).size == old(disk).history().last().now.len(),
+        is_wanted(want@, blocks_of(old(disk).history().last().now), b as int, h as nat, lo@, wanted(hi), *old(used)),
+    ensures
+        final(disk).ok(), final(disk).history() == old(disk).history(), final(used).ok(), final(used).size == old(used).size,
+        r matches Err(p) ==> p != Problem::Full && (p == Problem::Format ==> want@ is None),
+        r matches Ok(t) ==> {
+            let m = blocks_of(old(disk).history().last().now);
+            &&& t@.block == b && shape(t@, h as nat, lo@, wanted(hi)) && is_on(m, t@, h as nat)
+            &&& forall|x: int| #[trigger] final(used).has(x) <==> old(used).has(x) || has_block(t@, h as nat, x)
+            &&& forall|x: int| #[trigger] has_block(t@, h as nat, x) ==> !old(used).has(x)
+            &&& want@ matches Some(w) ==> w == t@
+        },
+    decreases h,
+{
+    let ghost (s, u0) = (disk.history().last().now, *used);
+    let ghost m = blocks_of(s);
+    proof {
+        disk.is_ok();
+        lemma_blocks_of(s, b as int);
+        if let Some(w) = want@ { assert(has_block(w, h as nat, b as int)); }
+    }
+    if b >= used.size || used.get(b) { return Err(Problem::Format); }
+    let mut block = [0u8; BLOCK];
+    if !disk.read(b, &mut block) { return Err(Problem::Disk); }
+    let Some(v) = read_node(&block) else { return Err(Problem::Format) };
+    let ghost e = pairs(v@);
+    if !check_room(&v) || !check_order(&v, if h == 0 { 0 } else { 1 }, lo, hi) { return Err(Problem::Format); }
+    used.set(b, true);
+    let ghost mut kids: Seq<Tree> = seq![];
+    if h == 0 {
+        let ghost t = Tree { block: b as int, entries: e, kids };
+        proof { if let Some(w) = want@ { assert(w.kids =~= kids); } }
+        return Ok(Ghost(t));
+    }
+    if v.len() == 0 { return Err(Problem::Format); }
+    let ghost g = (h - 1) as nat;
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            h > 0, g == h - 1, u0 == *old(used), i <= v@.len(), e == pairs(v@), v@.len() > 0, s == disk.history().last().now, m == blocks_of(s),
+            disk.ok(), disk.history() == old(disk).history(), used.ok(), used.size == u0.size, u0.size == s.len(), !u0.has(b as int),
+            kids.len() == i, all_on(m, kids, g),
+            forall|j: int| 0 <= j < i ==> #[trigger] points_to(e[j].1, kids[j]),
+            forall|j: int| 0 <= j < i ==> shape(#[trigger] kids[j], g, low(e, j, lo@), high(e, j, wanted(hi))),
+            forall|x: int| #[trigger] used.has(x) <==> u0.has(x) || x == b || any_has(kids, g, x),
+            forall|x: int| #[trigger] any_has(kids, g, x) ==> !u0.has(x) && x != b,
+            is_wanted(want@, m, b as int, h as nat, lo@, wanted(hi), u0),
+            want@ matches Some(w) ==> w.entries == e && w.kids.len() == e.len() && forall|j: int| 0 <= j < i ==> #[trigger] kids[j] == w.kids[j],
+        decreases v@.len() - i,
+    {
+        let ghost before = *used;
+        assert(e[i as int] == v@[i as int].pair());
+        proof { if let Some(w) = want@ { assert(points_to(w.entries[i as int].1, w.kids[i as int])); } }
+        if v[i].value.len() != 8 { return Err(Problem::Format); }
+        let kid = read_pointer(&v[i].value);
+        let next = if i + 1 < v.len() { Some(copy_of(v[i + 1].key.as_slice(), 0, v[i + 1].key.len())) } else {
+            match hi { Some(k) => Some(copy_of(k.as_slice(), 0, k.len())), None => None }
+        };
+        let first = if i == 0 { copy_of(lo.as_slice(), 0, lo.len()) } else { copy_of(v[i].key.as_slice(), 0, v[i].key.len()) };
+        let ghost w2 = match want@ { Some(w) => Some(w.kids[i as int]), None => None };
+        proof {
+            assert(first@ =~= low(e, i as int, lo@));
+            if i + 1 < v@.len() { assert(e[i + 1].0 == v@[i + 1].key@); assert(next->0@ =~= e[i + 1].0); }
+            else if let Some(k) = hi { assert(next->0@ =~= k@); }
+            assert(wanted(&next) == high(e, i as int, wanted(hi)));
+            if let Some(w) = want@ {
+                assert(shape(w.kids[i as int], g, low(e, i as int, lo@), high(e, i as int, wanted(hi))));
+                assert(is_on(m, w.kids[i as int], g));
+                assert forall|x: int| #[trigger] has_block(w.kids[i as int], g, x) implies !used.has(x) by {
+                    assert(has_block(w, h as nat, x));
+                    assert(any_has(w.kids, g, x));
+                    if any_has(kids, g, x) {
+                        let j = choose|j: int| 0 <= j < kids.len() && has_block(#[trigger] kids[j], g, x);
+                        assert(has_block(w.kids[j], g, x));
+                    }
+                }
+            }
+        }
+        let t = walk(disk, used, kid, h - 1, &first, &next, Ghost(w2))?;
+        proof {
+            let one = seq![t@];
+            assert forall|x: int| #[trigger] any_has(one, g, x) <==> has_block(t@, g, x) by {
+                if has_block(t@, g, x) { assert(has_block(one[0], g, x)); }
+            }
+            assert(all_on(m, one, g));
+            assert forall|x: int| !(#[trigger] any_has(kids, g, x) && any_has(one, g, x)) by {
+                if any_has(kids, g, x) { assert(before.has(x)); }
+            }
+            lemma_all_joined(m, kids, one, g);
+            let all = kids + one;
+            assert(all =~= kids.push(t@));
+            assert forall|j: int| 0 <= j < i + 1 implies #[trigger] points_to(e[j].1, all[j]) by {
+                if j < i { assert(points_to(e[j].1, kids[j])); }
+            }
+            assert forall|j: int| 0 <= j < i + 1 implies shape(#[trigger] all[j], g, low(e, j, lo@), high(e, j, wanted(hi))) by {
+                if j < i { assert(shape(kids[j], g, low(e, j, lo@), high(e, j, wanted(hi)))); }
+            }
+            assert forall|x: int| #[trigger] any_has(all, g, x) implies !u0.has(x) && x != b by {
+                if has_block(t@, g, x) { assert(!before.has(x)); }
+            }
+            kids = all;
+        }
+        i += 1;
+    }
+    let ghost t = Tree { block: b as int, entries: e, kids };
+    proof {
+        if let Some(w) = want@ { assert(w.kids =~= kids); }
+        assert(in_order(e, kids, h as nat, lo@, wanted(hi)));
+        assert(g == (h as nat - 1) as nat);
+        lemma_has_block(t, h as nat);
+        assert(is_on(m, t, h as nat));
+    }
+    Ok(Ghost(t))
+}
+
+/// The blocks of a tree, with what they have.
+pub open spec fn part_of_disk(m: Map<int, Block>, t: Tree, h: nat) -> Map<int, Block> {
+    Map::new(m.dom().filter(|x: int| has_block(t, h, x)), |x: int| m[x])
+}
+
+impl<D: Device> Table<D> {
+    /// Go on with the table on this disk. If the disk has nothing sensible, then we notice. `want`
+    /// is for the proof: if the disk has all of a proper table, this finds exactly that.
+    pub fn open(disk: D, want: Ghost<Option<(Saved, Tree)>>) -> (r: Result<Table<D>, Problem>)
+        requires
+            disk.ok(),
+            want@ matches Some((s, t)) ==> has(disk.history().last().now, s) && holds(s, t)
+                && !s.blocks.contains_key(0) && !s.blocks.contains_key(1),
+        ensures
+            r matches Err(p) ==> p != Problem::Full && (p == Problem::Format ==> want@ is None),
+            r matches Ok(t) ==> {
+                &&& t.ok() && !t.store.failed && t.saved == t.tree && t.store.log@.len() == 0
+                &&& forall|x: int| #[trigger] t.store.live().contains_key(x) <==> t.owns(x)
+                &&& t.store.now().now == disk.history().last().now
+                &&& want@ matches Some((s, w)) ==> t.tree@ == w && t.store.root == s.root
+            },
+    {
+        let mut disk = disk;
+        let ghost s = disk.history().last().now;
+        let (root, place) = find_root(&mut disk)?;
+        proof { disk.is_ok(); }
+        let mut used = Bits::new(disk.size());
+        used.set(0, true);
+        used.set(1, true);
+        if root.height > HIGHEST { return Err(Problem::Format); }
+        let ghost m = blocks_of(s);
+        let ghost h = root.height as nat;
+        let ghost w = match want@ { Some((_, t)) => Some(t), None => None };
+        proof {
+            if let Some((saved, t)) = want@ {
+                assert forall|x: int| #[trigger] has_block(t, h, x) implies m.contains_key(x) && m[x] == saved.blocks[x] && !used.has(x) by {
+                    lemma_on_has(saved.blocks, t, h, x);
+                    lemma_blocks_of(s, x);
+                }
+                lemma_on_stays(saved.blocks, m, t, h);
+            }
+        }
+        let nothing: Vec<u8> = Vec::new();
+        assert(nothing@ =~= Seq::empty());
+        let t = walk(&mut disk, &mut used, root.top, root.height, &nothing, &None, Ghost(w))?;
+        let ghost blocks = part_of_disk(m, t@, h);
+        proof {
+            assert forall|x: int| #[trigger] blocks.contains_key(x) <==> has_block(t@, h, x) by {
+                if has_block(t@, h, x) { lemma_on_has(m, t@, h, x); }
+            }
+            assert forall|x: int| #[trigger] blocks.contains_key(x) implies 2 <= x < s.len() && s[x] == blocks[x] by {
+                lemma_blocks_of(s, x);
+            }
+            lemma_on_stays(m, blocks, t@, h);
+        }
+        let store = Store::start(disk, root, place, used, Ghost(blocks));
+        Ok(Table { store, top: root.top, height: root.height, tree: t, saved: t })
+    }
+
+    /// Begin with an empty table. Everything on the disk is lost.
+    pub fn create(disk: D, next: u64) -> (r: Result<Table<D>, Problem>)
+        requires disk.ok(),
+        ensures
+            r matches Ok(t) ==> {
+                &&& t.ok() && !t.store.failed && t.store.log@.len() == 0 && t.store.root.next == next
+                &&& forall|x: int| #[trigger] t.store.live().contains_key(x) <==> t.owns(x)
+                &&& forall|k: Key| #[trigger] t.at(k) is None
+            },
+    {
+        let mut disk = disk;
+        if disk.size() < 3 { return Err(Problem::Full); }
+        proof { disk.is_ok(); }
+        let v: Vec<Entry> = Vec::new();
+        assert(pairs(v@).subrange(0, 0) =~= seq![]);
+        let block = write_node(&v, 0, 0);
+        if !disk.write(2, &block) { return Err(Problem::Disk); }
+        proof { disk.is_ok(); }
+        let root = Root { number: 1, top: 2, height: 0, next };
+        format(&mut disk, root)?;
+        proof { disk.is_ok(); }
+        let ghost d = disk.history().last();
+        let ghost t = Tree { block: 2, entries: seq![], kids: seq![] };
+        let ghost blocks = Map::<int, Block>::empty().insert(2, block@);
+        proof {
+            assert(is_on(blocks, t, 0));
+            assert(root_in(d.now[0]) == Some(root));
+            assert(d.now[2] == block@);
+        }
+        let mut used = Bits::new(disk.size());
+        used.set(0, true);
+        used.set(1, true);
+        used.set(2, true);
+        let store = Store::start(disk, root, 0, used, Ghost(blocks));
+        proof {
+            assert forall|k: Key| #[trigger] find(t, 0, k) is None by { lemma_look_nothing(t.entries, t.kids, k); }
+        }
+        Ok(Table { store, top: 2, height: 0, tree: Ghost(t), saved: Ghost(t) })
+    }
+
+    /// What a commit makes valid.
+    pub open spec fn next_saved(self, next: u64) -> Saved {
+        let number = (self.store.root.number + 1) as u64;
+        Saved { root: Root { number, top: self.top, height: self.height, next }, blocks: self.store.live() }
+    }
+
+    /// Make everything that has happened since the last time valid at once. If the power fails, then
+    /// all of it is there afterwards, or nothing.
+    pub fn commit(&mut self, next: u64) -> (r: Result<(), Problem>)
+        requires old(self).ok(),
+        ensures
+            final(self).ok(), final(self).tree == old(self).tree, final(self).height == old(self).height,
+            old(self).store.disk.history().len() <= final(self).store.disk.history().len(),
+            // This is for every moment since the start of this function.
+            !old(self).store.failed ==> {
+                let new = old(self).next_saved(next);
+                &&& holds(new, old(self).tree@)
+                &&& always_survives(final(self).store.disk.history(), old(self).store.disk.history().len() as int,
+                        old(self).store.saved@, new)
+                &&& r is Ok ==> survives(final(self).store.now(), new, new) && final(self).store.saved@ == new
+            },
+            r is Ok ==> !old(self).store.failed && !final(self).store.failed && final(self).saved == old(self).tree
+                && final(self).store.live() == old(self).store.live() && final(self).store.root.next == next,
+            r matches Err(p) ==> final(self).store.failed && p == Problem::Disk,
+    {
+        if self.store.failed { return Err(Problem::Disk); }
+        // This never happens: it would take centuries.
+        if self.store.root.number == u64::MAX {
+            self.store.failed = true;
+            return Err(Problem::Disk);
+        }
+        let r = self.store.commit(self.top, self.height, next);
+        if r.is_ok() { self.saved = self.tree; }
+        r
+    }
+}
+
+/// AFTER A POWER FAILURE. Suppose that `d` is any state that the disk has gone through, of which
+/// the functions above say that it survives, and the power fails then. Whatever is left on the disk,
+/// `open` finds one of the two tables, with everything that was in it.
+pub proof fn theorem_power_failure(d: Disk, after: Seq<Block>, one: Saved, t: Tree, other: Saved, u: Tree)
+    requires survives(d, one, other), holds(one, t), holds(other, u), can_remain(d, after),
+    ensures
+        has(after, one) && holds(one, t) || has(after, other) && holds(other, u),
+{
 }
 
 } // verus!

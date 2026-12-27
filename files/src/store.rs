@@ -61,9 +61,16 @@ pub ghost struct Saved {
     pub blocks: Map<int, Block>,
 }
 
+/// Is there a root that is clearly the current one?
+pub open spec fn is_clear(s: Seq<Block>) -> bool {
+    s.len() >= 2 && (current(s) matches Some(place) && {
+        root_in(s[1 - place]) matches Some(other) ==> other.number < root_in(s[place])->0.number
+    })
+}
+
 /// Is all of it there, and does the disk say that it is current?
 pub open spec fn has(s: Seq<Block>, saved: Saved) -> bool {
-    &&& current(s) matches Some(place) && root_in(s[place]) == Some(saved.root)
+    &&& is_clear(s) && root_in(s[current(s)->0]) == Some(saved.root)
     &&& forall|b: int| #[trigger] saved.blocks.contains_key(b) ==> 0 <= b < s.len() && s[b] == saved.blocks[b]
 }
 
@@ -461,6 +468,8 @@ pub fn find_root<D: Device>(disk: &mut D) -> (r: Result<(Root, u64), Problem>)
     requires old(disk).ok(),
     ensures
         final(disk).ok(), final(disk).history().last().now == old(disk).history().last().now,
+        final(disk).history().last().now.len() == old(disk).history().last().now.len(),
+        r matches Err(p) ==> p != Problem::Full && (p == Problem::Format ==> !is_clear(old(disk).history().last().now)),
         r matches Ok((root, place)) ==> {
             let d = final(disk).history().last();
             &&& d == old(disk).history().last().flush() && d.now.len() >= 2 && place < 2
@@ -822,7 +831,7 @@ impl<D: Device> Store<D> {
                         old(self).disk.history().len() as int, old(self).saved@, new)
                 &&& r is Ok ==> !final(self).failed && final(self).saved@ == new && final(self).root == new.root
                         && survives(final(self).now(), new, new)
-                &&& r is Err ==> final(self).failed
+                &&& r is Err ==> final(self).failed && r == Err::<(), _>(Problem::Disk)
             }),
     {
         if self.failed { return Err(Problem::Disk); }
