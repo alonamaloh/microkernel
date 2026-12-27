@@ -69,6 +69,10 @@ pub struct Regs {
 //                be higher than ours
 //     STOP       fails with WOULD_BLOCK while another core still runs it
 //     EXIT       ends the current thread
+//     ANSWER     is TRY_SEND, and then RECEIVE with x3 for x0, exactly as if the program
+//                had made both calls itself. What came out of the first is forgotten.
+//                If a more important thread took over in between, then only the first
+//                has happened: x7 is TRY_SEND then, and otherwise RECEIVE
 //   coming out:  x0 the result, x1 the message, x2 the sender's badge,
 //                x4 1 if a capability came with the message, or else 0
 pub const SEND: u64 = 1;
@@ -96,6 +100,7 @@ pub const OPEN: u64 = 21;    // make a spare endpoint usable
 pub const CLOSE: u64 = 22;   // undo that
 pub const EQUIP: u64 = 23;   // give a thread slots for capabilities
 pub const UNEQUIP: u64 = 24; // take them back
+pub const ANSWER: u64 = 25;  // reply to a client, and wait for the next request
 
 pub const OK: u64 = 0;
 pub const WOULD_BLOCK: u64 = 1;
@@ -229,6 +234,13 @@ pub open spec fn with_message(r: Regs, m: u64, badge: u64, gift: bool) -> Regs {
 
 pub open spec fn with_result(r: Regs, v: u64) -> Regs { Regs { x: r.x.update(0, v), ..r } }
 
+/// The two calls that ANSWER stands for: a program could make them itself.
+pub open spec fn first_call(r: Regs) -> Regs { Regs { x: r.x.update(7, TRY_SEND), ..r } }
+
+pub open spec fn second_call(r: Regs) -> Regs {
+    Regs { x: r.x.update(0, r.x[3]).update(7, RECEIVE), ..r }
+}
+
 /// Restoring this state enters user mode (EL0), never the kernel's EL1, and
 /// with interrupts on (bit 7 clear), so the timer can always take over.
 pub open spec fn user_mode(r: Regs) -> bool { r.x.len() == 31 && r.pstate & 0x9f == 0 }
@@ -260,6 +272,29 @@ impl Context {
         ensures b == user_mode(self@),
     {
         self.pstate & 0x9f == 0
+    }
+
+    pub fn is_answer(&self) -> (b: bool)
+        ensures b == (self@.x[7] == ANSWER),
+    {
+        self.x[7] == ANSWER
+    }
+
+    pub fn set_first_call(&mut self)
+        requires user_mode(old(self)@),
+        ensures final(self)@ == first_call(old(self)@), user_mode(final(self)@),
+    {
+        self.x[7] = TRY_SEND;
+        assert(self@ =~= first_call(old(self)@));
+    }
+
+    pub fn set_second_call(&mut self)
+        requires user_mode(old(self)@),
+        ensures final(self)@ == second_call(old(self)@), user_mode(final(self)@),
+    {
+        self.x[0] = self.x[3];
+        self.x[7] = RECEIVE;
+        assert(self@ =~= second_call(old(self)@));
     }
 
     pub fn request(&self) -> (r: Request)

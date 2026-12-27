@@ -9,8 +9,9 @@ const CLIENT: Sender = Sender(1);
 
 #[no_mangle]
 extern "C" fn main() -> ! {
+    let mut request = REQUESTS.receive_into(CLIENT);
     loop {
-        let Ok(request) = REQUESTS.receive_into(CLIENT) else { stop() };
-        let _ = CLIENT.try_send(request.value);
+        let Ok(r) = request else { stop() };
+        request = REQUESTS.answer(CLIENT, r.value, CLIENT);
     }
 }

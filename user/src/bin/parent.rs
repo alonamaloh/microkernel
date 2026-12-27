@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 
-use user::{exit, println, Endpoints, Error, Gift, Loaded, Memory, Receiver, Slots, Thread, Threads, LAST_WORDS, NEWS, SEND, SLOTS};
+use user::{exit, println, Endpoints, Error, Gift, Loaded, Memory, Receiver, Sender, Slots, Thread, Threads, LAST_WORDS, NEWS, RECEIVE, SEND, SLOTS};
 
 const FROM_CHILD: Receiver = Receiver(1);
 const THREADS: u64 = 2;
@@ -19,6 +19,7 @@ const EACH: usize = 10;
 const MANY: usize = 1000;
 
 static CHILD: &[u8] = include_bytes!("../../target/images/child");
+static ECHO: &[u8] = include_bytes!("../../target/images/echo");
 static GIANT: &[u8] = include_bytes!("../../target/images/giant");
 static SIEVE: &[u8] = include_bytes!("../../target/images/sieve");
 
@@ -164,6 +165,19 @@ extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoin
     wait_until_it_ends();
     memory = thread.clean_up(loaded).unwrap();
     println!("a program with {used} MB of memory found {primes} primes below 50 million");
+
+    // A server that is less important than its client: when it answers, the client takes
+    // over at once, before the server can wait for the next request.
+    let requests = endpoints.open(ONE_MORE, 0).unwrap();
+    thread.equip(Slots { slot: FOR_CHILD, count: SLOTS as usize }).unwrap();
+    thread.give(Gift { slot: requests.0, rights: RECEIVE }, 0).unwrap();
+    let loaded = thread.load(ECHO, memory, &EMPTY_SLOTS, 0, 0, 0).unwrap();
+    for n in 0..100 {
+        assert_eq!(Sender(requests.0).call(n, FROM_CHILD), Ok(n));
+    }
+    memory = thread.clean_up(loaded).unwrap();
+    endpoints.close(requests).unwrap();
+    println!("a less important server answered 100 times");
 
     if memory.pages > 0xd_0000 {
         let loaded = start(thread, GIANT, memory, 0);

@@ -4262,6 +4262,8 @@ impl Kernel {
                             })
                             && final(ctx)@ == after.regs[t as int] && user_mode(final(ctx)@),
                     }
+                    &&& !next.changed ==>
+                            after.current[core as int] == old(self)@.current[core as int]
                     &&& next.interrupt is None ==>
                         forall|c: int| 0 <= c < cores() ==> !#[trigger] outranked(after, c)
                     // If a running thread has to stop from now on, its core hears of it.

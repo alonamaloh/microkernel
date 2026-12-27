@@ -192,7 +192,10 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
             priority: 3,
         },
         Program { // square server
+            #[cfg(not(feature = "hostile"))]
             image: image!("square"),
+            #[cfg(feature = "hostile")]
+            image: image!("square_both"),
             serial_port: false,
             // Clients say where to send the reply. That goes into slot 1.
             caps: slots([receive(TO_SQUARE)]),

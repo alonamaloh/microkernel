@@ -222,8 +222,11 @@ impl Lock {
     /// `ctx` holds the registers of the thread to continue. See
     /// `Kernel::handle` for exactly what this does.
     ///
-    /// The machine makes all cores' MMUs notice changes to the page tables.
-    /// We still hold the lock then, so nobody can act on the new state before.
+    /// The call ANSWER stands for two others, and we just do both. For the specification,
+    /// these are two entries: the program changes its registers in between, as it could
+    /// have done itself. So everything that we know about any program still holds. The gain
+    /// is that nobody else runs in between, and that no other core has to wake up for the
+    /// client: once the server waits, this core can run it.
     pub fn enter<M: Machine>(
         &self, machine: &M, core: usize, ctx: &mut Context, event: Event) -> (r: Option<Next>)
         requires self.wf(), core < cores(),
@@ -231,16 +234,51 @@ impl Lock {
     {
         let (number, Tracked(mut permission)) = self.acquire();
         let k = self.state.borrow_mut(Tracked(&mut permission));
-        let ghost (before, regs) = (k@, ctx@);
+        let two = matches!(event, Event::SystemCall) && ctx.is_user_mode() && ctx.is_answer();
+        if two { ctx.set_first_call(); }
+        let mut r = self.step(k, machine, core, ctx, event);
+        if two {
+            if let Some(next) = &r {
+                // Only if the same thread continues. Which core to interrupt is decided
+                // anew at the end of the second step.
+                if next.space.is_some() && !next.changed {
+                    ctx.set_second_call();
+                    r = self.step(k, machine, core, ctx, event);
+                }
+            }
+        }
+        self.release(number, Tracked(permission));
+        r
+    }
+
+    /// One step of the specification.
+    ///
+    /// The machine makes all cores' MMUs notice changes to the page tables.
+    /// We still hold the lock then, so nobody can act on the new state before.
+    fn step<M: Machine>(&self, k: &mut Kernel, machine: &M, core: usize, ctx: &mut Context,
+        event: Event) -> (r: Option<Next>)
+        requires core < cores(), old(k).inv(), reachable(self.boot(), old(k)@),
+        ensures
+            final(k).inv(), reachable(self.boot(), final(k)@),
+            match r {
+                None => final(k)@ == old(k)@,
+                Some(next) => {
+                    &&& next.space is Some ==> user_mode(final(ctx)@)
+                    &&& final(k)@ == handle_spec(
+                            old(k)@, core as int, old(ctx)@, event, next.luck@)
+                    &&& !next.changed ==>
+                            final(k)@.current[core as int] == old(k)@.current[core as int]
+                },
+            },
+    {
         let r = k.handle(machine, core, ctx, event);
         if let Some(next) = &r { machine.update_mmu(next.mmu); }
         proof {
             if r is Some {
-                lemma_reachable_step(
-                    self.boot(), before, core as int, regs, event, r.unwrap().luck@);
+                lemma_reachable_step(self.boot(), old(k)@, core as int, old(ctx)@, event,
+                    r.unwrap().luck@);
             }
         }
-        self.release(number, Tracked(permission));
         r
     }
 }

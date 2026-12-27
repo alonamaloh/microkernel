@@ -185,6 +185,24 @@ impl Receiver {
         system_call(Call { number: 3, slot: self.0, into: Some(into.0), ..Default::default() })
     }
 
+    /// Reply to a client, and wait for the next request, like `receive_into`. This is much
+    /// faster than two calls. If the client is not waiting for the reply, it loses it: so no
+    /// client can make us wait.
+    pub fn answer(self, client: Sender, value: u64, into: Sender) -> Result<Message, Error> {
+        let (done, result, received, badge, gift): (u64, u64, u64, u64, u64);
+        unsafe {
+            asm!("svc #0", inout("x7") 25u64 => done, inout("x0") client.0 => result,
+                 inout("x1") value => received, out("x2") badge, in("x3") self.0,
+                 inout("x4") 0u64 => gift, in("x5") 0u64, in("x6") into.0 + 1,
+                 options(nostack));
+        }
+        if done != 3 {
+            // Somebody more important ran after the reply, so the kernel stopped there.
+            return self.receive_into(into);
+        }
+        check(result).map(|_| Message { value: received, badge, gift: gift != 0 })
+    }
+
     /// We have served the device behind this endpoint: it may interrupt again.
     pub fn acknowledge(self) -> Result<(), Error> {
         system_call(Call { number: 6, slot: self.0, ..Default::default() }).map(|_| ())
