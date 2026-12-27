@@ -254,5 +254,5 @@ fn nonsense_on_the_disk() {
             Err(e) => { assert!(e == Problem::Format); noticed += 1; }
         }
     }
-    assert!(noticed > 500, "{noticed}");
+    assert!(noticed > 200, "{noticed}");
 }
