@@ -7,7 +7,8 @@
 //! withdrawn, everything derived from it is gone too, and no number is ever used again.
 //!
 //! This knows nothing about disks. It only computes with paths. That the file system finds
-//! `a/b` inside of `a` is for others to show. (There are never any `..` in our paths.)
+//! `a/b` inside of `a` is for others to show. (There are never any `..` in our paths.) The
+//! network server uses it too: there, a path is like `connect/example.com/80`.
 //!
 //! Read it in this order:
 //!   1. Paths     what it means that one is within another
@@ -289,6 +290,39 @@ impl Table {
         ensures b == self@.handles[i as int].changes(),
     {
         self.handles[i].may_change
+    }
+
+    /// Does the handle at place `i` stand for this complete path, or for something above it?
+    pub fn allows(&self, i: usize, path: &[u8]) -> (b: bool)
+        requires inv(self@), i < SIZE, self@.handles[i as int].live(),
+        ensures b == within(self@.handles[i as int].place(), path@),
+    {
+        let place = self.handles[i].path;
+        assert(place.ok()) by { assert(self@.handles[i as int].has_good_path()); }
+        let n = place.len();
+        if n == 0 { return true; }
+        if path.len() < n { return false; }
+        let mut k: usize = 0;
+        while k < n
+            invariant
+                k <= n, n == place@.len(), n <= path@.len(), place.ok(),
+                place@ == self@.handles[i as int].place(),
+                forall|j: int| 0 <= j < k ==> place@[j] == path@[j],
+            decreases n - k,
+        {
+            if place.get(k) != path[k] {
+                assert(path@.subrange(0, n as int)[k as int] == path@[k as int]);
+                assert(path@[k as int] != place@[k as int]);
+                return false;
+            }
+            k += 1;
+        }
+        assert(path@.subrange(0, n as int) =~= place@);
+        if path.len() == n {
+            assert(path@ =~= place@);
+            return true;
+        }
+        path[n] == SLASH
     }
 
     /// The complete path for what somebody calls `path`, who has the handle at place `i`. By

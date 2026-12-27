@@ -28,10 +28,12 @@ wait_for() { # until this has been printed, but not for ever
     # The Mac is 10.0.2.2 for the system.
     printf 'fetch http://10.0.2.2:%s/long.txt\r' "$ours"
     wait_for 'bytes from 10.0.2.2'
-    printf 'fetch http://10.0.2.2:1/\rserve\rserve /\r'
+    printf 'check welcome.txt +new.txt nothing 10.0.2.2:%s\r' "$ours"
+    wait_for 'everything works'
+    printf 'fetch http://10.0.2.2:1/\rserve /\rserve / :80\r'
     for ((i = 0; i < 600; i++)); do [ -f "$work/done" ] && break; sleep 0.1; done
     # Once the server has ended, its port is free for the next one.
-    printf '\003serve programs &\r'
+    printf '\003serve programs :80 &\r'
     sleep 1
     printf 'stop\r\004'
 } | PORT=$port tests/limit 90 ./boot.sh "${1:-hvf}" "$kernel" >"$log" 2>&1 &
@@ -51,6 +53,9 @@ touch "$work/done"
 wait $system
 fetched=$(grep -c '^line [0-9]* of a longer text' "$log")
 [ "$fetched" = 20000 ] || bad="what the system fetched: $fetched lines of 20000"
+for line in 'I can only connect to where you said' 'everything works'; do
+    grep -q "$line" "$log" || bad="what a program may do: $line"
+done
 grep -q 'which folder may others see' "$log" || bad="serving without permission"
 grep -q 'does not accept this connection' "$log" || bad="a port where nobody listens"
 [ "$(grep -c 'waiting for browsers' "$log")" = 2 ] || bad="a second server"

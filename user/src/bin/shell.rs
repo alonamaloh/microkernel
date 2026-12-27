@@ -9,7 +9,9 @@
 #![no_main]
 
 use core::str::from_utf8;
+use user::network::Network;
 use user::session::{
+    network_argument,
     ALL_SLOTS, ARGUMENTS, END_OF_INPUT, ENTRY, FAILED, GIVEN, HELPER, KEY, LAST_PART, LINE, MEMORY,
     MOST_GIVEN, WAIT,
 };
@@ -31,10 +33,12 @@ const FILE_REPLY: Receiver = Receiver(9);
 const CLOCK: u64 = 10;
 const FILE_BUFFER: u64 = 11;
 const NETWORK: Sender = Sender(12);
+const NETWORK_REPLY: Receiver = Receiver(13);
 /// Acknowledging this "device" switches the machine off.
 const POWER: Receiver = Receiver(14);
 /// From here on, `FOR_EACH` for every thread: see `Shell::slot`. The others come after that.
-const FIRST: u64 = 16;
+const NETWORK_BUFFER: u64 = 16;
+const FIRST: u64 = 17;
 const FOR_EACH: u64 = 12;
 
 // Who sends us something, by badge.
@@ -42,8 +46,6 @@ const FROM_KEYBOARD: u64 = 1;
 const FROM_BUSY: u64 = 2;
 const FROM_PROGRAMS: u64 = 100;
 
-/// The network knows its clients by numbers up to this. We are number 1.
-const NETWORK_CLIENTS: usize = 64;
 /// The programs' own folders are in this one.
 const DATA: &str = "data";
 
@@ -54,6 +56,7 @@ const MOST_SPARE: usize = 1024;
 
 // Where we map things, as page numbers.
 const FILE_BUFFER_AT: usize = 0;
+const NETWORK_BUFFER_AT: usize = 0x100;
 const IMAGE_AT: usize = 0x10_0000;
 const LOADING_AT: usize = 0x20_0000;
 
@@ -80,6 +83,12 @@ impl Text {
         let mut t = Self::EMPTY;
         t.length = s.len().min(t.bytes.len());
         t.bytes[..t.length].copy_from_slice(&s.as_bytes()[..t.length]);
+        t
+    }
+
+    fn number(n: u16) -> Text {
+        let mut t = Self::EMPTY;
+        let _ = core::fmt::Write::write_fmt(&mut t, format_args!("{n}"));
         t
     }
 
@@ -128,6 +137,13 @@ impl Text {
         word[..n].copy_from_slice(&rest[..n]);
         word[7] = n as u8;
         u64::from_le_bytes(word) | if n == rest.len() { LAST_PART } else { 0 }
+    }
+}
+
+impl core::fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.add(s);
+        Ok(())
     }
 }
 
@@ -248,6 +264,8 @@ struct Program {
     arguments: Text,
     /// What it may use on the disk: numbers to withdraw that.
     folders: [Option<u64>; 1 + MOST_GIVEN as usize],
+    /// And in the network.
+    connections: [Option<u64>; MOST_GIVEN as usize],
     memory: Memory,
     loaded: Loaded,
     /// Where helpers begin.
@@ -283,6 +301,7 @@ struct Shell {
     /// Where the next capability that comes with a message goes.
     incoming: u64,
     files: Option<Files>,
+    network: Option<Network>,
 }
 
 impl Shell {
@@ -348,10 +367,7 @@ impl Shell {
         thread.give_with_badge(to_send(CLOCK), badge, 1).unwrap();
         let everything = SEND | RECEIVE | GRANT;
         thread.give(Gift { slot: Self::slot(t, Self::ITS_ENDPOINT), rights: everything }, 2).unwrap();
-        if t + 2 <= NETWORK_CLIENTS {
-            // With the demo, there is no network.
-            let _ = thread.give_with_badge(to_send(NETWORK.0), t as u64 + 2, 6);
-        }
+        let connections = self.give_network(thread, arguments);
         let folders = self.give_files(thread, path, arguments);
         // The program does not need to know about these.
         let mut shown = Text::EMPTY;
@@ -369,7 +385,7 @@ impl Shell {
             Ok(loaded) => {
                 let name = Text::new(path.rsplit('/').next().unwrap_or(path));
                 self.jobs[t] = Job::Program(Program {
-                    name, arguments: shown, folders, memory, loaded, entry: 0,
+                    name, arguments: shown, folders, connections, memory, loaded, entry: 0,
                     wants: Want::Nothing, reply: 0, line: Text::EMPTY, line_is_complete: false,
                     sent: 0,
                 });
@@ -378,6 +394,35 @@ impl Shell {
             // `pages_for` has checked everything that can go wrong.
             Err(e) => panic!("cannot load a program: {e:?}"),
         }
+    }
+
+    /// The same policy for the network: a program may only connect to what the user names, as in
+    /// `http://HOST/PATH` or `HOST:PORT`, or let others connect to a port, as in `:80`.
+    fn give_network(&mut self, thread: Thread, arguments: &str) -> [Option<u64>; MOST_GIVEN as usize] {
+        let mut connections = [None; MOST_GIVEN as usize];
+        let words = arguments.split_whitespace().take(MOST_GIVEN as usize);
+        for (i, (host, port)) in words.map(network_argument).enumerate().filter_map(|(i, n)| Some((i, n?))) {
+            if self.network.is_none() {
+                self.network = Network::meet(NETWORK, NETWORK_REPLY, NETWORK_BUFFER, NETWORK_BUFFER_AT).ok();
+            }
+            let (Some(network), Some(slot)) = (&mut self.network, self.spare.take()) else { break };
+            let mut path = Text::EMPTY;
+            let digits = Text::number(port);
+            for part in if host == "" { ["listen", "", ""] } else { ["connect/", host, ""] } {
+                path.add(part);
+            }
+            path.add("/");
+            path.add(digits.as_str());
+            path.bytes.make_ascii_lowercase();
+            // If the name is too long for us, then it is cut, and allows nothing useful.
+            if let Ok(number) = network.narrow(path.as_str(), slot) {
+                thread.give(Gift { slot, rights: SEND }, GIVEN + i as u64).unwrap();
+                let _ = give_up(slot);
+                connections[i] = Some(number);
+            }
+            self.spare.put_back(slot);
+        }
+        connections
     }
 
     /// This is our policy about files. A program may use a folder of its own, and what the user
@@ -411,7 +456,7 @@ impl Shell {
                 None => (word, false),
             };
             // Most arguments are no files. And `/` is everything.
-            if name != "" {
+            if name != "" && network_argument(word).is_none() {
                 folders[1 + i] = give(name.trim_matches('/'), may_change, GIVEN + i as u64);
             }
         }
@@ -457,8 +502,14 @@ impl Shell {
                 }
             }
         }
-        // Its connections end too. (This fails if there is no network server.)
-        let _ = NETWORK.send(user::network::FORGET << 56 | (t as u64 + 2));
+        // Its connections end too.
+        if let Some(network) = &mut self.network {
+            for number in p.connections.into_iter().flatten() {
+                if let Err(e) = network.withdraw(number) {
+                    println!("taking back connections: {e}");
+                }
+            }
+        }
         // Nobody else may still send there, when the next program uses it.
         revoke(Self::slot(t, Self::ITS_ENDPOINT)).unwrap();
         if self.front == Some(t) {
@@ -817,6 +868,8 @@ fn help() {
     println!("                Ctrl-C stops it, and Ctrl-Z puts it in the background");
     println!("                It may read files and folders that you name after it. With + before");
     println!("                a name, it may change that. Its own folder is data/NAME");
+    println!("                HOST:PORT or http://HOST/ lets it connect to there, and");
+    println!("                :PORT lets others connect to it");
     println!("programs        shows which programs are running");
     println!("front [NUMBER]  brings one of them to the front, so that it gets the keys");
     println!("stop [NUMBER]   stops one of them");
@@ -843,7 +896,7 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         free: FreeMemory { pieces: [Memory { slot: 0, pages: 0, first: 0 }; MOST_PIECES], count: 1 },
         borrowed: [None; MOST_PIECES],
         typed: Typed { keys: [0; 256], first: 0, count: 0, has_ended: false },
-        front: None, incoming: 0, files: None,
+        front: None, incoming: 0, files: None, network: None,
     };
     let shell = unsafe { &mut *(&raw mut SHELL) };
     // Each thread needs slots, both of its own and of ours, and an endpoint.

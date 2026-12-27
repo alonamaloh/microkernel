@@ -4,20 +4,24 @@
 //! The protocols themselves come from the library smoltcp. As with the disk, the card can
 //! access nothing but the pages that we lend it.
 //!
+//! Each client has a handle, as with the file server, which says what it may do. It stands for
+//! a path like `connect/example.com/80` or `listen/80`, or for the beginning of one.
+//!
 //! We wait at one endpoint for everything: packets, requests, and that some time has passed.
 //! After each of these, we look whether something can go on that a client waits for.
 #![no_std]
 #![no_main]
 
+use core::fmt::Write;
 use core::sync::atomic::Ordering::SeqCst;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::socket::{dhcpv4, dns, tcp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{DnsQueryType, EthernetAddress, IpAddress, IpCidr, Ipv4Address};
-use user::network::{NetError, ACCEPT, ADDRESS, CLOSE, CONNECT, DATA_AT, FAILED, FORGET, LISTEN};
-use user::network::{BUFFER_PAGES, MEET, RECEIVE_DATA, REQUEST, SEND_DATA};
-use user::{give_up, println, stop, Clock, LiveView, Memory, Receiver, Registers, Sender, Slots};
+use user::network::{NetError, ACCEPT, ADDRESS, CLOSE, CONNECT, DATA_AT, FAILED, LISTEN};
+use user::network::{BUFFER_PAGES, COLLECT, MEET, NARROW, RECEIVE_DATA, REQUEST, SEND_DATA, WITHDRAW};
+use user::{give_up, stop, table_of_handles, Gift, GRANT, SEND, TABLE_PAGES, Clock, LiveView, Memory, Receiver, Registers, Sender, Slots};
 use user::{Thread, Threads, NEWS, PAGE_SIZE, SLOTS};
 
 // Our slots:
@@ -35,10 +39,9 @@ const AFTER_TABLES: u64 = 12;
 /// From here on, a buffer for each client, and then the memory that is left.
 const FIRST_BUFFER: u64 = 16;
 /// From here on, slots for the capabilities to answer clients, and one more.
-const FIRST_REPLY: u64 = FIRST_BUFFER + CLIENTS as u64 + 1;
+const FIRST_REPLY: u64 = FIRST_BUFFER + CLIENTS as u64 + 2;
 
 const DEVICE_BIT: u64 = 1 << 63;
-const SHELL: usize = 0;
 
 const CLIENTS: usize = 64;
 const CONNECTIONS: usize = 64;
@@ -296,6 +299,10 @@ enum Use {
 }
 
 struct Client {
+    /// Its handle: the place in the table. `None` if nobody uses this.
+    handle: Option<usize>,
+    /// The number of the handle that it has just made.
+    made: Option<u64>,
     buffer: Memory,
     reply: u64,
     /// What it is waiting for.
@@ -317,6 +324,7 @@ enum Want {
 type Answer = Result<usize, NetError>;
 
 struct Network {
+    table: handles::Table,
     sockets: SocketSet<'static>,
     handles: [SocketHandle; CONNECTIONS],
     uses: [Use; CONNECTIONS],
@@ -328,6 +336,7 @@ struct Network {
 
 /// Where we map the buffers of clients, as page numbers, one at a time.
 const CLIENT_AT: usize = 0x1000;
+const TABLE_AT: usize = 0x1800;
 const SOCKETS_AT: usize = 0x2000;
 
 impl Network {
@@ -392,6 +401,42 @@ impl Network {
         }
     }
 
+    /// May this client do that? The rest of the path is a host and a port, or only a port.
+    fn is_allowed(&self, client: usize, kind: &str, host: &str, port: u16) -> bool {
+        let mut path = Path { bytes: [0; 300], length: 0 };
+        let ok = if host == "" { write!(path, "{kind}/{port}") } else { write!(path, "{kind}/{host}/{port}") };
+        let Some(handle) = self.clients[client].handle.filter(|_| ok.is_ok()) else { return false };
+        // Names of hosts mean the same in large and small letters.
+        path.bytes.make_ascii_lowercase();
+        !host.contains('/') && self.table.allows(handle, &path.bytes[..path.length])
+    }
+
+    fn withdraw(&mut self, by: usize, badge: u64) -> Result<(), NetError> {
+        let mut gone = [false; handles::SIZE];
+        let place = self.table.find(badge).ok_or(NetError::NotAllowed)?;
+        if !self.table.withdraw(by, place, &mut gone) {
+            return Err(NetError::NotAllowed);
+        }
+        for client in 0..CLIENTS {
+            if self.clients[client].handle.is_some_and(|h| gone[h]) {
+                self.forget(client);
+                self.clients[client].handle = None;
+                self.clients[client].buffer.take_back(true).unwrap();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whoever has this handle meets us, perhaps not for the first time.
+    fn meet(&mut self, handle: usize) -> Option<usize> {
+        let client = self.clients.iter().position(|c| c.handle == Some(handle))
+            .or_else(|| self.clients.iter().position(|c| c.handle.is_none()))?;
+        self.forget(client);
+        self.clients[client].handle = Some(handle);
+        self.clients[client].made = None;
+        Some(client)
+    }
+
     /// Start with what this client wants: either there is an answer at once, or something to
     /// wait for.
     fn start(&mut self, iface: &mut Interface, client: usize, buffer: &mut [u8]) -> Result<Result<Want, usize>, NetError> {
@@ -401,7 +446,10 @@ impl Network {
         match what {
             CONNECT => {
                 let name = buffer[DATA_AT..].get(..b).and_then(|n| core::str::from_utf8(n).ok());
-                let name = name.filter(|_| port != 0).ok_or(NetError::BadRequest)?;
+                let name = name.filter(|n| port != 0 && *n != "").ok_or(NetError::BadRequest)?;
+                if !self.is_allowed(client, "connect", name, port) {
+                    return Err(NetError::NotAllowed);
+                }
                 if iface.ipv4_addr().is_none() {
                     return Err(NetError::NoNetwork);
                 }
@@ -416,6 +464,9 @@ impl Network {
                 }
             }
             LISTEN => {
+                if !self.is_allowed(client, "listen", "", port) {
+                    return Err(NetError::NotAllowed);
+                }
                 let taken = |u: &Use| matches!(u, Use::Listening(_, p) if *p == port);
                 if port == 0 || self.uses.iter().any(taken) {
                     return Err(NetError::BadRequest);
@@ -432,6 +483,17 @@ impl Network {
                 let i = self.check(client, a)?;
                 self.close(i);
                 Ok(Err(0))
+            }
+            NARROW => {
+                let path = buffer[DATA_AT..].get(..b).ok_or(NetError::BadRequest)?;
+                let handle = self.clients[client].handle.ok_or(NetError::NotAllowed)?;
+                let badge = self.table.derive(handle, path, true).ok_or(NetError::TooMany)?;
+                self.clients[client].made = Some(badge);
+                Ok(Err(badge as usize))
+            }
+            WITHDRAW => {
+                let handle = self.clients[client].handle.ok_or(NetError::NotAllowed)?;
+                self.withdraw(handle, a as u64).map(|_| Err(0))
             }
             ADDRESS => {
                 let address = iface.ipv4_addr().ok_or(NetError::NoNetwork)?;
@@ -563,6 +625,21 @@ impl Network {
     }
 }
 
+/// Text that we put together.
+struct Path {
+    bytes: [u8; 300],
+    length: usize,
+}
+
+impl Write for Path {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let place = self.bytes.get_mut(self.length..self.length + s.len()).ok_or(core::fmt::Error)?;
+        place.copy_from_slice(s.as_bytes());
+        self.length += s.len();
+        Ok(())
+    }
+}
+
 /// Without a card, all we can do is to say so.
 fn serve_without_card() -> ! {
     let mut next = EVENTS.receive_into(Sender(FIRST_REPLY));
@@ -583,9 +660,12 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
     let clients = core::array::from_fn(|i| {
         let (buffer, others) = rest.split(BUFFER_PAGES, FIRST_BUFFER + i as u64).unwrap();
         rest = others;
-        Client { buffer, reply: FIRST_REPLY + i as u64, wants: None }
+        Client { handle: None, made: None, buffer, reply: FIRST_REPLY + i as u64, wants: None }
     });
-    let (memory, _) = rest.split(2 * CONNECTIONS * BUFFER / PAGE_SIZE, FIRST_BUFFER + CLIENTS as u64).unwrap();
+    let after = FIRST_BUFFER + CLIENTS as u64;
+    let (table, rest) = rest.split(TABLE_PAGES, after).unwrap();
+    let table = table_of_handles(table, TABLE_AT).unwrap();
+    let (memory, _) = rest.split(2 * CONNECTIONS * BUFFER / PAGE_SIZE, after + 1).unwrap();
     let mut view = memory.write(memory.good_place(SOCKETS_AT)).unwrap();
     let buffers: &'static mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(view.as_mut_ptr(), view.len()) };
@@ -619,7 +699,7 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
     });
     let net = unsafe {
         (*(&raw mut NETWORK)).insert(Network {
-            sockets, handles, uses: [Use::Free; CONNECTIONS], dns, dhcp, clients,
+            table, sockets, handles, uses: [Use::Free; CONNECTIONS], dns, dhcp, clients,
             next_port: 49152 + (CLOCK.now().unwrap_or(0) / 1000 % 10000) as u16,
         })
     };
@@ -663,23 +743,41 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
             }
             continue;
         }
-        let client = (message.badge as usize).wrapping_sub(1);
-        if client == SHELL && message.value >> 56 == FORGET {
-            // The program with this badge has ended.
-            let gone = (message.value as usize & 0xffff).wrapping_sub(1);
-            if gone < CLIENTS {
-                net.forget(gone);
-            }
+        if !message.gift {
             continue;
         }
-        if client >= CLIENTS || !message.gift {
-            continue;
-        }
-        if message.value == MEET {
-            net.forget(client);
-        } else if net.clients[client].wants.is_some() {
-            println!("a client has two requests at the same time");
+        let refuse = |e: NetError| {
+            let _ = Sender(incoming).try_send(FAILED + e as u64);
             let _ = give_up(incoming);
+        };
+        let Some(handle) = net.table.find(message.badge) else {
+            refuse(NetError::NotAllowed);
+            continue;
+        };
+        let known = if message.value == MEET {
+            net.meet(handle)
+        } else {
+            net.clients.iter().position(|c| c.handle == Some(handle))
+        };
+        let Some(client) = known else {
+            refuse(NetError::TooMany);
+            continue;
+        };
+        if net.clients[client].wants.is_some() {
+            // It has another request already.
+            refuse(NetError::BadRequest);
+            continue;
+        }
+        if message.value == COLLECT {
+            // Whoever gets this may pass it on.
+            match net.clients[client].made.take() {
+                Some(badge) => {
+                    let gift = Gift { slot: EVENTS.0, rights: SEND | GRANT };
+                    let _ = Sender(incoming).try_send_with_badge(0, gift, badge);
+                    let _ = give_up(incoming);
+                }
+                None => refuse(NetError::BadRequest),
+            }
             continue;
         }
         core::mem::swap(&mut incoming, &mut net.clients[client].reply);

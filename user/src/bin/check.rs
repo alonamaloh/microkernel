@@ -4,6 +4,7 @@
 #![no_main]
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use user::network::NetError;
 use user::session::{self, Helpers, CLOCK, OWN};
 use user::{exit, println, FileError, Files, Sender, NEWS};
 
@@ -99,6 +100,33 @@ fn check_given() {
     println!("I can use the files that you have named");
 }
 
+/// The fourth argument is like `HOST:PORT`: we may connect to there, and nothing else.
+fn check_network(word: &str) {
+    let (host, port) = session::network_argument(word).unwrap();
+    let mut network = session::given_network(3).unwrap();
+    for _ in 0..50 {
+        if network.address().is_ok() {
+            break;
+        }
+        CLOCK.sleep(100 * MS).unwrap();
+    }
+    for (other, p) in [(host, port + 1), (host, port / 10), ("example.com", port), ("10.0.2.3", port),
+        ("10.0.2", port), ("10.0.2.2.", port), ("10.0.2.2/", port), ("../connect/10.0.2.2", port)] {
+        assert_eq!(network.connect(other, p).err(), Some(NetError::NotAllowed), "{other}:{p}");
+    }
+    for p in [80, port] {
+        assert_eq!(network.listen(p), Err(NetError::NotAllowed));
+    }
+    for number in 0..2000 {
+        assert_eq!(network.withdraw(number), Err(NetError::NotAllowed));
+    }
+    // The third argument allows nothing.
+    assert_eq!(session::given_network(2).err(), Some(NetError::NotAllowed));
+    let c = network.connect(host, port).unwrap();
+    network.close(c).unwrap();
+    println!("I can only connect to where you said");
+}
+
 fn check_memory() {
     let slot = 18;
     let memory = session::memory(1000, slot).unwrap();
@@ -129,11 +157,15 @@ fn check_helpers() {
 #[no_mangle]
 extern "C" fn main() -> ! {
     let mut buffer = [0; 100];
-    println!("my arguments are \"{}\"", session::arguments(&mut buffer));
+    let arguments = session::arguments(&mut buffer);
+    println!("my arguments are \"{arguments}\"");
     check_clock();
     check_files();
     if session::given(0).is_ok() {
         check_given();
+    }
+    if let Some(word) = arguments.split_whitespace().nth(3) {
+        check_network(word);
     }
     check_memory();
     check_helpers();

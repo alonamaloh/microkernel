@@ -12,10 +12,10 @@
 #![no_main]
 
 use fat::{Entry, Error, NewFile, Sectors, Volume};
-use handles::{Handle, Path, Table};
+use handles::{Path, Table};
 use user::file_request::*;
-use user::{println, stop, Disk, FileError, Gift, Memory, Receiver, Sender};
-use user::{FILE_BUFFER_PAGES, GRANT, PAGE_SIZE, SEND};
+use user::{println, stop, table_of_handles, Disk, FileError, Gift, Memory, Receiver, Sender};
+use user::{FILE_BUFFER_PAGES, GRANT, SEND, TABLE_PAGES};
 
 // Our slots:
 /// We own this endpoint.
@@ -28,8 +28,6 @@ const CLIENT: Sender = Sender(7);
 /// From here on, the buffers. (Slot 15 is special: see `LAST_WORDS`.)
 const FIRST_BUFFER: u64 = 16;
 const MOST_CLIENTS: usize = 64;
-
-const TABLE_PAGES: usize = 80;
 
 // Where we map things, as page numbers.
 const BUFFER_AT: usize = 1000;
@@ -262,14 +260,7 @@ extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo:
     let pages = TABLE_PAGES + (count + 1) * FILE_BUFFER_PAGES;
     let memory = Memory { slot: MEMORY, pages, first: 0 };
     let (table, mut memory) = memory.split(TABLE_PAGES, FIRST_BUFFER + MOST_CLIENTS as u64).unwrap();
-    let mut view = table.write(TABLE_AT).unwrap();
-    const { assert!(core::mem::size_of::<Handle>() * handles::SIZE <= TABLE_PAGES * PAGE_SIZE) };
-    let place = view.as_mut_ptr().cast::<Handle>();
-    core::mem::forget(view);
-    let entries: &'static mut [Handle] = unsafe {
-        (0..handles::SIZE).for_each(|i| place.add(i).write(Handle::nothing()));
-        core::slice::from_raw_parts_mut(place, handles::SIZE)
-    };
+    let table = table_of_handles(table, TABLE_AT).unwrap();
     // All of this together would be too much for our stack.
     static mut KNOWN: [Client; MOST_CLIENTS] = [const {
         Client { handle: None, buffer: Memory::page(0), last: None, new: None, made: None }
@@ -287,7 +278,7 @@ extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo:
     }
     static mut SERVER: Option<Server> = None;
     let server = unsafe { &mut *(&raw mut SERVER) }
-        .insert(Server { table: Table::new(entries), clients, volume });
+        .insert(Server { table, clients, volume });
 
     let mut next = CLIENTS.receive_into(CLIENT);
     loop {

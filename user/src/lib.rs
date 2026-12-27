@@ -154,6 +154,16 @@ impl Sender {
         .map(|_| ())
     }
 
+    /// The same for a capability for an endpoint that we own: the copy has this badge.
+    pub fn try_send_with_badge(self, value: u64, gift: Gift, badge: u64) -> Result<(), Error> {
+        let result: u64;
+        unsafe {
+            asm!("svc #0", in("x7") 2u64, in("x1") value, in("x2") badge, in("x4") gift.slot + 1,
+                 in("x5") gift.rights | 16, inout("x0") self.0 => result, options(nostack));
+        }
+        check(result)
+    }
+
     /// Send, then wait for the answer on `reply`, in one step. The server gets
     /// a copy of `reply` that only allows sending, to answer with.
     pub fn call(self, value: u64, reply: Receiver) -> Result<u64, Error> {
@@ -1103,6 +1113,23 @@ pub mod disk_request {
     pub const FAILED: u64 = u64::MAX;
 }
 
+/// How much memory a table of handles needs.
+pub const TABLE_PAGES: usize = 80;
+
+/// A table of handles, for a server, with one for everything: see the library `handles`. The
+/// memory stays mapped at `place` for ever.
+pub fn table_of_handles(memory: Memory, place: usize) -> Result<handles::Table, Error> {
+    const { assert!(size_of::<handles::Handle>() * handles::SIZE <= TABLE_PAGES * PAGE_SIZE) };
+    assert!(memory.pages >= TABLE_PAGES);
+    let mut view = memory.write(place)?;
+    let place = view.as_mut_ptr().cast::<handles::Handle>();
+    core::mem::forget(view);
+    Ok(handles::Table::new(unsafe {
+        (0..handles::SIZE).for_each(|i| place.add(i).write(handles::Handle::nothing()));
+        core::slice::from_raw_parts_mut(place, handles::SIZE)
+    }))
+}
+
 /// How large each of the two buffers is.
 pub const DISK_BUFFER_PAGES: usize = 64;
 
@@ -1650,14 +1677,12 @@ pub mod session {
     pub const FILE_SERVER: Sender = Sender(3);
     pub const SHELL: Sender = Sender(4);
     pub const FILE_BUFFER: u64 = 5;
-    pub const NETWORK_SERVER: Sender = Sender(6);
-    pub const NETWORK_BUFFER: u64 = 7;
     /// These are empty, for whatever the program likes: up to 10, and from 16 on.
-    pub const FIRST_FREE: u64 = 8;
+    pub const FIRST_FREE: u64 = 6;
     /// How many slots it has.
     pub const ALL_SLOTS: u64 = 48;
-    /// If one of the first arguments names a file or a folder, then the program may use that:
-    /// the capabilities are here. The slots after these are for the buffers.
+    /// If one of the first arguments names a file, a folder, or something in the network, then
+    /// the program may use that: the capabilities are here. The slots after these are for the buffers.
     pub const GIVEN: u64 = 40;
     pub const MOST_GIVEN: u64 = 4;
 
@@ -1746,8 +1771,32 @@ pub mod session {
         Files::connect(Sender(GIVEN + i), OWN, GIVEN + MOST_GIVEN + i, place)
     }
 
-    pub fn network() -> Result<network::Network, network::NetError> {
-        network::Network::meet(NETWORK_SERVER, OWN, NETWORK_BUFFER, (1 << 20) + 64)
+    /// The connections that the argument with this number allows, from 0: to other computers,
+    /// if it is like `http://HOST/PATH` or `HOST:PORT`, or from others, if it is like `:80`.
+    pub fn given_network(argument: usize) -> Result<network::Network, network::NetError> {
+        let i = argument as u64;
+        if i >= MOST_GIVEN {
+            return Err(network::NetError::NotAllowed);
+        }
+        let place = (1 << 20) + (4 + argument) * 32;
+        network::Network::meet(Sender(GIVEN + i), OWN, GIVEN + MOST_GIVEN + i, place)
+    }
+
+    /// What such an argument means: a host, and a port. Nothing before the `:` means that
+    /// others may connect to us.
+    pub fn network_argument(word: &str) -> Option<(&str, u16)> {
+        let (place, is_web) = match word.strip_prefix("http://") {
+            Some(rest) => (rest.split('/').next()?, true),
+            None => (word, false),
+        };
+        match place.rsplit_once(':') {
+            Some((host, port)) if !host.contains([':', '/']) => {
+                let port = port.parse().ok().filter(|p| *p != 0)?;
+                (host != "" || !is_web).then_some((host, port))
+            }
+            None if is_web && place != "" => Some((place, 80)),
+            _ => None,
+        }
     }
 
     /// Borrow more memory, until we end. It comes into this slot.
@@ -1822,8 +1871,8 @@ pub mod network {
     // Values of messages:
     pub const MEET: u64 = 0;
     pub const REQUEST: u64 = 1;
-    /// In the upper 8 bits, and only for the shell: the client with this badge has gone.
-    pub const FORGET: u64 = 2;
+    /// Get the capability for the handle that we have just made with `NARROW`.
+    pub const COLLECT: u64 = 2;
 
     // What a request asks for. Then come two numbers, with 8 bytes each.
     /// A port, and the length of the host's name, which comes after that. The answer is the
@@ -1841,6 +1890,12 @@ pub mod network {
     pub const CLOSE: u64 = 5;
     /// Our address: 4 bytes.
     pub const ADDRESS: u64 = 6;
+    /// Make a handle for somebody else that allows less than ours: the second number is the
+    /// length of a path. `connect/HOST/PORT` is for connections to there, `listen/PORT` for
+    /// connections from others, and shorter paths are for all that begins like that.
+    pub const NARROW: u64 = 7;
+    /// End the handle with this number, which has to come from ours, and its connections.
+    pub const WITHDRAW: u64 = 8;
     pub const DATA_AT: usize = 24;
 
     /// Larger answers are errors: this and the numbers in `NetError`.
@@ -1858,6 +1913,22 @@ pub mod network {
         /// There are too many connections already.
         TooMany = 5,
         BadRequest = 6,
+        /// Nobody has given us the right to do this.
+        NotAllowed = 7,
+    }
+
+    impl NetError {
+        fn from_number(n: u64) -> NetError {
+            match n.wrapping_sub(FAILED) {
+                2 => NetError::UnknownHost,
+                3 => NetError::Unreachable,
+                4 => NetError::Closed,
+                5 => NetError::TooMany,
+                6 => NetError::BadRequest,
+                7 => NetError::NotAllowed,
+                _ => NetError::NoNetwork,
+            }
+        }
     }
 
     impl fmt::Display for NetError {
@@ -1869,6 +1940,7 @@ pub mod network {
                 NetError::Closed => "the connection is closed",
                 NetError::TooMany => "there are too many connections",
                 NetError::BadRequest => "the network server does not understand this",
+                NetError::NotAllowed => "this connection is not allowed",
             })
         }
     }
@@ -1890,7 +1962,9 @@ pub mod network {
             let buffer = Memory { slot, pages: BUFFER_PAGES, first: 0 };
             match server.call_into(MEET, reply, slot) {
                 Ok(m) if m.value == 0 && m.gift => Ok(Network { server, reply, buffer, place }),
-                _ => Err(NetError::NoNetwork),
+                Ok(m) => Err(NetError::from_number(m.value)),
+                Err(Error::NoCapability) => Err(NetError::NotAllowed),
+                Err(_) => Err(NetError::NoNetwork),
             }
         }
 
@@ -1904,16 +1978,24 @@ pub mod network {
             }
             match self.server.call_into(REQUEST, self.reply, self.buffer.slot) {
                 Ok(m) if m.value < FAILED => Ok(m.value as usize),
-                Ok(m) => Err(match m.value - FAILED {
-                    2 => NetError::UnknownHost,
-                    3 => NetError::Unreachable,
-                    4 => NetError::Closed,
-                    5 => NetError::TooMany,
-                    6 => NetError::BadRequest,
-                    _ => NetError::NoNetwork,
-                }),
+                Ok(m) => Err(NetError::from_number(m.value)),
                 Err(_) => Err(NetError::NoNetwork),
             }
+        }
+
+        /// Make a capability for somebody else, in our slot `into`, which allows only what
+        /// this path says: see `NARROW`. Returns a number for `withdraw`.
+        pub fn narrow(&mut self, path: &str, into: u64) -> Result<u64, NetError> {
+            let number = self.ask(NARROW, 0, path.len() as u64, path.as_bytes())?;
+            match self.server.call_into(COLLECT, self.reply, into) {
+                Ok(m) if m.value == 0 && m.gift => Ok(number as u64),
+                _ => Err(NetError::NoNetwork),
+            }
+        }
+
+        /// Nobody can use this any more, nor anything that was made from it.
+        pub fn withdraw(&mut self, number: u64) -> Result<(), NetError> {
+            self.ask(WITHDRAW, number, 0, &[]).map(|_| ())
         }
 
         /// Connect to a port of another computer, by its name or its address.

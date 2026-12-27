@@ -1,5 +1,5 @@
-//! A program on the disk that is a small web server: `serve FOLDER`, or `serve / &` for the
-//! whole disk. It can show nothing but the folder that you name. With `PORT=8080 ./boot.sh`, a browser on the Mac finds it at
+//! A program on the disk that is a small web server: `serve FOLDER :80`, or `serve / :80 &` for
+//! the whole disk. It can show nothing but the folder that you name. With `PORT=8080 ./boot.sh`, a browser on the Mac finds it at
 //! http://localhost:8080.
 #![no_std]
 #![no_main]
@@ -7,8 +7,6 @@
 use core::fmt::Write;
 use user::network::{Connection, NetError, Network};
 use user::{exit, println, session, FileError, Files};
-
-const PORT: u16 = 80;
 
 /// What we send, in pieces of a useful size.
 struct Page<'a> {
@@ -156,12 +154,14 @@ fn answer(network: &mut Network, files: &mut Files, c: Connection) -> Result<(),
     page.result
 }
 
-fn serve() -> Result<(), NetError> {
-    let mut network = session::network()?;
+const USAGE: &str = "which folder may others see, and on which port? For example: serve / :80";
+
+fn serve(port: u16) -> Result<(), NetError> {
+    let mut network = session::given_network(1)?;
     let mut files = match session::given(0) {
         Ok(files) => files,
         Err(FileError::NotAllowed) => {
-            println!("which folder may others see? For example: serve programs, or serve /");
+            println!("{USAGE}");
             return Ok(());
         }
         Err(e) => {
@@ -169,10 +169,10 @@ fn serve() -> Result<(), NetError> {
             return Ok(());
         }
     };
-    network.listen(PORT)?;
-    println!("waiting for browsers on port {PORT}. Ctrl-C ends this");
+    network.listen(port)?;
+    println!("waiting for browsers on port {port}. Ctrl-C ends this");
     loop {
-        let c = network.accept(PORT)?;
+        let c = network.accept(port)?;
         // If one connection fails, others may still work.
         let _ = answer(&mut network, &mut files, c);
         let _ = network.close(c);
@@ -181,8 +181,15 @@ fn serve() -> Result<(), NetError> {
 
 #[no_mangle]
 extern "C" fn main() -> ! {
-    if let Err(e) = serve() {
-        println!("{e}");
+    let mut buffer = [0; 200];
+    let port = session::arguments(&mut buffer).split_whitespace().nth(1).and_then(session::network_argument);
+    match port {
+        Some(("", port)) => {
+            if let Err(e) = serve(port) {
+                println!("{e}");
+            }
+        }
+        _ => println!("{USAGE}"),
     }
     exit()
 }

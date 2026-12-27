@@ -275,8 +275,6 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List 
     // The tests with the demo need no network. With it, the system would never end by itself,
     // as they expect.
     if !demo {
-        // An endpoint that somebody else owns: the shell, which gives badges to clients.
-        let events = Cap { grant: true, receive: true, ..send(TO_NETWORK, 0).unwrap() };
         let caps = slots([
             send(TO_CONSOLE, 5),
             Supplies::range(Kind::Threads, network_space..network_space + 1),
@@ -286,7 +284,8 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List 
             page(free_page!(), true),
             page(free_page!(), true),
             registers(pci::Kind::Network),
-            Some(events),
+            // It decides which badges there are, as the file server does.
+            own(TO_NETWORK),
             send(TO_CLOCK, 2),
             own(CLOCK_TO_NETWORK),
             l.supplies.memory(64, true),
@@ -321,7 +320,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize) -> List 
         // 11 is for its files.
         None,
         // If nobody listened there, then the shell would wait for ever.
-        if demo { None } else { own_to_send(TO_NETWORK, 1) },
+        if demo { None } else { Some(Cap { grant: true, ..send(TO_NETWORK, 1).unwrap() }) },
         own(NETWORK_TO_SHELL),
         if demo { None } else { receive(POWER) },
     ]);

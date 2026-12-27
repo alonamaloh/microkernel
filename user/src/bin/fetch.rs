@@ -23,7 +23,7 @@ impl Write for Text {
 }
 
 fn fetch(host: &str, port: u16, path: &str) -> Result<(), NetError> {
-    let mut network = session::network()?;
+    let mut network = session::given_network(0)?;
     // Right after the start, we may not have an address yet.
     for _ in 0..50 {
         if network.address() != Err(NetError::NoNetwork) {
@@ -59,16 +59,14 @@ fn fetch(host: &str, port: u16, path: &str) -> Result<(), NetError> {
 extern "C" fn main() -> ! {
     let mut buffer = [0; 300];
     let address = session::arguments(&mut buffer);
-    let rest = address.strip_prefix("http://").unwrap_or(address);
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (name, port) = match host.split_once(':') {
-        Some((name, port)) => (name, port.parse().unwrap_or(0)),
-        None => (host, 80),
-    };
-    if name == "" || name == "https" || port == 0 {
-        println!("usage: fetch http://HOST[:PORT]/PATH");
-    } else if let Err(e) = fetch(name, port, path) {
-        println!("{e}");
+    let path = address.strip_prefix("http://").and_then(|a| a.split_once('/')).map_or("", |a| a.1);
+    match session::network_argument(address) {
+        Some((host, port)) if host != "" => {
+            if let Err(e) = fetch(host, port, path) {
+                println!("{e}");
+            }
+        }
+        _ => println!("usage: fetch http://HOST[:PORT]/PATH"),
     }
     exit()
 }
