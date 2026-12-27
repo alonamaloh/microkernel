@@ -37,20 +37,20 @@ For the other two, we have only pieces: the theorems about the kernel, and the r
 
 If something here is wrong, then they may not be true for the real machine.
 
-- [ ] **Our unverified code in the kernel**, about 1,900 lines:
+- [ ] **Our unverified code in the kernel**, about 1,880 lines:
 
   | File | Lines | If it is wrong |
   |---|---|---|
   | `boot.s` | 230 | Registers of one program could reach another, or anything else |
   | `machine.rs`, `cores.rs` | 419 | Old translations stay in use, or two cores are in the kernel at once |
   | `mmu.rs`, `image.rs` | 252 | Programs start with the wrong memory |
-  | `iommu.rs`, `pci.rs` | 221 | A device reaches memory that it should not |
+  | `iommu.rs`, `pci.rs` | 200 | A device reaches memory that it should not. (What we write into the IOMMU's tables, and when, is proved: `streams.rs`) |
   | `device_tree.rs`, `log.rs` | 172 | We misunderstand the machine, or a message gets lost |
   | `main.rs` | 331 | What the verified part decides is not what happens |
   | `programs.rs` | 316 | It is the policy: somebody gets too many rights at the start. (Not over the file server: verified code checks that.) |
 
 - [ ] **Our description of the hardware**, in the verified files: what the MMU does with a table,
-      and what a core or a device can do between two system calls. At every boot, we compare the
+      what the IOMMU reads and remembers, and what a core or a device can do between two system calls. At every boot, we compare the
       first with the real MMU for many addresses.
 - [ ] **The Rust compiler**, and the linker. We prove things about the source, not about the
       machine code.

@@ -6,16 +6,21 @@
 //! that gets page tables, the kernel tells us, and only then can the device access what
 //! is mapped there.
 //!
+//! What we write into its tables, and in which order, is verified: see streams.rs. Here are only the
+//! registers, the memory, and the commands.
+//!
 //! After boot, all of this happens while we hold the kernel lock.
 
 use crate::device_tree;
 use crate::machine::{self, device_read, device_write};
 use kernel::ipc::Lost;
+use kernel::streams::{Hardware, Streams, Word, STREAMS};
+use kernel::Ghost;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Every device on PCI bus 0 has a number, its stream.
-const STREAMS: usize = 256;
+// Every device on PCI bus 0 has a number, its stream.
 const COMMANDS: usize = 256;
 
 /// What the IOMMU reads from memory.
@@ -45,13 +50,12 @@ static REGISTERS: AtomicU64 = AtomicU64::new(0);
 static TABLES: AtomicU64 = AtomicU64::new(0);
 /// How many commands we have given.
 static GIVEN: AtomicU64 = AtomicU64::new(0);
-/// Which streams use which address space: 0 for none, or 1 + the number.
-static SPACES: [AtomicUsize; STREAMS] = [const { AtomicUsize::new(0) }; STREAMS];
-/// How many streams are not blocked.
-static OPEN: AtomicUsize = AtomicUsize::new(0);
+/// Which device belongs to which address space. We only use this while we hold the kernel lock, or at boot.
+struct State(UnsafeCell<Option<Streams>>);
+unsafe impl Sync for State {}
+static STATE: State = State(UnsafeCell::new(None));
 
-/// What the first word for a stream says if it can access nothing.
-const BLOCKED: u64 = 1;
+fn streams() -> Option<&'static mut Streams> { unsafe { (*STATE.0.get()).as_mut() } }
 
 // Its registers.
 const CONTROL: u64 = 0x20;
@@ -115,9 +119,6 @@ pub fn start(memory: &'static Tables) {
     };
     REGISTERS.store(base, Relaxed);
     TABLES.store(physical(memory), Relaxed);
-    for stream in &memory.streams {
-        stream[0].store(BLOCKED, Relaxed);
-    }
     let write = |register: u64, value: u64| {
         device_write(base + register, value as u32);
         device_write(base + register + 4, (value >> 32) as u32);
@@ -131,7 +132,8 @@ pub fn start(memory: &'static Tables) {
     device_write(base + COMMANDS_GIVEN, 0);
     device_write(base + COMMANDS_DONE, 0);
     control(1 << 3); // obey commands
-    command(&[FORGET_CONFIGURATION, FORGET_TRANSLATIONS]);
+    // Now it can forget what it may know from before. It blocks everything.
+    unsafe { *STATE.0.get() = Some(Streams::start(&mut Iommu)) };
     control(1 << 3 | 1); // from now on, check all accesses
 }
 
@@ -139,61 +141,42 @@ pub fn is_running() -> bool {
     REGISTERS.load(Relaxed) != 0
 }
 
+/// What the verified code needs from us.
+struct Iommu;
+
+impl Hardware for Iommu {
+    fn context_address(&self, n: usize) -> u64 { physical(&tables().contexts[n]) }
+
+    fn set(&mut self, n: usize, which: Word, word: u64, _: Ghost<Option<u64>>) {
+        let (entry, context) = (&tables().streams[n], &tables().contexts[n]);
+        let place = match which {
+            Word::First => &entry[0],
+            Word::Second => &entry[1],
+            Word::Format => &context[0],
+            Word::Root => &context[1],
+            Word::Kinds => &context[3],
+        };
+        place.store(word, Relaxed);
+        // The IOMMU sees this before whatever we write next.
+        unsafe { asm!("dsb ish") };
+    }
+
+    fn forget_all(&mut self) { command(&[FORGET_CONFIGURATION, FORGET_TRANSLATIONS]); }
+
+    fn forget_translations(&mut self) { command(&[FORGET_TRANSLATIONS]); }
+}
+
 /// From now on, this device uses this address space, which has no page tables yet.
 pub fn connect(stream: u64, space: usize) {
-    SPACES[stream as usize].store(space + 1, Relaxed);
+    streams().unwrap().connect::<Iommu>(Ghost::assume_new_fallback(|| unreachable!()), stream as usize, space);
 }
 
 /// Make sure that no device uses an old translation of these address spaces any more.
 pub fn forget_translations(lost: Lost) {
-    // Usually no device uses any of them. Talking to the IOMMU is slow, so avoid it.
-    let mut left = OPEN.load(Relaxed);
-    for (stream, user) in SPACES.iter().enumerate() {
-        if left == 0 {
-            return;
-        }
-        if tables().streams[stream][0].load(Relaxed) != BLOCKED {
-            left -= 1;
-            let space = user.load(Relaxed) - 1;
-            if (lost.from..lost.to).contains(&space) {
-                return command(&[FORGET_TRANSLATIONS]);
-            }
-        }
-    }
+    if let Some(streams) = streams() { streams.forget(&mut Iommu, lost); }
 }
 
 /// This address space has its page tables here now, or none any more.
 pub fn load_tables(space: usize, root: Option<u64>) {
-    if !is_running() {
-        return;
-    }
-    for (stream, user) in SPACES.iter().enumerate() {
-        if user.load(Relaxed) != space + 1 {
-            continue;
-        }
-        // First block the device, so that it never sees a half of something.
-        let entry = &tables().streams[stream];
-        if entry[0].swap(BLOCKED, Relaxed) != BLOCKED {
-            OPEN.fetch_sub(1, Relaxed);
-        }
-        command(&[FORGET_CONFIGURATION, FORGET_TRANSLATIONS]);
-        let Some(root) = root else { continue };
-        // Like TCR and MAIR in boot.s: 48-bit addresses, pages of 4 KB, tables read through
-        // the shared caches, and the same two kinds of memory.
-        let context = &tables().contexts[stream];
-        let format = 16 | 1 << 8 | 1 << 10 | 3 << 12 // like TCR
-            | 1 << 30          // there is no upper half
-            | 1 << 31 | 5 << 32 | 1 << 41 // valid, 48-bit physical addresses, 64-bit format
-            | 1 << 45 | 1 << 46 | 1 << 47 // refuse what is not allowed; not shared with cores
-            | (stream as u64 + 1) << 48;
-        context[1].store(root, Relaxed);
-        context[3].store(0x04ff, Relaxed);
-        context[0].store(format, Relaxed);
-        // Read the context through the caches (1, 1, 3), and leave the kind of access as it is.
-        entry[1].store(1 << 2 | 1 << 4 | 3 << 6 | 1 << 44, Relaxed);
-        unsafe { asm!("dsb ish") };
-        entry[0].store(physical(context) | 5 << 1 | 1, Relaxed); // translate
-        OPEN.fetch_add(1, Relaxed);
-        command(&[FORGET_CONFIGURATION, FORGET_TRANSLATIONS]);
-    }
+    if let Some(streams) = streams() { streams.load(&mut Iommu, space, root); }
 }

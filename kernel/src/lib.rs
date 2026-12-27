@@ -3,6 +3,9 @@
 #![no_std]
 #![allow(non_shorthand_field_patterns)] // caused by the verus! macro
 
+/// For arguments that only exist in proofs.
+pub use vstd::prelude::Ghost;
+
 pub mod captable; // portable: the slots for capabilities of all threads
 #[path = "../../files/src/contract.rs"]
 pub mod contract; // proofs only: what the file server relies on
@@ -16,4 +19,5 @@ pub mod secrets; // proofs only: what a program can learn from the kernel
 pub mod sizes;   // proofs only: how many cores, threads and endpoints there are
 pub mod space;   // Arm-specific: the page tables of one address space
 pub mod spaces;  // portable: all address spaces
+pub mod streams; // Arm-specific: which device may use which page tables
 pub mod system;  // proofs only: the whole machine, and what is true of every run
