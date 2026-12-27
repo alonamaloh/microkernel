@@ -14,7 +14,7 @@ mod pci;
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use cores::this_core;
 use kernel::context::Context;
 use kernel::ipc::{Cap, Caps, Endpoint, Event, Kernel, Kind, Object, Tables, Thread, BOOT_SLOTS};
@@ -60,10 +60,14 @@ const TO_PRODUCER: usize = 10;
 #[cfg(not(feature = "hostile"))]
 const TO_PARENT: usize = 11;
 
-/// The others are spare.
-const USED_ENDPOINTS: usize = 12;
+const DISK_INTERRUPT: usize = 12; // the disk has done something
 
-const DEVICES: &[usize] = &[KEYBOARD];
+/// The others are spare.
+const USED_ENDPOINTS: usize = 13;
+
+const DEVICES: &[usize] = &[KEYBOARD, DISK_INTERRUPT];
+/// Which interrupts these are, or 0 if there is no such device.
+static INTERRUPTS: [AtomicU64; DEVICES.len()] = [const { AtomicU64::new(0) }; DEVICES.len()];
 
 /// The rights that are left out below.
 const NOTHING: Cap = Cap {
@@ -151,7 +155,7 @@ const fn used_slots(total_slots: usize) -> usize {
 struct Program {
     image: image::Image,
     serial_port: bool,
-    /// Can it use the registers of the disk, if there is one?
+    /// Is it the disk driver? Then its arguments say where in the disk's registers what is.
     disk: bool,
     caps: Caps,
     /// How many slots for capabilities it has.
@@ -337,6 +341,10 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
                 memory(free.end - DISK_PAGES * 4096, DISK_PAGES, false),
                 page(free_page!(), true),
                 page(free_page!(), true),
+                // The registers of the disk.
+                pci::disk_registers()
+                    .and_then(|(start, end)| memory(start, (end - start) / 4096, true)),
+                receive(DISK_INTERRUPT),
             ]),
             slots: BOOT_SLOTS,
             priority: 1,
@@ -425,7 +433,7 @@ extern "C" fn kmain() -> ! {
     let for_iommu = &free.table(1, |_| iommu::Tables::empty())[0];
     free.start = free.start.next_multiple_of(2 << 20); // so that large pages fit
     let programs = programs(free, threads, total_slots);
-    let memory = |p: &Program| mmu::Memory { image: p.image, serial_port: p.serial_port, disk: p.disk };
+    let memory = |p: &Program| mmu::Memory { image: p.image, serial_port: p.serial_port };
     let spaces = mmu::user_spaces(&programs.each_ref().map(memory), list, free.start);
     unsafe { machine::use_kernel_tables(kernel_space.base) };
     println!("kernel: core 0 running at EL{}, on verified page tables, with {} MB of memory",
@@ -480,6 +488,7 @@ extern "C" fn kmain() -> ! {
                 let first = ctx.x[1];
                 ctx.x[..6].copy_from_slice(
                     &[1, d.common, d.notify, d.notify_step, d.device, first]);
+                ctx.x[6] = d.interrupts;
             } else {
                 ctx.x[0] = 0;
             }
@@ -494,6 +503,13 @@ extern "C" fn kmain() -> ! {
     println!("kernel: starting user programs on {cores} core{}", if cores == 1 { "" } else { "s" });
     machine::find_interrupts(interrupts());
     machine::set_up_shared_interrupts();
+    INTERRUPTS[0].store(machine::SERIAL_PORT, Ordering::Relaxed);
+    if let Some(d) = &disk {
+        INTERRUPTS[1].store(d.interrupt, Ordering::Relaxed);
+    }
+    for number in INTERRUPTS.iter().map(|n| n.load(Ordering::Relaxed)).filter(|n| *n != 0) {
+        machine::set_up_interrupt(number);
+    }
     machine::set_up_interrupts();
     cores::let_all_go();
     machine::run_threads()
@@ -563,7 +579,10 @@ extern "C" fn handle_interrupt(ctx: &mut Context) {
 fn which_event() -> Event {
     match machine::acknowledge_interrupt() {
         machine::Interrupt::Timer => Event::TimeUp,
-        machine::Interrupt::SerialPort => Event::Interrupt { endpoint: KEYBOARD },
+        machine::Interrupt::Device(number) => {
+            let which = INTERRUPTS.iter().position(|n| n.load(Ordering::Relaxed) == number);
+            Event::Interrupt { endpoint: DEVICES[which.expect("unknown device")] }
+        }
         machine::Interrupt::Reschedule | machine::Interrupt::None => Event::Nothing,
     }
 }
@@ -586,8 +605,11 @@ fn enter(ctx: &mut Context, mut event: Event) {
         for other in [next.interrupt, next.halt].into_iter().flatten() {
             machine::interrupt_core(other);
         }
-        if next.rearm == Some(KEYBOARD) {
-            machine::allow_serial_interrupt();
+        if let Some(which) = DEVICES.iter().position(|e| next.rearm == Some(*e)) {
+            let number = INTERRUPTS[which].load(Ordering::Relaxed);
+            if number != 0 {
+                machine::allow_interrupt(number);
+            }
         }
         changed |= next.changed;
         if let Some(space) = next.space {

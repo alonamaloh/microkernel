@@ -24,6 +24,7 @@ pub struct Spaces {
     pub list: &'static mut [Option<Space>],  // one for each thread
     pub kernel_lo: u64,  // the kernel's own memory, which users never see
     pub kernel_hi: u64,
+    pub ram: u64,  // where memory begins: before are the registers of devices
 }
 
 pub open spec fn map_of(s: Option<Space>) -> IMap<int, Mapping> {
@@ -76,13 +77,13 @@ impl Spaces {
     }
 
     pub open spec fn inv(self) -> bool {
-        &&& self.list@.len() == threads()
+        &&& self.list@.len() == threads() && self.ram == ram()
         &&& forall|x: int| 0 <= x < threads() && (#[trigger] self.list@[x]) is Some ==>
                 self.list@[x].unwrap().inv()
     }
 
     pub open spec fn same_config(self, o: Spaces) -> bool {
-        self.kernel_lo == o.kernel_lo && self.kernel_hi == o.kernel_hi
+        self.kernel_lo == o.kernel_lo && self.kernel_hi == o.kernel_hi && self.ram == o.ram
     }
 
     pub proof fn lemma_maps(self)

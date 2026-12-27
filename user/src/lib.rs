@@ -338,6 +338,50 @@ impl Drop for LiveView {
     }
 }
 
+/// The registers of a device, for its driver. Offsets are in bytes.
+pub struct Registers(Memory, usize);
+
+macro_rules! register {
+    ($read:ident, $write:ident, $type:ty, $load:literal, $store:literal) => {
+        pub fn $read(&self, at: u64) -> $type {
+            assert!(at as usize + size_of::<$type>() <= self.0.pages * PAGE_SIZE);
+            let value: u32;
+            unsafe { asm!($load, "dmb sy", out(reg) value, in(reg) self.1 as u64 + at) };
+            value as $type
+        }
+        pub fn $write(&self, at: u64, value: $type) {
+            assert!(at as usize + size_of::<$type>() <= self.0.pages * PAGE_SIZE);
+            unsafe { asm!("dmb sy", $store, in(reg) value as u32, in(reg) self.1 as u64 + at) };
+        }
+    };
+}
+
+/// Plain loads and stores: the only kinds a virtual device can decode. The barriers keep
+/// them in order with what we do to memory, which the device may look at.
+impl Registers {
+    register!(read8, write8, u8, "ldrb {:w}, [{}]", "strb {:w}, [{}]");
+    register!(read16, write16, u16, "ldrh {:w}, [{}]", "strh {:w}, [{}]");
+    register!(read32, write32, u32, "ldr {:w}, [{}]", "str {:w}, [{}]");
+
+    /// In two halves.
+    pub fn write64(&self, at: u64, value: u64) {
+        self.write32(at, value as u32);
+        self.write32(at + 4, (value >> 32) as u32);
+    }
+}
+
+impl Memory {
+    pub fn registers(self, place: usize) -> Result<Registers, Error> {
+        self.map(place, 2 | 1).map(|address| Registers(self, address))
+    }
+}
+
+impl Drop for Registers {
+    fn drop(&mut self) {
+        let _ = page_call(8, self.0.slot, 0, 0);
+    }
+}
+
 /// These calls all use their registers in the same way.
 fn page_call(number: u64, slot: u64, address: u64, options: u64) -> Result<(), Error> {
     page_call_for(0, number, slot, address, options)

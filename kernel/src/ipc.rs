@@ -790,12 +790,23 @@ pub open spec fn place(c: Cap) -> Option<u64> {
     match c.mapped { Some(At::Window { page, .. }) => Some(page), _ => None }
 }
 
+/// Is what begins at this physical address the registers of a device?
+pub open spec fn is_registers(frame: int) -> bool { frame < ram() }
+
+/// Is this only memory, or only registers?
+pub open spec fn is_one_kind(frame: int, pages: int) -> bool {
+    is_registers(frame) ==> frame + pages * 4096 <= ram()
+}
+
 /// What the page tables have to say if `c` is mapped from this page of the window.
 pub open spec fn range_for(c: Cap, page: int, code: bool) -> Range {
     Range {
         start: (WINDOW + page) as u64, pages: size(c.object) as u64,
         frame: c.object->Memory_frame,
-        perms: Perms { user: true, write: c.send, exec: code, device: false },
+        perms: Perms {
+            user: true, write: c.send, exec: code,
+            device: is_registers(c.object->Memory_frame as int),
+        },
     }
 }
 
@@ -836,7 +847,8 @@ pub open spec fn is_good_place(frame: int, pages: int, n: int) -> bool {
 /// slot.
 ///
 /// The caller has to know how the page is shared. So nobody can take a page that
-/// changes under their feet for one that cannot. Code must never change.
+/// changes under their feet for one that cannot. Code must never change. The registers of
+/// devices do change, so capabilities for them have to be live.
 pub open spec fn map_spec(
     s: Abs, core: int, t: int, slot: u64, address: u64, write: bool, live: bool, exec: bool, luck: Luck) -> Abs
 {
@@ -852,6 +864,8 @@ pub open spec fn map_spec(
                     && n + pages <= WINDOW + WINDOW_PAGES
                     && is_good_place(frame as int, pages as int, n)
                     && is_outside(s, frame as int, pages as int)
+                    && is_one_kind(frame as int, pages as int)
+                    && (is_registers(frame as int) ==> live)
                     && is_free(s.maps[space], range_for(c, n - WINDOW, exec))
                     // If they have to grow, is there room in the page tables?
                     && s.homes[space] is Some && luck.room {
@@ -1124,7 +1138,8 @@ pub open spec fn furnish_spec(s: Abs, core: int, t: usize, slot: u64) -> Abs {
     let a = s.current[core].unwrap() as int;
     match cap_at(s.caps[a], slot) {
         Some(c) => if is_undivided(s, c) && c.object is Memory && !c.object->Memory_live && s.homes[t as int] is None
-            && is_outside(s, c.object->Memory_frame as int, size(c.object)) {
+            && is_outside(s, c.object->Memory_frame as int, size(c.object))
+            && !is_registers(c.object->Memory_frame as int) {
             result_spec(furnished_spec(s, a, slot as int, c, t), core, OK)
         } else {
             result_spec(s, core, IN_USE)
@@ -1584,8 +1599,11 @@ pub open spec fn cap_ok(c: Cap) -> bool {
     &&& c.mapped matches Some(At::Window { page, code }) ==>
             page + size(c.object) <= WINDOW_PAGES && c.receive
             && (code ==> !c.send && !c.object->Memory_live)
+            && is_one_kind(c.object->Memory_frame as int, size(c.object))
+            && (is_registers(c.object->Memory_frame as int) ==> c.object->Memory_live)
     &&& c.mapped matches Some(At::Tables { space }) ==> space < threads() && c.object is Memory
             && !c.object->Memory_live && c.own && c.send && c.receive
+            && !is_registers(c.object->Memory_frame as int)
     &&& c.badge != NEWS_BADGE
 }
 
@@ -1959,6 +1977,19 @@ proof fn lemma_others_keep_tables_in_call(s: Abs, core: int, luck: Luck, c: int)
         let t = s.current[c].unwrap() as int;
         after.current[c] == s.current[c] && after.homes[t] == s.homes[t]
     }),
+{
+    hide(syscall_spec);
+    let t = s.current[c].unwrap() as int;
+    lemma_others_continue(s, core, luck, c);
+    if syscall_spec(s, core, luck).homes[t] != s.homes[t] {
+        // Then somebody gave it other tables, but that takes a thread that is not running.
+        lemma_moved_in_call(s, core, luck, t);
+    }
+}
+
+proof fn lemma_others_continue(s: Abs, core: int, luck: Luck, c: int)
+    requires s.inv(), 0 <= core < cores(), 0 <= c < cores(), c != core, s.current[core] is Some,
+    ensures syscall_spec(s, core, luck).current[c] == s.current[c],
 {
     let a = s.current[core].unwrap() as int;
     if let Request::Revoke { slot, force } = request(s.regs[a]) {
@@ -2998,7 +3029,7 @@ pub open spec fn new_page_ok(s: Abs, a: int, r: int, page: Mapping) -> bool {
     &&& exists|x: int| 0 <= x < threads() && (x == a || may_control(s.caps[a], x as usize))
             && r == #[trigger] s.spaces[x]
             && may_access(s.caps[x], page.frame, page.perms.write)
-    &&& page.perms.user && !page.perms.device
+    &&& page.perms.user && page.perms.device == is_registers(page.frame as int)
     &&& page.frame + 4096 <= s.fixed.kernel_lo || s.fixed.kernel_hi <= page.frame
 }
 
@@ -5406,6 +5437,7 @@ impl Kernel {
         let n = address / 4096;
         let sensible = address % 4096 == 0 && WINDOW <= n && pages <= WINDOW_PAGES
             && n <= WINDOW + WINDOW_PAGES - pages && self.is_outside(frame, pages)
+            && (!self.is_registers(frame) || live && frame + pages * 4096 <= self.spaces.ram)
             && (pages < 0x200 || n % 0x200 == frame / 4096 % 0x200)
             && (pages < 0x10_0000 || n % 0x4_0000 == frame / 4096 % 0x4_0000);
         if !sensible {
@@ -5414,7 +5446,8 @@ impl Kernel {
         }
         let page = n - WINDOW;
         let range = Range {
-            start: n, pages, frame, perms: Perms { user: true, write, exec, device: false },
+            start: n, pages, frame,
+            perms: Perms { user: true, write, exec, device: self.is_registers(frame) },
         };
         assert(range == range_for(c, page as int, exec));
         assert(self@.spaces[t as int] == t);
@@ -5433,6 +5466,13 @@ impl Kernel {
         }
         self.finish(core, OK);
         no_luck()
+    }
+
+    fn is_registers(&self, frame: u64) -> (b: bool)
+        requires self.inv(),
+        ensures b == is_registers(frame as int),
+    {
+        frame < self.spaces.ram
     }
 
     fn is_outside(&self, frame: u64, pages: u64) -> (b: bool)
@@ -5458,7 +5498,7 @@ impl Kernel {
         };
         assert(self@.homes[t as int] == home_of(self.spaces.list@[t as int]));
         if !self.is_undivided(a, slot as usize, &c) || live || self.spaces.list[t].is_some()
-            || !self.is_outside(frame, pages) {
+            || !self.is_outside(frame, pages) || self.is_registers(frame) {
             return self.finish(core, IN_USE);
         }
         let space = Space::new(machine.table_memory(frame, pages), frame);
@@ -5528,7 +5568,9 @@ impl Kernel {
             (c.mapped, c.object) {
             let range = Range {
                 start: WINDOW + page, pages, frame,
-                perms: Perms { user: true, write: c.send, exec: code, device: false },
+                perms: Perms {
+                    user: true, write: c.send, exec: code, device: self.is_registers(frame),
+                },
             };
             proof {
                 assert(range == range_of(c));
@@ -6875,6 +6917,8 @@ proof fn lemma_place_inv(s: Abs, t: int, i: int, c: Cap, k: int, exec: bool)
         exec ==> !c.send && !c.object->Memory_live, s.homes[s.spaces[t] as int] is Some,
         is_outside(s, c.object->Memory_frame as int, size(c.object)),
         is_free(s.maps[s.spaces[t] as int], range_for(c, k, exec)), cap_ok(c),
+        is_one_kind(c.object->Memory_frame as int, size(c.object)),
+        is_registers(c.object->Memory_frame as int) ==> c.object->Memory_live,
     ensures place_spec(s, t, i, c, k, exec).inv(),
 {
     let s2 = place_spec(s, t, i, c, k, exec);
@@ -7112,6 +7156,7 @@ proof fn lemma_furnished_inv(s: Abs, a: int, i: int, c: Cap, t: usize)
         s.inv(), 0 <= a < threads(), 0 <= i < slots(), s.caps[a][i] == Some(c), is_undivided(s, c), c.object is Memory,
         !c.object->Memory_live, s.homes[t as int] is None, t < threads(),
         is_outside(s, c.object->Memory_frame as int, size(c.object)),
+        !is_registers(c.object->Memory_frame as int),
     ensures furnished_spec(s, a, i, c, t).inv(),
 {
     let new = Cap { mapped: Some(At::Tables { space: t }), ..c };

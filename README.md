@@ -75,6 +75,9 @@ driver, `user/src/bin/disk.rs`, is an ordinary program: it can only let the disk
 that it could lend to any other program. In the proofs, a device can use *any* address
 space at any time (`Step::Dma` in `system.rs`), and all theorems hold regardless.
 
+The registers of a device are a piece of memory that programs can have a capability for,
+like any other. But they are never code or page tables.
+
 `queue/` is verified too: a fast queue between two programs, through live pages.
 Its theorems say that every item arrives, in order, and that neither side sleeps
 through a wake-up, if both use this library. If one side does not, the other may

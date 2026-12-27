@@ -9,7 +9,7 @@
 #![no_main]
 
 use core::sync::atomic::Ordering::SeqCst;
-use user::{exit, println, yield_now, Error, LiveView, Memory, Slots, Thread, Threads, PAGE_SIZE, SLOTS};
+use user::{exit, println, Error, LiveView, Memory, Receiver, Registers, Slots, Thread, Threads, PAGE_SIZE, SLOTS};
 
 // Our slots:
 const DISK: Threads = Threads { slot: 1, count: 1 };
@@ -18,10 +18,12 @@ const MEMORY: u64 = 3;
 /// A page that we write and the disk reads, and one for the other direction.
 const REQUESTS: Memory = Memory::page(4);
 const ANSWERS: Memory = Memory::page(5);
-const DATA: u64 = 6;
-const SECRET: u64 = 7;
-const REST: u64 = 8;
-const LAST: u64 = 9;
+const REGISTERS: Memory = Memory { slot: 6, pages: 4, first: 0 };
+const INTERRUPT: Receiver = Receiver(7);
+const DATA: u64 = 8;
+const SECRET: u64 = 9;
+const REST: u64 = 10;
+const LAST: u64 = 11;
 
 // Where the disk sees them. These addresses mean nothing to us.
 const REQUESTS_AT: u64 = 0x1_0000_0000;
@@ -30,46 +32,16 @@ const DATA_AT: u64 = 0x3_0000_0000;
 
 const SECTOR: usize = 512;
 
-/// The disk's registers.
-mod registers {
-    use core::arch::asm;
-    const ADDRESS: u64 = 0x1e_0000; // USER_DISK in kernel/src/mmu.rs
-
-    // Plain loads and stores: the only kinds a virtual device can decode. The barriers make
-    // sure that what we wrote to memory before is there.
-    pub fn read8(at: u64) -> u8 {
-        let v: u32;
-        unsafe { asm!("dsb sy", "ldrb {:w}, [{}]", out(reg) v, in(reg) ADDRESS + at) };
-        v as u8
-    }
-    pub fn write8(at: u64, v: u8) {
-        unsafe { asm!("dsb sy", "strb {:w}, [{}]", in(reg) v as u32, in(reg) ADDRESS + at) };
-    }
-    pub fn write16(at: u64, v: u16) {
-        unsafe { asm!("dsb sy", "strh {:w}, [{}]", in(reg) v as u32, in(reg) ADDRESS + at) };
-    }
-    pub fn read32(at: u64) -> u32 {
-        let v: u32;
-        unsafe { asm!("dsb sy", "ldr {:w}, [{}]", out(reg) v, in(reg) ADDRESS + at) };
-        v
-    }
-    pub fn write32(at: u64, v: u32) {
-        unsafe { asm!("dsb sy", "str {:w}, [{}]", in(reg) v, in(reg) ADDRESS + at) };
-    }
-    pub fn write64(at: u64, v: u64) {
-        write32(at, v as u32);
-        write32(at + 4, (v >> 32) as u32);
-    }
-}
-use registers::*;
-
 /// A ring of requests, as the virtio standard describes it. We use one at a time, so a
 /// request always consists of the first three descriptors.
-struct Queue {
+struct Queue<'a> {
+    registers: &'a Registers,
     requests: LiveView,
     answers: LiveView,
     /// Where to tell the disk that there is something new.
     bell: u64,
+    /// Where the disk says why it interrupts.
+    reason: u64,
     /// How many requests we have made.
     made: u16,
 }
@@ -80,29 +52,30 @@ const HEADER: usize = 0x200 / 8;
 const USED: usize = 0;
 const STATUS: usize = 0x100 / 8;
 
-impl Queue {
+impl<'a> Queue<'a> {
     /// Reset the disk, and tell it where the queue is.
-    fn new(common: u64, notify: u64, notify_step: u64) -> Queue {
+    fn new(r: &'a Registers, common: u64, notify: u64, notify_step: u64,
+        reason: u64) -> Queue<'a> {
         let requests = REQUESTS.live(0, true).unwrap();
         let answers = ANSWERS.live(1, false).unwrap();
-        write8(common + 20, 0);
-        while read8(common + 20) != 0 {}
-        write8(common + 20, 1 | 2); // we have seen it, and can drive it
-        write32(common + 8, 0);
-        write32(common + 12, 0);
-        write32(common + 8, 1); // features 32 and 33:
-        write32(common + 12, 1 | 2); // the current standard, and an IOMMU
-        write8(common + 20, 1 | 2 | 8);
-        assert!(read8(common + 20) & 8 != 0, "the disk wants something else");
-        write16(common + 22, 0); // about queue 0:
-        write16(common + 24, 4);
-        write64(common + 32, REQUESTS_AT);
-        write64(common + 40, REQUESTS_AT + 8 * AVAILABLE as u64);
-        write64(common + 48, ANSWERS_AT + 8 * USED as u64);
-        let bell = notify + (read32(common + 28) >> 16) as u64 * notify_step;
-        write16(common + 28, 1);
-        write8(common + 20, 1 | 2 | 4 | 8);
-        Queue { requests, answers, bell, made: 0 }
+        r.write8(common + 20, 0);
+        while r.read8(common + 20) != 0 {}
+        r.write8(common + 20, 1 | 2); // we have seen it, and can drive it
+        r.write32(common + 8, 0);
+        r.write32(common + 12, 0);
+        r.write32(common + 8, 1); // features 32 and 33:
+        r.write32(common + 12, 1 | 2); // the current standard, and an IOMMU
+        r.write8(common + 20, 1 | 2 | 8);
+        assert!(r.read8(common + 20) & 8 != 0, "the disk wants something else");
+        r.write16(common + 22, 0); // about queue 0:
+        r.write16(common + 24, 4);
+        r.write64(common + 32, REQUESTS_AT);
+        r.write64(common + 40, REQUESTS_AT + 8 * AVAILABLE as u64);
+        r.write64(common + 48, ANSWERS_AT + 8 * USED as u64);
+        let bell = notify + (r.read32(common + 28) >> 16) as u64 * notify_step;
+        r.write16(common + 28, 1);
+        r.write8(common + 20, 1 | 2 | 4 | 8);
+        Queue { registers: r, requests, answers, bell, reason, made: 0 }
     }
 
     /// Have the disk write this sector to the address `to`, in its address space. Returns
@@ -124,14 +97,15 @@ impl Queue {
         self.made += 1;
         // The count is in bits 16 to 31. Behind it are the numbers of first descriptors: 0.
         self.requests[AVAILABLE].store((self.made as u64) << 16, SeqCst);
-        write16(self.bell, 0);
-        for _ in 0..100_000 {
-            if (self.answers[USED].load(SeqCst) >> 16) as u16 == self.made {
-                return Some(self.answers[STATUS].load(SeqCst) as u8);
-            }
-            yield_now();
+        self.registers.write16(self.bell, 0);
+        // Sleep until it interrupts. It may do so for other reasons too.
+        while (self.answers[USED].load(SeqCst) >> 16) as u16 != self.made {
+            INTERRUPT.receive().ok()?;
+            // Reading this register makes the disk stop interrupting.
+            self.registers.read8(self.reason);
+            INTERRUPT.acknowledge().ok()?;
         }
-        None
+        Some(self.answers[STATUS].load(SeqCst) as u8)
     }
 }
 
@@ -171,11 +145,12 @@ fn check_reading(disk: Thread, queue: &mut Queue, data: Memory, expected: &[u8])
 
 #[no_mangle]
 extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, device: u64,
-    first: usize) -> ! {
+    first: usize, reason: u64) -> ! {
     if is_there == 0 {
         exit();
     }
-    let sectors = read32(device) as u64 | (read32(device + 4) as u64) << 32;
+    let r = REGISTERS.registers(64).unwrap();
+    let sectors = r.read32(device) as u64 | (r.read32(device + 4) as u64) << 32;
     let disk = DISK.get(0);
     let memory = Memory { slot: MEMORY, pages: 64, first };
     let (tables, rest) = memory.split(16, DATA).unwrap();
@@ -189,7 +164,7 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
     lend(disk, data, 2, DATA_AT, true, false);
     // While the disk may write there, we cannot even read it.
     assert!(data.read(8).is_err());
-    let mut queue = Queue::new(common, notify, notify_step);
+    let mut queue = Queue::new(&r, common, notify, notify_step, reason);
     assert_eq!(queue.read(0, DATA_AT), Some(0));
     data.take_back(true).unwrap();
     let mut start = [0; SECTOR];
@@ -240,7 +215,7 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
     disk.furnish(new_tables).unwrap();
     fill(tables, 0xff);
     lend_queue(disk);
-    let mut queue = Queue::new(common, notify, notify_step);
+    let mut queue = Queue::new(&r, common, notify, notify_step, reason);
     check_reading(disk, &mut queue, data, &start);
     println!("the disk can only access what I lend it");
     exit()

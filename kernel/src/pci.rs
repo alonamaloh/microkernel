@@ -25,6 +25,9 @@ pub struct Disk {
     pub notify: u64,
     pub notify_step: u64,
     pub device: u64,
+    pub interrupts: u64,
+    /// Its number for the interrupt controller.
+    pub interrupt: u64,
 }
 
 impl Disk {
@@ -46,6 +49,7 @@ pub fn find_disk() -> Option<Disk> {
     // Its list of capabilities says where in its registers things are.
     let mut disk = Disk {
         stream: (at - start) >> 12, common: 0, notify: 0, notify_step: 0, device: 0,
+        interrupts: 0, interrupt: device_tree::pci_interrupt(((at - start) >> 4) as u32, byte(0x3d))?,
     };
     let mut region = None;
     let mut next = byte(0x34) as u64;
@@ -62,6 +66,7 @@ pub fn find_disk() -> Option<Disk> {
                     disk.notify = offset;
                     disk.notify_step = device_read(at + next + 16) as u64;
                 }
+                3 => disk.interrupts = offset,
                 4 => disk.device = offset,
                 _ => {}
             }
@@ -76,8 +81,7 @@ pub fn find_disk() -> Option<Disk> {
     assert!(size == Disk::PAGES * 4096 && registers % size == 0, "unexpected kind of disk");
     device_write(bar, registers as u32);
     device_write(bar + 4, (registers >> 32) as u32);
-    // It may be asked for its registers, and access memory. It may not use the old kind of
-    // interrupts for now (bit 10).
-    device_write(at + 4, 1 << 10 | 1 << 2 | 1 << 1);
+    // It may be asked for its registers, access memory, and interrupt.
+    device_write(at + 4, 1 << 2 | 1 << 1);
     Some(disk)
 }

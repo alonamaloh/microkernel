@@ -46,7 +46,6 @@ fn new_space_in(pages: &'static mut [[u64; 512]]) -> Space {
 pub struct Memory {
     pub image: Image,
     pub serial_port: bool,
-    pub disk: bool,
 }
 
 /// The TTBR0 value for a user address space. The top bits are its ID, which marks its
@@ -126,7 +125,6 @@ const fn user(write: bool, exec: bool) -> Perms {
 /// for mapping memory at run time (see ipc.rs) comes after both.
 pub const USER_START: u64 = 0x1_0000;
 const USER_UART: u64 = 0x1f_0000;
-const USER_DISK: u64 = 0x1e_0000;
 
 /// The address spaces of the programs that are there from the start. The other
 /// threads get theirs from whoever creates a program on them.
@@ -137,6 +135,7 @@ pub fn user_spaces(
         list,
         kernel_lo: l.kernel_start,
         kernel_hi: kernel_end,
+        ram: crate::device_tree::RAM,
     };
     for (i, memory) in programs.iter().enumerate() {
         let mut s = new_space(&PROGRAMS[i]);
@@ -146,10 +145,6 @@ pub fn user_spaces(
         if memory.serial_port {
             let perms = Perms { device: true, ..user(true, false) };
             map(&mut s, USER_UART, USER_UART + 4096, machine::UART, perms);
-        }
-        if let (true, Some((start, end))) = (memory.disk, crate::pci::disk_registers()) {
-            let perms = Perms { device: true, ..user(true, false) };
-            map(&mut s, USER_DISK, USER_DISK + (end - start), start, perms);
         }
         spaces.list[i] = Some(s);
     }

@@ -216,7 +216,7 @@ pub const GIC_SHARED: (u64, u64) = (0x0800_0000, 0x0801_0000);
 /// The interrupt number of each core's own ("virtual") timer.
 const TIMER: u64 = 27;
 /// The interrupt number of the serial port, for received characters.
-const SERIAL_PORT: u64 = 33;
+pub const SERIAL_PORT: u64 = 33;
 /// The interrupt one core sends another (numbers 0 to 15 are for this).
 const RESCHEDULE: u64 = 0;
 const TIME_SLICE_MS: u64 = 10;
@@ -258,25 +258,30 @@ pub fn find_interrupts(ranges: impl Iterator<Item = (u64, u64)>) {
 /// core (bit 4), and enable normal interrupts (bit 1).
 pub fn set_up_shared_interrupts() {
     device_write(GIC_SHARED.0, 0x12);
-    // The serial port's interrupt: a normal one, middle priority, to the core that
-    // runs this.
-    let word = 4 * (SERIAL_PORT / 32);
-    device_write(GIC_SHARED.0 + 0x80 + word, 1 << (SERIAL_PORT % 32));
-    device_write(GIC_SHARED.0 + 0x400 + (SERIAL_PORT & !3), 0x8080_8080);
+}
+
+/// Have a device's interrupt arrive at the core that runs this: a normal one, with middle
+/// priority. The number comes from the device tree.
+pub fn set_up_interrupt(number: u64) {
+    let bit = 1 << (number % 32);
+    device_write(GIC_SHARED.0 + 0x80 + 4 * (number / 32), device_read(GIC_SHARED.0 + 0x80 + 4 * (number / 32)) | bit);
+    let priorities = GIC_SHARED.0 + 0x400 + (number & !3);
+    let shift = 8 * (number & 3);
+    device_write(priorities, device_read(priorities) & !(0xff << shift) | 0x80 << shift);
     let me = hardware_id();
-    device_write(GIC_SHARED.0 + 0x6000 + 8 * SERIAL_PORT, me as u32 & 0xff_ffff);
-    device_write(GIC_SHARED.0 + 0x6004 + 8 * SERIAL_PORT, (me >> 32) as u32 & 0xff);
-    allow_serial_interrupt();
+    device_write(GIC_SHARED.0 + 0x6000 + 8 * number, me as u32 & 0xff_ffff);
+    device_write(GIC_SHARED.0 + 0x6004 + 8 * number, (me >> 32) as u32 & 0xff);
+    allow_interrupt(number);
 }
 
-/// Let the serial port interrupt again, now that its driver has served it.
-pub fn allow_serial_interrupt() {
-    device_write(GIC_SHARED.0 + 0x100 + 4 * (SERIAL_PORT / 32), 1 << (SERIAL_PORT % 32));
+/// Let this device interrupt again, now that its driver has served it.
+pub fn allow_interrupt(number: u64) {
+    device_write(GIC_SHARED.0 + 0x100 + 4 * (number / 32), 1 << (number % 32));
 }
 
-/// Ignore the serial port's interrupt, until its driver has served it.
-fn block_serial_interrupt() {
-    device_write(GIC_SHARED.0 + 0x180 + 4 * (SERIAL_PORT / 32), 1 << (SERIAL_PORT % 32));
+/// Ignore this device's interrupt, until its driver has served it.
+fn block_interrupt(number: u64) {
+    device_write(GIC_SHARED.0 + 0x180 + 4 * (number / 32), 1 << (number % 32));
     while device_read(GIC_SHARED.0) >> 31 != 0 {} // until that has taken effect
 }
 
@@ -337,12 +342,13 @@ pub fn wait_for_interrupt() {
 pub enum Interrupt {
     Timer,
     Reschedule,
-    SerialPort,
+    /// From the device with this number.
+    Device(u64),
     None,
 }
 
-/// Which interrupt is this? The timer starts its next time slice. The serial
-/// port stays quiet until `allow_serial_interrupt`.
+/// Which interrupt is this? The timer starts its next time slice. A device
+/// stays quiet until `allow_interrupt`.
 pub fn acknowledge_interrupt() -> Interrupt {
     let id: u64;
     unsafe { asm!("mrs {}, icc_iar1_el1", "dsb sy", out(reg) id) };
@@ -353,9 +359,9 @@ pub fn acknowledge_interrupt() -> Interrupt {
             Interrupt::Timer
         }
         RESCHEDULE => Interrupt::Reschedule,
-        SERIAL_PORT => {
-            block_serial_interrupt();
-            Interrupt::SerialPort
+        32.. => {
+            block_interrupt(id);
+            Interrupt::Device(id)
         }
         _ => panic!("unexpected interrupt {id}"),
     };

@@ -42,7 +42,8 @@ pub ghost struct System {
     /// Translations that the cores' MMUs and the IOMMU remember. They can use these
     /// instead of the tables, even when the tables have changed.
     pub cached: spec_fn(Cached) -> bool,
-    /// Addresses of device registers, which can change by themselves.
+    /// Addresses of device registers, which can change by themselves. Some capabilities are
+    /// for registers: those below `ram()`. The others here are memory that nobody owns.
     pub devices: spec_fn(int) -> bool,
 }
 
@@ -235,7 +236,7 @@ pub open spec fn inv(s: System) -> bool {
     &&& forall|c: int| 0 <= c < cores() && s.kernel.current[c] is Some ==>
             user_mode(#[trigger] s.cpu[c])
     &&& forall|pa: int| #[trigger] (s.devices)(pa) ==>
-            !in_kernel(s, pa) && !is_owned(s.kernel, page_of(pa))
+            !in_kernel(s, pa) && (pa < ram() || !is_owned(s.kernel, page_of(pa)))
 }
 
 pub open spec fn roots_ok(s: System) -> bool {
@@ -1375,7 +1376,7 @@ proof fn lemma_step_inv(s: System, s2: System, step: Step)
     assert(tables_match(s2.kernel, s2.tables) && in_memory(s2.tables, s2.mem));
     assert(s2.cpu.len() == cores());
     assert forall|pa: int| #[trigger] (s2.devices)(pa) implies
-        !in_kernel(s2, pa) && !is_owned(s2.kernel, page_of(pa)) by {
+        !in_kernel(s2, pa) && (pa < ram() || !is_owned(s2.kernel, page_of(pa))) by {
         assert((s.devices)(pa));
     }
 }
@@ -1606,8 +1607,9 @@ proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int, luck
 
 /// Address spaces for that: the first has page tables, and all are empty.
 fn example_spaces(tables: &'static mut [[u64; 512]], base: u64,
-    list: &'static mut [Option<Space>]) -> (spaces: Spaces)
+    list: &'static mut [Option<Space>], ram_start: u64) -> (spaces: Spaces)
     requires
+        ram_start == ram(),
         old(list)@.len() == threads(),
         0 < old(tables)@.len(), base % 4096 == 0,
         base + old(tables)@.len() * 4096 <= 0x1_0000_0000_0000,
@@ -1635,7 +1637,7 @@ fn example_spaces(tables: &'static mut [[u64; 512]], base: u64,
     list[0] = Some(first);
     let spaces = Spaces {
         list,
-        kernel_lo: base, kernel_hi: end,
+        kernel_lo: base, kernel_hi: end, ram: ram_start,
     };
     proof {
         spaces.lemma_maps();
@@ -1650,13 +1652,14 @@ fn example_spaces(tables: &'static mut [[u64; 512]], base: u64,
 /// Thread 0 may send to thread 1, and pass on that right; the others are on
 /// their own. Thread 0 has page tables. Never run.
 pub fn example(tables: &'static mut [[u64; 512]], base: u64,
-    list: &'static mut [Option<Space>], room: Tables) -> (ok: bool)
+    list: &'static mut [Option<Space>], room: Tables, ram_start: u64) -> (ok: bool)
     requires
+        ram_start == ram(),
         old(list)@.len() == threads(), room.fit(),
         0 < old(tables)@.len(), base % 4096 == 0,
         base + old(tables)@.len() * 4096 <= 0x1_0000_0000_0000,
 {
-    let spaces = example_spaces(tables, base, list);
+    let spaces = example_spaces(tables, base, list, ram_start);
     let mut k = Kernel::new(&[], spaces, room);
     let object = Object::Endpoint(0);
     let boot = Context::starting_at(0);

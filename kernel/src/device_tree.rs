@@ -137,3 +137,24 @@ pub fn pci() -> Option<Pci> {
     });
     Some(Pci { configuration: configuration?, registers: registers? })
 }
+
+/// The number of the interrupt that a PCI device uses. `at` says which device it is (its
+/// number times 2048), and
+/// `pin` which of the four interrupt lines of the bus it uses, from 1.
+pub fn pci_interrupt(at: u32, pin: u32) -> Option<u64> {
+    let mut mask = [0; 4];
+    for_each("pcie@", "interrupt-map-mask\0", |v| mask = [0, 1, 2, 3].map(|i| v.word(i) as u32));
+    let mut found = None;
+    for_each("pcie@", "interrupt-map\0", |v| {
+        // Each entry has 10 words: three for the place, the pin, the interrupt controller,
+        // two we do not need, and then the kind, the number, and how it is signalled. Kind
+        // 0 is shared by all cores, and starts at 32.
+        for i in (0..v.words).step_by(10) {
+            if v.word(i) as u32 == at & mask[0] && v.word(i + 3) as u32 == pin & mask[3] {
+                assert!(v.word(i + 7) == 0, "unexpected kind of interrupt");
+                found = Some(32 + v.word(i + 8));
+            }
+        }
+    });
+    found
+}
