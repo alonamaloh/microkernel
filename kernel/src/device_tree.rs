@@ -1,9 +1,11 @@
-//! Unverified. Finds out how much memory the machine has. QEMU describes the
-//! machine in a "flattened device tree", at the start of RAM.
+//! Unverified. Finds out how much memory and which cores the machine has. QEMU describes
+//! the machine in a "flattened device tree", at the start of RAM.
 
 use crate::machine::HIGH;
 
 pub const RAM: u64 = 0x4000_0000;
+/// The programs' images start here. Everything before is for the device tree.
+pub const END: u64 = RAM + 0x20_0000;
 
 fn word(address: u64) -> u32 {
     u32::from_be(unsafe { ((HIGH + address) as *const u32).read_volatile() })
@@ -18,37 +20,87 @@ fn starts_with(address: u64, s: &str) -> bool {
     s.bytes().enumerate().all(|(i, b)| byte(address + i as u64) == b)
 }
 
-/// Where RAM ends. This has to be called while the boot table is in use.
-pub fn end_of_ram() -> u64 {
+/// The value of a property: big-endian words of 32 bits.
+struct Value {
+    address: u64,
+    words: u64,
+}
+
+impl Value {
+    fn word(&self, i: u64) -> u64 {
+        assert!(i < self.words, "unexpected device tree");
+        word(self.address + 4 * i) as u64
+    }
+
+    /// An address and a size, of 64 bits each: the `i`th of them.
+    fn range(&self, i: u64) -> (u64, u64) {
+        let double = |j| self.word(j) << 32 | self.word(j + 1);
+        (double(4 * i), double(4 * i + 2))
+    }
+}
+
+/// Call `f` for the property `reg` of every node whose name starts with `node`. This
+/// says where devices are, and it is the number of a core.
+fn for_each_reg(node: &str, mut f: impl FnMut(Value)) {
     assert!(word(RAM) == 0xd00d_feed, "no device tree at the start of RAM");
     let (mut at, names) = (RAM + word(RAM + 8) as u64, RAM + word(RAM + 12) as u64);
-    let mut in_memory_node = false;
+    let mut inside = false;
     loop {
         let token = word(at);
         at += 4;
         match token {
             1 => {
                 // A node begins. Its name follows.
-                in_memory_node = starts_with(at, "memory");
+                inside = starts_with(at, node);
                 while byte(at) != 0 {
                     at += 1;
                 }
                 at = (at + 4) & !3;
             }
-            2 | 4 => {} // a node ends, or nothing
+            2 => inside = false, // a node ends: properties come before inner nodes
             3 => {
                 // A property: its length, its name, and then its value.
                 let (length, name) = (word(at) as u64, names + word(at + 4) as u64);
                 at += 8;
-                if in_memory_node && starts_with(name, "reg\0") {
-                    // Address and size, of 64 bits each. There is only one range.
-                    let field = |i| (word(at + i) as u64) << 32 | word(at + i + 4) as u64;
-                    assert!(length == 16 && field(0) == RAM, "unexpected memory layout");
-                    return RAM + field(8);
+                if inside && starts_with(name, "reg\0") {
+                    f(Value { address: at, words: length / 4 });
                 }
                 at = (at + length + 3) & !3;
             }
-            _ => panic!("no memory in the device tree"),
+            4 => {}
+            _ => return,
         }
     }
+}
+
+/// Where RAM ends.
+pub fn end_of_ram() -> u64 {
+    let mut end = None;
+    for_each_reg("memory", |v| {
+        assert!(end.is_none() && v.words == 4 && v.range(0).0 == RAM, "unexpected memory layout");
+        end = Some(RAM + v.range(0).1);
+    });
+    end.expect("no memory in the device tree")
+}
+
+/// The number by which the hardware knows each core. These need not be consecutive.
+pub fn for_each_core(mut f: impl FnMut(u64)) {
+    for_each_reg("cpu@", |v| {
+        f(if v.words == 1 { v.word(0) } else { v.word(0) << 32 | v.word(1) })
+    });
+}
+
+/// The interrupt controller has a part for each core. They are in a few ranges of
+/// addresses, and this is the `i`th: start and end.
+pub fn interrupts_per_core(i: u64) -> Option<(u64, u64)> {
+    let mut found = None;
+    for_each_reg("intc@", |v| {
+        // The first range is the shared part.
+        if 4 * (i + 2) <= v.words {
+            let (start, size) = v.range(i + 1);
+            found = Some((start, start + size));
+        }
+    });
+    // Some machines list other things behind these ranges, but `virt` does not.
+    found
 }

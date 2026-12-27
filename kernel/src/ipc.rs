@@ -22,7 +22,6 @@ broadcast use group_sizes;
 
 // ---------------------------------------------------------------- 1. Data
 
-pub const CORES: usize = 2;
 /// A thread's last slot. If that allows sending somewhere, then the kernel sends a
 /// signal there when the thread ends, however that happens.
 pub const LAST_WORDS: usize = 15;
@@ -160,15 +159,17 @@ pub struct Tables {
     pub segments: &'static mut [Segment],  // one for each thread
     /// One for each endpoint and then for each page of memory, from address 0.
     pub closing: &'static mut [bool],
+    pub current: &'static mut [Option<usize>],  // one for each core
 }
 
 impl Tables {
-    /// Their sizes decide how many threads and endpoints there are.
+    /// Their sizes decide how many threads and endpoints there are, and how many cores.
     pub open spec fn fit(self) -> bool {
         &&& self.threads@.len() == threads() && self.endpoints@.len() == endpoints()
         &&& self.cells@.len() == slots() && self.holders@.len() == slots()
         &&& self.next@.len() == slots() && self.prev@.len() == slots()
         &&& self.segments@.len() == threads() && self.closing@.len() >= endpoints()
+        &&& self.current@.len() == cores()
     }
 }
 
@@ -176,7 +177,7 @@ pub struct Kernel {
     pub threads: &'static mut [Thread],
     pub ready: [Queue; LEVELS],  // one per priority
     pub endpoints: &'static mut [Endpoint],
-    pub current: [Option<usize>; CORES],
+    pub current: &'static mut [Option<usize>],  // what each core runs
     /// The endpoints that devices send their interrupts to. This never changes.
     pub devices: &'static [usize],
     pub spaces: Spaces,
@@ -215,12 +216,30 @@ pub enum MmuChange {
     Removed,  // MMUs may remember pages that are gone, so they must forget them
 }
 
+/// Did thread `t`, which is running, get told to stop?
+#[verifier::opaque]
+pub open spec fn must_halt(before: Abs, after: Abs, t: int) -> bool {
+    0 <= t < threads() && after.states[t] is Running && after.stopping[t] && !before.stopping[t]
+}
+
+/// If the current thread's system call stops one that is running: on which core.
+pub open spec fn halt_spec(s: Abs, core: int) -> Option<usize> {
+    let a = s.current[core].unwrap() as int;
+    match request(s.regs[a]) {
+        Request::Stop { thread } => match thread_right(s.caps[a], thread) {
+            Some(t) => match s.states[t as int] { State::Running(c) => Some(c), _ => None },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
 /// What an event asks for, besides changing the kernel's state. See `Next`.
 struct Effects {
     stopped: Option<usize>,
     rearm: Option<usize>,
     mmu: MmuChange,
-    kick: Option<usize>,
+    halt: Option<usize>,
     luck: Ghost<Luck>,
 }
 
@@ -230,6 +249,7 @@ pub struct Next {
     pub root: Option<u64>,         // where its page tables are, if it has any
     pub changed: bool,             // is it a different thread from before?
     pub interrupt: Option<usize>,  // a core that should look at who should run
+    pub halt: Option<usize>,       // a core that should look, as its thread has to stop
     pub stopped: Option<usize>,    // a thread that was stopped for a fault
     pub rearm: Option<usize>,      // allow this endpoint's device to interrupt again
     pub mmu: MmuChange,            // what all cores' MMUs have to notice
@@ -1741,10 +1761,66 @@ pub open spec fn page_fits(home: Option<Home>, fixed: Fixed, n: int, page: Mappi
             page.frame + 4096 <= fixed.kernel_lo || fixed.kernel_hi <= page.frame
 }
 
+/// Only a system call that stops a running thread can leave one with orders to stop.
+proof fn lemma_halt_in_call(s: Abs, core: int, luck: Luck, t: int)
+    requires
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(),
+        syscall_spec(s, core, luck).stopping[t], !s.stopping[t],
+    ensures
+        s.states[t] is Running, halt_spec(s, core) == Some(s.states[t]->Running_0),
+        syscall_spec(s, core, luck).states == s.states,
+        syscall_spec(s, core, luck).ready == s.ready,
+        syscall_spec(s, core, luck).current == s.current,
+        syscall_spec(s, core, luck).priorities == s.priorities,
+{
+    let a = s.current[core].unwrap() as int;
+    assert(caps_ok(s.caps[a]));
+    if let Request::Revoke { slot, force } = request(s.regs[a]) {
+        if let Some(c) = cap_at(s.caps[a], slot) {
+            assert(s.caps[a][slot as int] == Some(c));
+            lemma_lose_all(s, c.object, some_copies(s, c.object, luck.order));
+        }
+    }
+}
+
+/// When a running thread gets orders to stop, `halt_spec` says which core has to hear
+/// of it.
+proof fn lemma_halt(s: Abs, core: int, regs: Regs, event: Event, luck: Luck, t: int)
+    requires
+        s.inv(), 0 <= core < cores(), event_ok(s, core, regs, event),
+        must_halt(s, handle_spec(s, core, regs, event, luck), t),
+    ensures
+        is_call(s, core, event),
+        halt_spec(user_ran(s, core, regs), core)
+            == Some(handle_spec(s, core, regs, event, luck).states[t]->Running_0),
+{
+    reveal(must_halt);
+    let after = event_spec(s, core, regs, event, luck);
+    assert(schedule_spec(after, core).stopping == after.stopping);
+    if is_call(s, core, event) {
+        let ran = user_ran(s, core, regs);
+        theorem_user_code_is_harmless(s, core, regs);
+        lemma_halt_in_call(ran, core, luck, t);
+        assert(after.states == s.states && after.ready == s.ready && after.current == s.current);
+        // Whoever the scheduler picks was not running.
+        lemma_top(s.ready, LEVELS as int);
+        if let Some(p) = top(s.ready, LEVELS as int) {
+            let next = s.ready[p][0];
+            assert(s.ready[p].contains(next));
+            let a = s.current[core].unwrap();
+            if s.priorities[a as int] < p {
+                assert(s.states[next as int] == State::Ready);
+                assert(schedule_spec(after, core)
+                    == dispatch_spec(preempt_spec(after, core), core, p));
+            }
+        }
+    }
+}
+
 /// The same for system calls alone.
 proof fn lemma_others_keep_tables_in_call(s: Abs, core: int, luck: Luck, c: int)
     requires
-        s.inv(), 0 <= core < CORES, 0 <= c < CORES, c != core, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), 0 <= c < cores(), c != core, s.current[core] is Some,
         s.current[c] is Some, s.homes[s.current[c].unwrap() as int] is Some,
         s.states[s.current[c].unwrap() as int] is Running,
     ensures ({
@@ -1767,7 +1843,7 @@ proof fn lemma_others_keep_tables_in_call(s: Abs, core: int, luck: Luck, c: int)
 pub proof fn lemma_others_keep_tables(
     s: Abs, core: int, regs: Regs, event: Event, luck: Luck, c: int)
     requires
-        s.inv(), 0 <= core < CORES, 0 <= c < CORES, c != core,
+        s.inv(), 0 <= core < cores(), 0 <= c < cores(), c != core,
         event matches Event::Interrupt { endpoint } ==> endpoint < endpoints(),
         s.current[core] is Some ==> user_mode(regs),
         s.current[c] is Some, s.homes[s.current[c].unwrap() as int] is Some,
@@ -1881,7 +1957,7 @@ impl Abs {
     pub open spec fn inv(self) -> bool {
         &&& self.states.len() == threads() && self.regs.len() == threads()
         &&& self.spaces.len() == threads() && self.caps.len() == threads()
-        &&& self.current.len() == CORES && self.endpoints.len() == endpoints()
+        &&& self.current.len() == cores() && self.endpoints.len() == endpoints()
         &&& self.priorities.len() == threads() && self.ready.len() == LEVELS
         &&& self.stopping.len() == threads() && self.segments.len() == threads()
         &&& forall|t: int| 0 <= t < threads() ==> (#[trigger] self.segments[t]).count <= slots()
@@ -1924,11 +2000,11 @@ impl Abs {
                 _ => true,
             }
         // Cores and running threads match one to one.
-        &&& forall|c: int| 0 <= c < CORES && (#[trigger] self.current[c]) is Some ==>
+        &&& forall|c: int| 0 <= c < cores() && (#[trigger] self.current[c]) is Some ==>
             self.current[c].unwrap() < threads()
             && self.states[self.current[c].unwrap() as int] == State::Running(c as usize)
         &&& forall|t: int| 0 <= t < threads() && (#[trigger] self.states[t]) is Running ==>
-            self.states[t]->Running_0 < CORES
+            self.states[t]->Running_0 < cores()
             && self.current[self.states[t]->Running_0 as int] == Some(t as usize)
     }
 }
@@ -1937,7 +2013,7 @@ impl Abs {
 
 /// Running user code cannot break the kernel, whatever that code does.
 pub proof fn theorem_user_code_is_harmless(s: Abs, core: int, regs: Regs)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some, user_mode(regs),
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some, user_mode(regs),
     ensures user_ran(s, core, regs).inv(),
 {
     let s2 = user_ran(s, core, regs);
@@ -1949,7 +2025,7 @@ pub proof fn theorem_user_code_is_harmless(s: Abs, core: int, regs: Regs)
 /// After scheduling, no ready thread has a higher priority than the running
 /// one, and a core is idle only if nobody is ready.
 pub proof fn theorem_highest_priority_runs(s: Abs, core: int, u: int)
-    requires s.inv(), 0 <= core < CORES, 0 <= u < threads(),
+    requires s.inv(), 0 <= core < cores(), 0 <= u < threads(),
     ensures ({
         let after = schedule_spec(s, core);
         after.states[u] == State::Ready ==> match after.current[core] {
@@ -1972,7 +2048,7 @@ pub proof fn theorem_highest_priority_runs(s: Abs, core: int, u: int)
 /// ready thread has a higher priority than any running one.
 pub proof fn theorem_no_core_is_outranked(s: Abs, u: int, core: int)
     requires
-        s.inv(), 0 <= core < CORES, 0 <= u < threads(), s.states[u] == State::Ready,
+        s.inv(), 0 <= core < cores(), 0 <= u < threads(), s.states[u] == State::Ready,
         !outranked(s, core),
     ensures
         s.current[core] is Some,
@@ -1989,7 +2065,7 @@ pub proof fn theorem_no_core_is_outranked(s: Abs, u: int, core: int)
 /// can starve those below it.)
 pub proof fn theorem_everyone_gets_a_turn(s: Abs, core: int, p: int, i: int)
     requires
-        s.inv(), 0 <= core < CORES, 0 <= p < LEVELS, 0 <= i < s.ready[p].len(),
+        s.inv(), 0 <= core < cores(), 0 <= p < LEVELS, 0 <= i < s.ready[p].len(),
         s.current[core] is Some,
         s.priorities[s.current[core].unwrap() as int] <= p,
         forall|q: int| p < q < LEVELS ==> (#[trigger] s.ready[q]).len() == 0,
@@ -2015,7 +2091,7 @@ pub proof fn theorem_everyone_gets_a_turn(s: Abs, core: int, p: int, i: int)
 /// controls `t`: then it can do anything to it.)
 pub proof fn theorem_isolation(s: Abs, core: int, t: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         0 <= t < threads(), t != s.current[core].unwrap(),
         !(request(s.regs[s.current[core].unwrap() as int]) is Revoke),
         !may_control(s.caps[s.current[core].unwrap() as int], t as usize),
@@ -2101,7 +2177,7 @@ pub proof fn lemma_whom(s: Abs, a: int, target: Option<u64>)
 
 /// The first half of a send or a call: whom it can wake.
 proof fn lemma_isolation_send(s: Abs, core: int, slot: u64)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some,
     ensures ({
         let caps = s.caps[s.current[core].unwrap() as int];
         match send_right(caps, slot) {
@@ -2166,7 +2242,7 @@ pub open spec fn is_quiet(r: Request) -> bool {
 /// They touch only the caller, and threads that it controls.
 proof fn lemma_page_isolation(s: Abs, core: int, t: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         0 <= t < threads(), t != s.current[core].unwrap(),
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. } => true,
@@ -2190,7 +2266,7 @@ proof fn lemma_page_isolation(s: Abs, core: int, t: int, luck: Luck)
 
 proof fn lemma_slot_isolation(s: Abs, core: int, t: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         0 <= t < threads(), t != s.current[core].unwrap(),
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Equip { .. } | Request::Unequip { .. } | Request::Furnish { .. }
@@ -2216,7 +2292,7 @@ proof fn lemma_slot_isolation(s: Abs, core: int, t: int, luck: Luck)
 
 proof fn lemma_quiet_isolation(s: Abs, core: int, t: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         0 <= t < threads(), t != s.current[core].unwrap(),
         is_quiet(request(s.regs[s.current[core].unwrap() as int])),
         !may_control(s.caps[s.current[core].unwrap() as int], t as usize),
@@ -2255,7 +2331,7 @@ pub open spec fn no_gain(before: Option<Cap>, now: Option<Cap>) -> bool {
 /// threads that the caller controls, and never exceed its own.
 pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
     ensures ({
         let after = syscall_spec(s, core, luck);
         &&& after.spaces == s.spaces
@@ -2326,7 +2402,7 @@ pub proof fn theorem_authority_needs_permission(s: Abs, core: int, t: int, i: in
 
 proof fn lemma_quiet_priorities(s: Abs, core: int, t: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(),
         is_quiet(request(s.regs[s.current[core].unwrap() as int])),
     ensures ({
         let after = syscall_spec(s, core, luck);
@@ -2343,7 +2419,7 @@ proof fn lemma_quiet_priorities(s: Abs, core: int, t: int, luck: Luck)
 
 proof fn lemma_page_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. } => true,
             _ => false,
@@ -2367,7 +2443,7 @@ proof fn lemma_page_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: L
 
 proof fn lemma_convert_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Open { .. } | Request::Close { .. } => true,
             _ => false,
@@ -2399,7 +2475,7 @@ proof fn lemma_convert_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck
 
 proof fn lemma_convert_isolation(s: Abs, core: int, t: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), t != s.current[core].unwrap(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(), t != s.current[core].unwrap(),
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Open { .. } | Request::Close { .. } => true,
             _ => false,
@@ -2413,7 +2489,7 @@ proof fn lemma_convert_isolation(s: Abs, core: int, t: int, luck: Luck)
 
 proof fn lemma_quiet_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
         is_quiet(request(s.regs[s.current[core].unwrap() as int])),
     ensures ({
         let after = syscall_spec(s, core, luck);
@@ -2444,7 +2520,7 @@ proof fn lemma_quiet_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: 
 /// Handing over something between a thread and whoever controls it.
 proof fn lemma_hand_over_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Give { .. } | Request::Take { .. } => true,
             _ => false,
@@ -2480,7 +2556,7 @@ proof fn lemma_hand_over_authority(s: Abs, core: int, t: int, i: int, u: Cap, lu
 /// Dividing memory differently creates no authority.
 proof fn lemma_cut_authority(s: Abs, core: int, t: int, i: int, u: Cap, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(), 0 <= i < slots(),
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Split { .. } | Request::Merge { .. } => true,
             _ => false,
@@ -2588,7 +2664,7 @@ proof fn lemma_share(c: Cap, p: Pass)
 /// space was there before. Or it is in that of the caller, or of a thread that it
 /// controls, and that thread has a capability for exactly this use of it.
 pub proof fn theorem_memory_needs_capabilities(s: Abs, core: int, r: int, n: int, luck: Luck)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some,
     ensures ({
         let a = s.current[core].unwrap() as int;
         let (before, after) = (s.maps[r], syscall_spec(s, core, luck).maps[r]);
@@ -2632,7 +2708,7 @@ pub proof fn theorem_memory_needs_capabilities(s: Abs, core: int, r: int, n: int
 }
 
 proof fn lemma_map_needs_capability(s: Abs, core: int, r: int, n: int, luck: Luck)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some,
         request(s.regs[s.current[core].unwrap() as int]) is Map,
     ensures ({
         let a = s.current[core].unwrap() as int;
@@ -2778,7 +2854,7 @@ pub open spec fn takes_back(s: Abs, core: int, o: Object) -> bool {
 /// space has it in its window, and the owner can read and write it.
 pub proof fn theorem_revoke(s: Abs, core: int, o: Object, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, takes_back(s, core, o),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, takes_back(s, core, o),
         // It is finished.
         result_of(syscall_spec(s, core, luck), core) == OK,
     ensures ({
@@ -2830,7 +2906,7 @@ pub proof fn theorem_revoke(s: Abs, core: int, o: Object, luck: Luck)
 /// TAKING BACK COMES TO AN END, part 1. Every call takes at least one copy, if there are
 /// any, and adds none. If some are left, then the object is marked.
 pub proof fn theorem_revoke_makes_progress(s: Abs, core: int, o: Object, luck: Luck)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some, takes_back(s, core, o),
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some, takes_back(s, core, o),
     ensures ({
         let after = syscall_spec(s, core, luck);
         &&& forall|t: int, i: int| #[trigger] is_copy_at(after, t, i, o) ==> is_copy_at(s, t, i, o)
@@ -2938,7 +3014,7 @@ proof fn lemma_closing_send(
             Request::Send { .. } | Request::Call { .. } => true,
             _ => false,
         },
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, is_closing(s, o),
         0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
         s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
         is_copy_at(syscall_spec(s, core, luck), t, i, o),
@@ -2974,7 +3050,7 @@ proof fn lemma_closing_receive(
             Request::Receive { .. } => true,
             _ => false,
         },
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, is_closing(s, o),
         0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
         s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
         is_copy_at(syscall_spec(s, core, luck), t, i, o),
@@ -3011,7 +3087,7 @@ proof fn lemma_closing_hand_over(
             Request::Give { .. } | Request::Take { .. } => true,
             _ => false,
         },
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, is_closing(s, o),
         0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
         s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
         is_copy_at(syscall_spec(s, core, luck), t, i, o),
@@ -3050,7 +3126,7 @@ proof fn lemma_closing_pages(
             Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. } => true,
             _ => false,
         },
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, is_closing(s, o),
         0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
         s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
         is_copy_at(syscall_spec(s, core, luck), t, i, o),
@@ -3074,7 +3150,7 @@ proof fn lemma_closing_owners(
             Request::Split { .. } | Request::Merge { .. } => true,
             _ => false,
         },
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, is_closing(s, o),
         0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
         s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
         is_copy_at(syscall_spec(s, core, luck), t, i, o),
@@ -3095,7 +3171,7 @@ proof fn lemma_closing_tables(
             Request::Furnish { .. } | Request::Strip { .. } => true,
             _ => false,
         },
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, is_closing(s, o),
         0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
         s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
         is_copy_at(syscall_spec(s, core, luck), t, i, o),
@@ -3116,7 +3192,7 @@ proof fn lemma_closing_convert(
             Request::Open { .. } | Request::Close { .. } => true,
             _ => false,
         },
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, is_closing(s, o),
         0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
         s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
         is_copy_at(syscall_spec(s, core, luck), t, i, o),
@@ -3133,7 +3209,7 @@ proof fn lemma_closing_convert(
 proof fn lemma_closing_slot(
     s: Abs, core: int, o: Object, v: int, k: int, t: int, i: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, is_closing(s, o),
         0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
         s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
         is_copy_at(syscall_spec(s, core, luck), t, i, o),
@@ -3173,7 +3249,7 @@ proof fn lemma_closing_slot(
 /// whatever they do. So with part 1, the owner is done after a limited number of calls.
 pub proof fn theorem_closing(s: Abs, core: int, o: Object, v: int, k: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_closing(s, o),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, is_closing(s, o),
         // Somebody owns it.
         0 <= v < threads(), 0 <= k < slots(), s.caps[v][k] is Some,
         s.caps[v][k].unwrap().own, s.caps[v][k].unwrap().object == o,
@@ -3192,7 +3268,7 @@ pub proof fn theorem_closing(s: Abs, core: int, o: Object, v: int, k: int, luck:
 /// And whoever has nothing to do with it does not notice.
 pub proof fn theorem_revoke_is_fair(s: Abs, core: int, slot: u64, force: bool, t: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(),
         t != s.current[core].unwrap(), s.spaces[t] != s.spaces[s.current[core].unwrap() as int],
         request(s.regs[s.current[core].unwrap() as int]) == (Request::Revoke { slot, force }),
         cap_at(s.caps[s.current[core].unwrap() as int], slot) matches Some(c)
@@ -3264,7 +3340,7 @@ pub open spec fn opens(s: Abs, core: int, e: usize) -> bool {
 /// making a call: that thread then starts to wait on its own reply endpoint.)
 pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, e < endpoints(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, e < endpoints(),
         !may_receive(s.caps[s.current[core].unwrap() as int], e),
         forall|b: u64| !may_send(s.caps[s.current[core].unwrap() as int], e, b),
         !call_in_progress(s, s.current[core].unwrap() as int, e),
@@ -3308,7 +3384,7 @@ pub proof fn theorem_endpoints_need_capabilities(s: Abs, core: int, e: usize, lu
 proof fn lemma_quiet_endpoints(s: Abs, core: int, e: usize, luck: Luck)
     requires
         is_quiet(request(s.regs[s.current[core].unwrap() as int])), !(request(s.regs[s.current[core].unwrap() as int]) is Stop),
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, e < endpoints(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, e < endpoints(),
         !may_receive(s.caps[s.current[core].unwrap() as int], e),
         forall|b: u64| !may_send(s.caps[s.current[core].unwrap() as int], e, b),
         !call_in_progress(s, s.current[core].unwrap() as int, e),
@@ -3328,7 +3404,7 @@ proof fn lemma_quiet_endpoints(s: Abs, core: int, e: usize, luck: Luck)
 /// may come together with earlier news, and that is not lost either.
 pub proof fn theorem_signal_is_not_lost(
     s: Abs, e: usize, bits: u64, core: int, into: Option<usize>)
-    requires s.inv(), e < endpoints(), bits != 0, 0 <= core < CORES, s.current[core] is Some,
+    requires s.inv(), e < endpoints(), bits != 0, 0 <= core < cores(), s.current[core] is Some,
     ensures ({
         let after = signal_spec(s, e as int, bits);
         let ep = s.endpoints[e as int];
@@ -3373,7 +3449,7 @@ pub proof fn theorem_reply_is_not_lost(
     s: Abs, core: int, e: usize, into: Option<usize>, r: usize, badge: u64, reply: u64,
     pass: Option<Pass>)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, e < endpoints(), r < endpoints(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, e < endpoints(), r < endpoints(),
         slot_ok(s.segments[s.current[core].unwrap() as int], into), e != r, s.endpoints[r as int].waiting.len() == 0, s.endpoints[r as int].pending == 0,
         s.endpoints[e as int].pending == 0,
         // The first thread in the server's queue is making a call.
@@ -3887,7 +3963,7 @@ impl Kernel {
             forall|t: int| 0 <= t < threads() ==>
                 #[trigger] k@.segments[t] == (Segment { first: 0, count: 0 }),
             k@.states =~= Seq::new(threads() as nat, |i: int| State::Inactive),
-            k@.current =~= Seq::new(CORES as nat, |i: int| None::<usize>),
+            k@.current =~= Seq::new(cores() as nat, |i: int| None::<usize>),
             forall|p: int| 0 <= p < LEVELS ==> (#[trigger] k@.ready[p]).len() == 0,
             top(k@.ready, LEVELS as int) is None,
             forall|e: int| 0 <= e < endpoints() ==> (#[trigger] k@.endpoints[e]).waiting.len() == 0
@@ -3895,15 +3971,16 @@ impl Kernel {
             k@.devices == devices@,
             forall|e: usize| e < endpoints() ==> !#[trigger] is_closing(k@, Object::Endpoint(e)),
     {
-        let Tables { threads: ts, endpoints: es, cells, holders, next, prev, segments, closing } = tables;
+        let Tables { threads: ts, endpoints: es, cells, holders, next, prev, segments, closing, current } = tables;
         Self::clear_threads(ts);
         Self::clear_endpoints(es);
         Self::clear_marks(closing);
+        Self::clear_cores(current);
         let k = Kernel {
             threads: ts,
             ready: [Queue::empty(), Queue::empty(), Queue::empty(), Queue::empty()],
             endpoints: es,
-            current: [None; CORES],
+            current,
             devices,
             spaces,
             table: CapTable::new(cells, holders, segments, next, prev),
@@ -3937,6 +4014,24 @@ impl Kernel {
         {
             ts[t] = Self::unused(t);
             t += 1;
+        }
+    }
+
+    fn clear_cores(current: &mut [Option<usize>])
+        ensures
+            final(current)@.len() == old(current)@.len(),
+            forall|c: int| 0 <= c < final(current)@.len() ==> (#[trigger] final(current)@[c]) is None,
+    {
+        let n = current.len();
+        let mut c: usize = 0;
+        while c < n
+            invariant
+                c <= n, n == current@.len(), n == old(current)@.len(),
+                forall|d: int| 0 <= d < c ==> (#[trigger] current@[d]) is None,
+            decreases n - c,
+        {
+            current[c] = None;
+            c += 1;
         }
     }
 
@@ -3996,7 +4091,7 @@ impl Kernel {
     /// The first half of `handle`: what the event does, before we choose who runs.
     fn event<M: Machine>(
         &mut self, machine: &M, core: usize, ctx: &Context, event: Event) -> (r: Option<Effects>)
-        requires old(self).inv(), core < CORES,
+        requires old(self).inv(), core < cores(),
         ensures
             final(self).inv(),
             match r {
@@ -4011,6 +4106,9 @@ impl Kernel {
                         MmuChange::Added { .. } => grew(old(self)@.maps, after.maps),
                         MmuChange::Removed => true,
                     }
+                    &&& event_ok(old(self)@, core as int, ctx@, event)
+                    &&& is_call(old(self)@, core as int, event) ==>
+                            effects.halt == halt_spec(user_ran(old(self)@, core as int, ctx@), core as int)
                     &&& effects.rearm is Some ==> before is Some
                         && may_receive(
                             old(self)@.caps[before.unwrap() as int], effects.rearm.unwrap())
@@ -4021,7 +4119,7 @@ impl Kernel {
         let mut stopped = None;
         let mut rearm = None;
         let mut mmu = MmuChange::Nothing;
-        let mut kick = None;
+        let mut halt = None;
         let mut luck = no_luck();
         if let Event::Interrupt { endpoint } = event {
             if endpoint >= self.endpoints.len() { return None; }
@@ -4040,7 +4138,7 @@ impl Kernel {
                                 Event::SystemCall => {
                                     rearm = self.acknowledged(core);
                                     mmu = self.mmu_change(core);
-                                    kick = self.core_to_stop(core);
+                                    halt = self.core_to_stop(core);
                                     luck = self.syscall(machine, core);
                                 }
                                 Event::Fault => {
@@ -4060,7 +4158,7 @@ impl Kernel {
                 }
             }
         }
-        Some(Effects { stopped, rearm, mmu, kick, luck })
+        Some(Effects { stopped, rearm, mmu, halt, luck })
     }
 
     /// Do everything that one kernel entry does. Returns `None`, having changed
@@ -4068,7 +4166,7 @@ impl Kernel {
     /// unverified code that called us.
     pub fn handle<M: Machine>(
         &mut self, machine: &M, core: usize, ctx: &mut Context, event: Event) -> (r: Option<Next>)
-        requires old(self).inv(), core < CORES,
+        requires old(self).inv(), core < cores(),
         ensures
             final(self).inv(),
             match r {
@@ -4087,14 +4185,17 @@ impl Kernel {
                             && final(ctx)@ == after.regs[t as int] && user_mode(final(ctx)@),
                     }
                     &&& next.interrupt is None ==>
-                        forall|c: int| 0 <= c < CORES ==> !#[trigger] outranked(after, c)
+                        forall|c: int| 0 <= c < cores() ==> !#[trigger] outranked(after, c)
+                    // If a running thread has to stop from now on, its core hears of it.
+                    &&& forall|t: int| #[trigger] must_halt(old(self)@, after, t) ==>
+                            next.halt == Some(after.states[t]->Running_0)
                     &&& match next.mmu {
                         MmuChange::Nothing => after.maps == old(self)@.maps,
                         MmuChange::Added { .. } => grew(old(self)@.maps, after.maps),
                         MmuChange::Removed => true,
                     }
                     &&& next.finished ==> {
-                        &&& forall|c: int| 0 <= c < CORES ==> #[trigger] after.current[c] is None
+                        &&& forall|c: int| 0 <= c < cores() ==> #[trigger] after.current[c] is None
                         &&& forall|i: int| 0 <= i < after.devices.len() ==>
                                 !waits_for_device(after, #[trigger] after.devices[i])
                     }
@@ -4108,11 +4209,15 @@ impl Kernel {
     {
         let before = self.current[core];
         let Some(effects) = self.event(machine, core, ctx, event) else { return None; };
-        let Effects { stopped, rearm, mmu, kick, luck } = effects;
+        let Effects { stopped, rearm, mmu, halt, luck } = effects;
         self.schedule(core);
-        // With two cores, this is the only one that we could want to interrupt.
-        let interrupt = if kick.is_some() { kick } else { self.whom_to_interrupt() };
-        let finished = self.is_finished();
+        // Perhaps there is work for several cores. It is enough to tell one: when it has
+        // taken a thread, it comes back here, and tells the next.
+        let interrupt = self.whom_to_interrupt();
+        assert forall|t: int| #[trigger] must_halt(old(self)@, self@, t) implies
+            halt == Some(self@.states[t]->Running_0) by {
+            lemma_halt(old(self)@, core as int, old(ctx)@, event, luck@, t);
+        }
         match self.current[core] {
             Some(t) => {
                 assert(user_mode(self@.regs[t as int]));
@@ -4121,14 +4226,15 @@ impl Kernel {
                 let root = match &self.spaces.list[t] { Some(s) => Some(s.base), None => None };
                 assert(self@.homes[t as int] == home_of(self.spaces.list@[t as int]));
                 Some(Next {
-                    space: Some(self.threads[t].space), root, changed, interrupt, stopped, rearm,
-                    mmu, luck, finished,
+                    space: Some(self.threads[t].space), root, changed, interrupt, halt, stopped,
+                    rearm, mmu, luck, finished: false,
                 })
             }
             None => {
+                let finished = self.is_finished();
                 Some(Next {
-                    space: None, root: None, changed: true, interrupt, stopped, rearm, mmu, luck,
-                    finished,
+                    space: None, root: None, changed: true, interrupt, halt, stopped, rearm, mmu,
+                    luck, finished,
                 })
             }
         }
@@ -4136,7 +4242,8 @@ impl Kernel {
 
     /// If the current thread wants to stop another that is running: where.
     fn core_to_stop(&self, core: usize) -> (c: Option<usize>)
-        requires self.inv(), core < CORES, self@.current[core as int] is Some,
+        requires self.inv(), core < cores(), self@.current[core as int] is Some,
+        ensures c == halt_spec(self@, core as int),
     {
         let a = self.current[core].unwrap();
         if let Request::Stop { thread } = self.threads[a].ctx.request() {
@@ -4149,7 +4256,7 @@ impl Kernel {
 
     /// What the current thread's system call will do to the page tables.
     fn mmu_change(&self, core: usize) -> (m: MmuChange)
-        requires self.inv(), core < CORES, self@.current[core as int] is Some,
+        requires self.inv(), core < cores(), self@.current[core as int] is Some,
         ensures match m {
             MmuChange::Nothing => forall|luck: Luck|
                 (#[trigger] syscall_spec(self@, core as int, luck)).maps == self@.maps,
@@ -4170,7 +4277,7 @@ impl Kernel {
     /// The endpoint whose device the current thread is acknowledging, if it is
     /// allowed to.
     fn acknowledged(&self, core: usize) -> (r: Option<usize>)
-        requires self.inv(), core < CORES, self@.current[core as int] is Some,
+        requires self.inv(), core < cores(), self@.current[core as int] is Some,
         ensures r is Some ==> may_receive(
             self@.caps[self@.current[core as int].unwrap() as int], r.unwrap()),
     {
@@ -4216,7 +4323,7 @@ impl Kernel {
     /// The thread on `core` has been running, and left these registers.
     fn save(&mut self, core: usize, ctx: Context)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
             user_mode(ctx@),
         ensures
             final(self).inv(),
@@ -4233,24 +4340,24 @@ impl Kernel {
     fn whom_to_interrupt(&self) -> (r: Option<usize>)
         requires self.inv(),
         ensures match r {
-            None => forall|c: int| 0 <= c < CORES ==> !#[trigger] outranked(self@, c),
-            Some(c) => c < CORES && outranked(self@, c as int),
+            None => forall|c: int| 0 <= c < cores() ==> !#[trigger] outranked(self@, c),
+            Some(c) => c < cores() && outranked(self@, c as int),
         },
     {
         let Some(p) = self.top() else { return None; };
         let mut victim: Option<usize> = None;
         let mut lowest = p;  // the victim's priority; only lower ones qualify
         let mut c = 0;
-        while c < CORES
+        while c < self.current.len()
             invariant
-                self.inv(), c <= CORES, lowest <= p < LEVELS,
+                self.inv(), c <= cores(), lowest <= p < LEVELS,
                 top(self@.ready, LEVELS as int) == Some(p as int),
                 match victim {
                     None => lowest == p
                         && forall|d: int| 0 <= d < c ==> !#[trigger] outranked(self@, d),
-                    Some(v) => v < CORES && outranked(self@, v as int),
+                    Some(v) => v < cores() && outranked(self@, v as int),
                 },
-            decreases CORES - c,
+            decreases self.current.len() - c,
         {
             match self.current[c] {
                 None => return Some(c),
@@ -4270,16 +4377,17 @@ impl Kernel {
     fn is_finished(&self) -> (r: bool)
         requires self.inv(),
         ensures r ==> {
-            &&& forall|c: int| 0 <= c < CORES ==> #[trigger] self@.current[c] is None
+            &&& forall|c: int| 0 <= c < cores() ==> #[trigger] self@.current[c] is None
             &&& forall|i: int| 0 <= i < self@.devices.len() ==>
                     !waits_for_device(self@, #[trigger] self@.devices[i])
         },
     {
         let mut c = 0;
-        while c < CORES
+        while c < self.current.len()
             invariant
-                c <= CORES, forall|d: int| 0 <= d < c ==> #[trigger] self@.current[d] is None,
-            decreases CORES - c,
+                self.inv(), c <= cores(),
+                forall|d: int| 0 <= d < c ==> #[trigger] self@.current[d] is None,
+            decreases self.current.len() - c,
         {
             if self.current[c].is_some() { return false; }
             c += 1;
@@ -4288,7 +4396,7 @@ impl Kernel {
         while i < self.devices.len()
             invariant
                 self.inv(), i <= self.devices.len(),
-                forall|d: int| 0 <= d < CORES ==> #[trigger] self@.current[d] is None,
+                forall|d: int| 0 <= d < cores() ==> #[trigger] self@.current[d] is None,
                 forall|j: int| 0 <= j < i ==>
                     !waits_for_device(self@, #[trigger] self@.devices[j]),
             decreases self.devices.len() - i,
@@ -4537,7 +4645,7 @@ impl Kernel {
 
     /// Decide who runs next on `core`.
     pub fn schedule(&mut self, core: usize)
-        requires old(self).inv(), core < CORES,
+        requires old(self).inv(), core < cores(),
         ensures final(self).inv(), final(self)@ == schedule_spec(old(self)@, core as int),
     {
         let Some(p) = self.top() else { return; };
@@ -4576,7 +4684,7 @@ impl Kernel {
 
     fn dispatch(&mut self, core: usize, p: usize)
         requires
-            old(self).inv(), core < CORES, p < LEVELS, old(self)@.current[core as int] is None,
+            old(self).inv(), core < cores(), p < LEVELS, old(self)@.current[core as int] is None,
             old(self)@.ready[p as int].len() > 0,
         ensures
             final(self).inv(),
@@ -4596,7 +4704,7 @@ impl Kernel {
 
     /// Carry out the system call the thread on `core` has just made.
     pub fn syscall<M: Machine>(&mut self, machine: &M, core: usize) -> (luck: Ghost<Luck>)
-        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        requires old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
         ensures final(self).inv(), final(self)@ == syscall_spec(old(self)@, core as int, luck@),
     {
         let a = self.current[core].unwrap();
@@ -4807,7 +4915,7 @@ impl Kernel {
     fn hand_over(&mut self, core: usize, x: usize, pass: Option<Pass>, y: usize,
         into: Option<usize>)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
             x < threads(), y < threads(), x != y, slot_ok(old(self)@.segments[y as int], into),
             !is_waiting(old(self)@.states[y as int]),
         ensures
@@ -4826,7 +4934,7 @@ impl Kernel {
     /// Start thread `t`, which is off.
     fn run(&mut self, core: usize, t: usize, pc: u64, argument: u64, priority: u64)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
             t < threads(), is_off(old(self)@.states[t as int]),
         ensures
             final(self).inv(),
@@ -4852,7 +4960,7 @@ impl Kernel {
 
     fn stop(&mut self, core: usize, t: usize)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, t < threads(),
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some, t < threads(),
         ensures final(self).inv(), final(self)@ == stop_spec(old(self)@, core as int, t),
     {
         if let State::Running(_) = self.threads[t].state {
@@ -4899,7 +5007,7 @@ impl Kernel {
     /// The thread on `core` ends.
     fn end(&mut self, core: usize, state: State)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, is_off(state),
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some, is_off(state),
         ensures final(self).inv(), final(self)@ == end_spec(old(self)@, core as int, state),
     {
         let a = self.current[core].unwrap();
@@ -4916,7 +5024,7 @@ impl Kernel {
     fn map(&mut self, core: usize, t: usize, slot: u64, address: u64, write: bool, live: bool,
         exec: bool) -> (luck: Ghost<Luck>)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, t < threads(),
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some, t < threads(),
         ensures
             final(self).inv(),
             final(self)@ == map_spec(
@@ -4980,7 +5088,7 @@ impl Kernel {
 
     fn furnish<M: Machine>(&mut self, machine: &M, core: usize, t: usize, slot: u64)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, t < threads(),
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some, t < threads(),
         ensures
             final(self).inv(), final(self)@ == furnish_spec(old(self)@, core as int, t, slot),
     {
@@ -5009,7 +5117,7 @@ impl Kernel {
 
     fn strip(&mut self, core: usize, t: usize, slot: u64)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, t < threads(),
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some, t < threads(),
         ensures
             final(self).inv(), final(self)@ == strip_spec(old(self)@, core as int, t, slot),
     {
@@ -5083,7 +5191,7 @@ impl Kernel {
 
     fn unmap(&mut self, core: usize, t: usize, slot: u64)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, t < threads(),
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some, t < threads(),
             !is_waiting(old(self)@.states[t as int]),
         ensures
             final(self).inv(), final(self)@ == unmap_spec(old(self)@, core as int, t as int, slot),
@@ -5097,7 +5205,7 @@ impl Kernel {
 
     fn drop_cap(&mut self, core: usize, t: usize, slot: u64)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, t < threads(),
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some, t < threads(),
             !is_waiting(old(self)@.states[t as int]),
         ensures
             final(self).inv(), final(self)@ == drop_spec(old(self)@, core as int, t as int, slot),
@@ -5126,7 +5234,7 @@ impl Kernel {
     /// Give thread `t` some slots.
     fn equip(&mut self, core: usize, t: usize, slot: u64)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, t < threads(),
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some, t < threads(),
             is_off(old(self)@.states[t as int]),
         ensures
             final(self).inv(), final(self)@ == equip_spec(old(self)@, core as int, t, slot),
@@ -5149,7 +5257,7 @@ impl Kernel {
 
     fn unequip(&mut self, core: usize, t: usize)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, t < threads(),
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some, t < threads(),
             is_off(old(self)@.states[t as int]),
         ensures
             final(self).inv(), final(self)@ == unequip_spec(old(self)@, core as int, t),
@@ -5166,7 +5274,7 @@ impl Kernel {
 
     /// Make a spare endpoint usable.
     fn open(&mut self, core: usize, slot: u64, badge: u64)
-        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        requires old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
         ensures
             final(self).inv(), final(self)@ == open_spec(old(self)@, core as int, slot, badge),
     {
@@ -5189,7 +5297,7 @@ impl Kernel {
 
     /// Undo that.
     fn close(&mut self, core: usize, slot: u64)
-        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        requires old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
         ensures final(self).inv(), final(self)@ == close_spec(old(self)@, core as int, slot),
     {
         let a = self.current[core].unwrap();
@@ -5226,7 +5334,7 @@ impl Kernel {
 
     fn split(&mut self, core: usize, slot: u64, at: u64, into: Option<usize>)
         requires
-            old(self).inv(), core < CORES, old(self)@.current[core as int] is Some, slot_ok(old(self)@.segments[old(self)@.current[core as int].unwrap() as int], into),
+            old(self).inv(), core < cores(), old(self)@.current[core as int] is Some, slot_ok(old(self)@.segments[old(self)@.current[core as int].unwrap() as int], into),
         ensures
             final(self).inv(), final(self)@ == split_spec(old(self)@, core as int, slot, at, into),
     {
@@ -5267,7 +5375,7 @@ impl Kernel {
     }
 
     fn merge(&mut self, core: usize, slot: u64, other: u64)
-        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        requires old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
         ensures
             final(self).inv(), final(self)@ == merge_spec(old(self)@, core as int, slot, other),
     {
@@ -5301,7 +5409,7 @@ impl Kernel {
     /// Take back what others have of this: a limited number of copies, so that this call
     /// does not take long.
     fn revoke(&mut self, core: usize, slot: u64, force: bool) -> (luck: Ghost<Luck>)
-        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        requires old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
         ensures
             final(self).inv(),
             final(self)@ == revoke_spec(old(self)@, core as int, slot, force, luck@),
@@ -5321,7 +5429,7 @@ impl Kernel {
         let mut work: usize = 0;
         while work < WORK_AT_ONCE
             invariant
-                self.inv(), s.inv(), a < threads(), slot < slots(), core < CORES,
+                self.inv(), s.inv(), a < threads(), slot < slots(), core < cores(),
                 s.current[core as int] == Some(a), self@.current == s.current, c.own, cap_ok(c), o == c.object, work <= 2 * WORK_AT_ONCE,
                 s.caps[a as int][slot as int] == Some(c), self@ == lose_all_spec(s, o, order),
                 self@.caps[a as int][slot as int] == Some(c),
@@ -5560,7 +5668,7 @@ impl Kernel {
 
     /// Send the thread on `core` to the back of the ready queue for its priority.
     pub fn preempt(&mut self, core: usize)
-        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        requires old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
         ensures final(self).inv(), final(self)@ == preempt_spec(old(self)@, core as int),
     {
         let a = self.current[core].unwrap();
@@ -5575,7 +5683,7 @@ impl Kernel {
     }
 
     fn finish(&mut self, core: usize, v: u64)
-        requires old(self).inv(), core < CORES, old(self)@.current[core as int] is Some,
+        requires old(self).inv(), core < cores(), old(self)@.current[core as int] is Some,
         ensures final(self).inv(), final(self)@ == result_spec(old(self)@, core as int, v),
     {
         let a = self.current[core].unwrap();
@@ -5618,7 +5726,7 @@ impl Kernel {
 
     fn block(&mut self, core: usize, e: usize, state: State)
         requires
-            old(self).inv(), core < CORES, e < endpoints(),
+            old(self).inv(), core < cores(), e < endpoints(),
             old(self)@.current[core as int] is Some,
             may_block(old(self)@, core as int, e as int, state),
         ensures
@@ -5714,7 +5822,7 @@ impl Kernel {
     fn call(&mut self, core: usize, e: usize, badge: u64, msg: u64, pass: Option<Pass>,
         r: usize, reply_slot: u64, into: Option<usize>)
         requires
-            old(self).inv(), core < CORES, e < endpoints(), r < endpoints(), slot_ok(old(self)@.segments[old(self)@.current[core as int].unwrap() as int], into),
+            old(self).inv(), core < cores(), e < endpoints(), r < endpoints(), slot_ok(old(self)@.segments[old(self)@.current[core as int].unwrap() as int], into),
             old(self)@.current[core as int] is Some,
             may_send(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], e, badge),
             may_receive(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], r),
@@ -5756,7 +5864,7 @@ impl Kernel {
 
     fn send(&mut self, core: usize, e: usize, badge: u64, msg: u64, pass: Option<Pass>, wait: bool)
         requires
-            old(self).inv(), core < CORES, e < endpoints(),
+            old(self).inv(), core < cores(), e < endpoints(),
             old(self)@.current[core as int] is Some,
             may_send(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], e, badge),
         ensures
@@ -5784,7 +5892,7 @@ impl Kernel {
 
     fn receive(&mut self, core: usize, e: usize, into: Option<usize>)
         requires
-            old(self).inv(), core < CORES, e < endpoints(), slot_ok(old(self)@.segments[old(self)@.current[core as int].unwrap() as int], into),
+            old(self).inv(), core < cores(), e < endpoints(), slot_ok(old(self)@.segments[old(self)@.current[core as int].unwrap() as int], into),
             old(self)@.current[core as int] is Some,
             may_receive(old(self)@.caps[old(self)@.current[core as int].unwrap() as int], e),
         ensures
@@ -5979,14 +6087,14 @@ proof fn lemma_nothing_yet(s: Abs)
     requires
         s.states.len() == threads(), s.regs.len() == threads(), s.spaces.len() == threads(),
         s.caps.len() == threads(), s.priorities.len() == threads(), s.stopping.len() == threads(),
-        s.current.len() == CORES, s.endpoints.len() == endpoints(), s.ready.len() == LEVELS,
+        s.current.len() == cores(), s.endpoints.len() == endpoints(), s.ready.len() == LEVELS,
         forall|t: int| 0 <= t < threads() ==> #[trigger] s.states[t] == State::Inactive,
         forall|t: int| 0 <= t < threads() ==> #[trigger] s.priorities[t] == 0,
         forall|t: int| 0 <= t < threads() ==> user_mode(#[trigger] s.regs[t]),
         forall|t: int| 0 <= t < threads() ==> (#[trigger] s.caps[t]).len() == slots(),
         forall|t: int, i: int| 0 <= t < threads() && 0 <= i < slots() ==>
             (#[trigger] s.caps[t][i]) is None,
-        forall|c: int| 0 <= c < CORES ==> (#[trigger] s.current[c]) is None,
+        forall|c: int| 0 <= c < cores() ==> (#[trigger] s.current[c]) is None,
         forall|p: int| 0 <= p < LEVELS ==> (#[trigger] s.ready[p]).len() == 0,
         forall|e: int| 0 <= e < endpoints() ==>
             (#[trigger] s.endpoints[e]).waiting.len() == 0 && s.endpoints[e].pending == 0,
@@ -6984,6 +7092,7 @@ proof fn lemma_lose(s: Abs, t: int, i: int)
                 caps: after.caps, maps: after.maps, states: after.states, regs: after.regs,
                 stopping: after.stopping, ready: after.ready, endpoints: after.endpoints, ..s
             })
+        &&& forall|u: int| 0 <= u < threads() && #[trigger] after.stopping[u] ==> s.stopping[u]
         &&& after.maps.dom() =~= s.maps.dom()
         &&& forall|r: int, p: int| #[trigger] after.maps[r].contains_key(p) ==>
                 s.maps[r].contains_key(p) && after.maps[r][p] == s.maps[r][p]
@@ -7016,6 +7125,7 @@ proof fn lemma_lose_all(s: Abs, o: Object, order: Seq<(int, int)>)
                 caps: after.caps, maps: after.maps, states: after.states, regs: after.regs,
                 stopping: after.stopping, ready: after.ready, endpoints: after.endpoints, ..s
             })
+        &&& forall|u: int| 0 <= u < threads() && #[trigger] after.stopping[u] ==> s.stopping[u]
         &&& after.maps.dom() =~= s.maps.dom()
         &&& forall|r: int, p: int| #[trigger] after.maps[r].contains_key(p) ==>
                 s.maps[r].contains_key(p) && after.maps[r][p] == s.maps[r][p]
@@ -7092,7 +7202,7 @@ pub open spec fn is_refused(s: Abs, core: int, c: Cap) -> bool {
 /// Taking back `c` disturbs only those who wait for it.
 proof fn lemma_revoke_state(s: Abs, core: int, slot: u64, c: Cap, t: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         request(s.regs[s.current[core].unwrap() as int]) is Revoke,
         request(s.regs[s.current[core].unwrap() as int])->Revoke_slot == slot,
         cap_at(s.caps[s.current[core].unwrap() as int], slot) == Some(c),
@@ -7125,7 +7235,7 @@ pub open spec fn result_of(s: Abs, core: int) -> u64 {
 /// Everything about taking back `c`, in one place.
 pub proof fn lemma_revoke(s: Abs, core: int, slot: u64, c: Cap, luck: Luck) -> (after: Abs)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         request(s.regs[s.current[core].unwrap() as int]) is Revoke,
         request(s.regs[s.current[core].unwrap() as int])->Revoke_slot == slot,
         cap_at(s.caps[s.current[core].unwrap() as int], slot) == Some(c),
@@ -7229,7 +7339,7 @@ proof fn lemma_arrive_inv(s: Abs, e: int, msg: u64, badge: u64, a: int, pass: Op
 proof fn lemma_sender_keeps_endpoints(
     s: Abs, core: int, e: usize, badge: u64, msg: u64, pass: Option<Pass>)
     requires
-        s.inv(), 0 <= core < CORES, e < endpoints(), s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), e < endpoints(), s.current[core] is Some,
         s.endpoints[e as int].waiting.len() > 0, s.endpoints[e as int].receivers,
     ensures ({
         let a = s.current[core].unwrap() as int;
@@ -7287,7 +7397,7 @@ pub open spec fn event_ok(s: Abs, core: int, regs: Regs, event: Event) -> bool {
 
 /// Every kernel entry keeps the invariant, whatever the user program did.
 pub proof fn theorem_entries_keep_invariant(s: Abs, core: int, regs: Regs, event: Event, luck: Luck)
-    requires s.inv(), 0 <= core < CORES, event_ok(s, core, regs, event),
+    requires s.inv(), 0 <= core < cores(), event_ok(s, core, regs, event),
     ensures
         event_spec(s, core, regs, event, luck).inv(),
         handle_spec(s, core, regs, event, luck).inv(),
@@ -7315,7 +7425,7 @@ pub proof fn theorem_entries_keep_invariant(s: Abs, core: int, regs: Regs, event
 /// the current thread.
 pub proof fn lemma_schedule_integrity(s: Abs, core: int, v: int)
     requires
-        s.inv(), 0 <= core < CORES, 0 <= v < threads(), s.current[core] != Some(v as usize),
+        s.inv(), 0 <= core < cores(), 0 <= v < threads(), s.current[core] != Some(v as usize),
     ensures ({
         let s2 = schedule_spec(s, core);
         &&& s2.regs[v] == s.regs[v]
@@ -7330,7 +7440,7 @@ pub proof fn lemma_schedule_integrity(s: Abs, core: int, v: int)
 }
 
 proof fn lemma_schedule_inv(s: Abs, core: int)
-    requires s.inv(), 0 <= core < CORES,
+    requires s.inv(), 0 <= core < cores(),
     ensures schedule_spec(s, core).inv(),
 {
     lemma_top(s.ready, LEVELS as int);
@@ -7359,7 +7469,7 @@ pub open spec fn ended_spec(s: Abs, core: int, state: State) -> Abs {
 }
 
 proof fn lemma_ended_inv(s: Abs, core: int, state: State)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some, is_off(state),
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some, is_off(state),
     ensures ended_spec(s, core, state).inv(),
 {
     let a = s.current[core].unwrap();
@@ -7369,7 +7479,7 @@ proof fn lemma_ended_inv(s: Abs, core: int, state: State)
 }
 
 proof fn lemma_end_inv(s: Abs, core: int, state: State)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some, is_off(state),
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some, is_off(state),
     ensures end_spec(s, core, state).inv(),
 {
     let a = s.current[core].unwrap() as int;
@@ -7384,7 +7494,7 @@ proof fn lemma_end_inv(s: Abs, core: int, state: State)
 /// Ending can only wake somebody whom the thread may send to.
 pub proof fn lemma_end_isolation(s: Abs, core: int, state: State, t: int)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, is_off(state),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, is_off(state),
         0 <= t < threads(), t != s.current[core].unwrap(),
     ensures ({
         let a = s.current[core].unwrap() as int;
@@ -7481,7 +7591,7 @@ proof fn lemma_regs_inv(s: Abs, t: int, regs: Regs)
 }
 
 proof fn lemma_result_inv(s: Abs, core: int, v: u64)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some,
     ensures result_spec(s, core, v).inv(),
 {
     let a = s.current[core].unwrap() as int;
@@ -7500,7 +7610,7 @@ proof fn lemma_message_inv(s: Abs, t: usize, msg: u64, badge: u64, gift: bool)
 proof fn lemma_send_inv(
     s: Abs, core: int, e: usize, badge: u64, msg: u64, pass: Option<Pass>, wait: bool)
     requires
-        s.inv(), 0 <= core < CORES, e < endpoints(), s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), e < endpoints(), s.current[core] is Some,
         may_send(s.caps[s.current[core].unwrap() as int], e, badge),
     ensures
         send_spec(s, core, e, badge, msg, pass, wait).inv(),
@@ -7524,7 +7634,7 @@ proof fn lemma_send_inv(
 
 proof fn lemma_receive_inv(s: Abs, core: int, e: usize, into: Option<usize>)
     requires
-        s.inv(), 0 <= core < CORES, e < endpoints(), s.current[core] is Some, slot_ok(s.segments[s.current[core].unwrap() as int], into),
+        s.inv(), 0 <= core < cores(), e < endpoints(), s.current[core] is Some, slot_ok(s.segments[s.current[core].unwrap() as int], into),
         may_receive(s.caps[s.current[core].unwrap() as int], e),
     ensures receive_spec(s, core, e, into).inv(),
 {
@@ -7555,7 +7665,7 @@ proof fn lemma_call_inv(
     s: Abs, core: int, e: usize, badge: u64, msg: u64, pass: Option<Pass>, r: usize,
     reply_slot: u64, into: Option<usize>)
     requires
-        s.inv(), 0 <= core < CORES, e < endpoints(), r < endpoints(), s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), e < endpoints(), r < endpoints(), s.current[core] is Some,
         slot_ok(s.segments[s.current[core].unwrap() as int], into),
         may_send(s.caps[s.current[core].unwrap() as int], e, badge),
         may_receive(s.caps[s.current[core].unwrap() as int], r),
@@ -7581,7 +7691,7 @@ proof fn lemma_call_inv(
 
 proof fn lemma_map_inv(s: Abs, core: int, t: int, slot: u64, address: u64, write: bool,
     live: bool, exec: bool, luck: Luck)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(),
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(),
     ensures map_spec(s, core, t, slot, address, write, live, exec, luck).inv(),
 {
     lemma_result_inv(s, core, NO_CAPABILITY);
@@ -7602,7 +7712,7 @@ proof fn lemma_map_inv(s: Abs, core: int, t: int, slot: u64, address: u64, write
 /// Unmapping, or giving up something.
 proof fn lemma_remove_inv(s: Abs, core: int, t: int, slot: u64)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some, 0 <= t < threads(),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, 0 <= t < threads(),
         !is_waiting(s.states[t]),
     ensures unmap_spec(s, core, t, slot).inv(), drop_spec(s, core, t, slot).inv(),
 {
@@ -7623,7 +7733,7 @@ proof fn lemma_remove_inv(s: Abs, core: int, t: int, slot: u64)
 /// The calls that change capabilities or memory without sending anything.
 proof fn lemma_memory_call_inv(s: Abs, core: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. }
             | Request::Revoke { .. } => true,
@@ -7658,7 +7768,7 @@ proof fn lemma_memory_call_inv(s: Abs, core: int, luck: Luck)
 
 proof fn lemma_equip_call_inv(s: Abs, core: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Equip { .. } | Request::Unequip { .. } => true,
             _ => false,
@@ -7703,7 +7813,7 @@ proof fn lemma_equip_call_inv(s: Abs, core: int, luck: Luck)
 
 proof fn lemma_convert_call_inv(s: Abs, core: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Open { .. } | Request::Close { .. } => true,
             _ => false,
@@ -7744,7 +7854,7 @@ proof fn lemma_convert_call_inv(s: Abs, core: int, luck: Luck)
 /// The calls about other threads.
 proof fn lemma_thread_call_inv(s: Abs, core: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Give { .. } | Request::Take { .. } | Request::Start { .. }
             | Request::Stop { .. } => true,
@@ -7801,7 +7911,7 @@ proof fn lemma_thread_call_inv(s: Abs, core: int, luck: Luck)
 
 proof fn lemma_range_call_inv(s: Abs, core: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         match request(s.regs[s.current[core].unwrap() as int]) {
             Request::Split { .. } | Request::Merge { .. } | Request::Furnish { .. }
             | Request::Strip { .. } => true,
@@ -7861,7 +7971,7 @@ proof fn lemma_range_call_inv(s: Abs, core: int, luck: Luck)
 }
 
 proof fn lemma_syscall_inv(s: Abs, core: int, luck: Luck)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some,
     ensures syscall_spec(s, core, luck).inv(),
 {
     let a = s.current[core].unwrap() as int;
@@ -7991,7 +8101,7 @@ proof fn lemma_start_memory(
 }
 
 proof fn lemma_preempt_inv(s: Abs, core: int)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some,
     ensures preempt_spec(s, core).inv(),
 {
     let a = s.current[core].unwrap();
@@ -8004,7 +8114,7 @@ proof fn lemma_preempt_inv(s: Abs, core: int)
 
 proof fn lemma_dispatch_inv(s: Abs, core: int, p: int)
     requires
-        s.inv(), 0 <= core < CORES, 0 <= p < LEVELS, s.current[core] is None,
+        s.inv(), 0 <= core < cores(), 0 <= p < LEVELS, s.current[core] is None,
         s.ready[p].len() > 0,
     ensures dispatch_spec(s, core, p).inv(),
 {
@@ -8072,7 +8182,7 @@ proof fn lemma_release_inv(s: Abs, e: int)
 
 proof fn lemma_block_inv(s: Abs, core: int, e: int, state: State)
     requires
-        s.inv(), 0 <= core < CORES, 0 <= e < endpoints(), s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), 0 <= e < endpoints(), s.current[core] is Some,
         may_block(s, core, e, state),
     ensures block_spec(s, core, e, state).inv(),
 {
@@ -8123,7 +8233,7 @@ fn receiver_waits(spaces: Spaces, tables: Tables,
         k@.endpoints[2].waiting == seq![1usize], k@.endpoints[2].receivers,
         k@.ready[1] == seq![0usize],
         forall|p: int| 0 <= p < k@.ready.len() && p != 1 ==> (#[trigger] k@.ready[p]).len() == 0,
-        forall|c: int| 0 <= c < CORES ==> (#[trigger] k@.current[c]) is None,
+        forall|c: int| 0 <= c < cores() ==> (#[trigger] k@.current[c]) is None,
 {
     let (a, b) = (0, 1);
     let mut k = Kernel::new(&[], spaces, tables);

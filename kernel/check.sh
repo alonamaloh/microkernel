@@ -7,7 +7,7 @@ source ../tools/solver.sh
 verus=../tools/verus/verus
 mkdir -p target
 pids=()
-{ $verus --crate-type=lib src/lib.rs --no-cheating --num-threads 4 $solver "$@"; } &
+{ $verus --crate-type=lib src/lib.rs --no-cheating --num-threads 6 $solver "$@"; } &
 pids+=($!)
 { $verus tests/space_host.rs --no-verify --compile -O -o target/space_host >target/space_host.log 2>&1 \
     && target/space_host || { cat target/space_host.log; exit 1; }; } &

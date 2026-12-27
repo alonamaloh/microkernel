@@ -4,6 +4,8 @@
 
 use crate::context::*;
 use crate::ipc::*;
+#[allow(unused_imports)] // only proofs use it
+use crate::sizes::*;
 use vstd::atomic_ghost::*;
 use vstd::cell::pcell::{PCell, PointsTo};
 #[allow(unused_imports)] // only proofs use it
@@ -100,7 +102,7 @@ impl Lock {
     /// We still hold the lock then, so nobody can act on the new state before.
     pub fn enter<M: Machine>(
         &self, machine: &M, core: usize, ctx: &mut Context, event: Event) -> (r: Option<Next>)
-        requires self.wf(), core < CORES,
+        requires self.wf(), core < cores(),
         ensures r is Some && r.unwrap().space is Some ==> user_mode(final(ctx)@),
     {
         let Tracked(mut permission) = self.acquire();

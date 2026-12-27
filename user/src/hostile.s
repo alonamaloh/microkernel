@@ -270,9 +270,12 @@ check_floats:
 result_codes:
     syscall 99                  // no such call
     expect x0, 2
+1:  syscall 4                   // the console may still be starting, on another core,
     mov  x0, #0
     mov  x1, #0
-    syscall 2                   // the console is waiting
+    syscall 2                   // but at some time it is waiting
+    cmp  x0, #1
+    b.eq 1b
     expect x0, 0
     mov  x0, #3
     syscall 2                   // nobody is waiting here

@@ -4,6 +4,7 @@
 #   ./attack.sh        on the Mac's own cores (hvf)
 #   ./attack.sh tcg    emulated
 #   ./attack.sh hvf 20 run every test 20 times: concurrency bugs are rare
+#   CORES=8 ./attack.sh    with 8 cores, not 4
 # This tests the unverified parts, so it skips the proofs: use ./check.sh too.
 cd "$(dirname "$0")"
 ../user/build.sh || exit 1
@@ -30,9 +31,9 @@ run_once() {
             attack) grep -q 'test:' <<<"$output" || ok=yes ;;
             promise) grep -q 'test: passed' <<<"$output" && ok=yes ;;
         esac
-        # The 20000 calls involve two programs, so both cores should be busy.
-        if [ "$number" = 18 ] &&
-            ! grep -qE 'core 0 entered the kernel [0-9]{4,} times, core 1 [0-9]{4,} times' <<<"$output"
+        # The 20000 calls involve two programs, so at least two cores should be busy.
+        if [ "$number" = 18 ] && [ "${CORES:-4}" != 1 ] &&
+            ! grep -qE 'so many times:.* [0-9]{4,}.* [0-9]{4,}' <<<"$output"
         then ok=no; fi
     fi
     [ $ok = yes ] || { printf 'FAILED  %s %s: %s\n%s\n' "$kind" "$number" "$name" "$output"; return 1; }
@@ -63,11 +64,11 @@ promise 14 "registers survive system calls"
 promise 15 "registers survive interrupts"
 promise 16 "result codes are right"
 promise 17 "yield works"
-promise 18 "20000 calls get the right reply, using both cores"
+promise 18 "20000 calls get the right reply, using several cores"
 promise 19 "calls need both capabilities"
 promise 25 "passing a capability needs permission"
 promise 29 "mapping pages works, and needs permission"
-promise 30 "taking back a page works at once, on both cores"
+promise 30 "taking back a page works at once, on all cores"
 promise 31 "a page that was moved is gone"
 promise 32 "signals are remembered"
 promise 33 "controlling a thread needs permission"

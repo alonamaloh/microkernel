@@ -30,16 +30,15 @@ SECTIONS
     }
     . = ALIGN(4096);
     __data_end = .;
-    /* The gap below each stack stays unmapped, so overflowing a stack faults. */
+    /* The gap below each stack stays unmapped, so overflowing a stack faults.
+       cores.rs allocates the stacks that cores use after boot. */
     .stacks (NOLOAD) : AT(ADDR(.stacks) - HIGH) {
         . += 0x1000;
-        __stack0_bottom = .;    . += 0x40000;  __stack0_top = .;
+        __boot_stack_bottom = .;  . += 0x40000; __boot_stack_top = .;
         . += 0x1000;
-        __stack1_bottom = .;    . += 0x40000;  __stack1_top = .;
-        . += 0x1000;
-        __fault_stack_bottom = .; . += 0x4000; __fault_stack_top = .;
+        __fault_stack_bottom = .; . += 0x4000;  __fault_stack_top = .;
     }
-    /* After this, main.rs puts tables whose size depends on the machine. */
+    /* After this, main.rs puts stacks and tables. How many depends on the machine. */
     __kernel_end = .;
     /DISCARD/ : { *(.comment) *(.eh_frame*) }
 }

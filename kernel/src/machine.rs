@@ -1,6 +1,7 @@
 //! Unverified. Everything specific to Arm64 and QEMU's `virt` machine.
 //! Portable code must not depend on anything but the functions here.
 
+use crate::cores::{self, this_core, Core};
 use core::arch::{asm, global_asm};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +29,7 @@ impl fmt::Write for Console {
 }
 
 /// Print one line. Cores take turns, but do not wait forever: a core that
-/// failed while printing must not silence the other.
+/// failed while printing must not silence the others.
 pub fn print_line(line: fmt::Arguments) {
     use fmt::Write;
     static PRINTING: AtomicBool = AtomicBool::new(false);
@@ -71,12 +72,23 @@ pub fn sleep() -> ! {
     }
 }
 
-/// Start core 1 with the given page tables. Zero means success.
-pub fn start_second_core(tables: u64) -> i64 {
+/// Start another core. `core` is the physical address of its `Core`. Zero means success.
+pub fn start_core(hardware_id: u64, core: u64) -> i64 {
     extern "C" {
         fn _start_secondary();
     }
-    psci(0xC400_0003, 1, _start_secondary as *const () as u64 - HIGH, tables)
+    psci(0xC400_0003, hardware_id, _start_secondary as *const () as u64 - HIGH, core)
+}
+
+/// Each core has a register that says where its `Core` is, and thus its stack.
+pub fn set_core_register(core: &'static Core) {
+    unsafe { asm!("msr tpidr_el1, {}", in(reg) core) };
+}
+
+pub fn core_register() -> *const Core {
+    let core;
+    unsafe { asm!("mrs {}, tpidr_el1", out(reg) core) };
+    core
 }
 
 /// Physical addresses the linker script chose for each region.
@@ -85,7 +97,7 @@ pub struct Layout {
     pub text_end: u64,
     pub rodata_end: u64,
     pub data_end: u64,
-    pub stacks: [(u64, u64); 3],
+    pub stacks: [(u64, u64); 2],
     pub kernel_end: u64,
 }
 
@@ -105,8 +117,7 @@ pub fn layout() -> Layout {
         rodata_end: symbol!(__rodata_end),
         data_end: symbol!(__data_end),
         stacks: [
-            (symbol!(__stack0_bottom), symbol!(__stack0_top)),
-            (symbol!(__stack1_bottom), symbol!(__stack1_top)),
+            (symbol!(__boot_stack_bottom), symbol!(__boot_stack_top)),
             (symbol!(__fault_stack_bottom), symbol!(__fault_stack_top)),
         ],
         kernel_end: symbol!(__kernel_end),
@@ -186,10 +197,9 @@ pub fn flush_translations() {
     unsafe { asm!("dsb ish", "tlbi vmalle1", "dsb nsh", "isb") };
 }
 
-/// The interrupt controller (a GICv3), as physical address ranges: one part
-/// shared by all cores, then one part per core.
+/// The part of the interrupt controller (a GICv3) that all cores share, as a range of
+/// physical addresses. The device tree says where the parts for the single cores are.
 pub const GIC_SHARED: (u64, u64) = (0x0800_0000, 0x0801_0000);
-pub const GIC_PER_CORE: (u64, u64) = (0x080a_0000, 0x080e_0000);
 
 /// The interrupt number of each core's own ("virtual") timer.
 const TIMER: u64 = 27;
@@ -209,16 +219,41 @@ fn device_read(physical: u64) -> u32 {
     v
 }
 
+/// Look for this core's part of the interrupt controller. Each part says which core it
+/// belongs to.
+pub fn find_interrupts(ranges: impl Iterator<Item = (u64, u64)>) {
+    let me = hardware_id();
+    let me = (me >> 32 & 0xff) << 24 | me & 0xff_ffff;
+    for (start, end) in ranges {
+        let mut part = start;
+        while part < end {
+            let about: u64;
+            unsafe { asm!("ldr {}, [{}]", out(reg) about, in(reg) HIGH + part + 8) };
+            if about >> 32 == me {
+                this_core().interrupts.store(part, Ordering::Relaxed);
+                return;
+            }
+            if about & 1 << 4 != 0 {
+                break; // the last one in this range
+            }
+            part += if about & 1 << 1 != 0 { 0x4_0000 } else { 0x2_0000 };
+        }
+    }
+    panic!("the interrupt controller does not know core {me:#x}");
+}
+
 /// Set up the part of the interrupt controller that all cores share: route by
 /// core (bit 4), and enable normal interrupts (bit 1).
 pub fn set_up_shared_interrupts() {
     device_write(GIC_SHARED.0, 0x12);
-    // The serial port's interrupt: a normal one, middle priority, to core 0.
+    // The serial port's interrupt: a normal one, middle priority, to the core that
+    // runs this.
     let word = 4 * (SERIAL_PORT / 32);
     device_write(GIC_SHARED.0 + 0x80 + word, 1 << (SERIAL_PORT % 32));
     device_write(GIC_SHARED.0 + 0x400 + (SERIAL_PORT & !3), 0x8080_8080);
-    device_write(GIC_SHARED.0 + 0x6000 + 8 * SERIAL_PORT, 0);
-    device_write(GIC_SHARED.0 + 0x6004 + 8 * SERIAL_PORT, 0);
+    let me = hardware_id();
+    device_write(GIC_SHARED.0 + 0x6000 + 8 * SERIAL_PORT, me as u32 & 0xff_ffff);
+    device_write(GIC_SHARED.0 + 0x6004 + 8 * SERIAL_PORT, (me >> 32) as u32 & 0xff);
     allow_serial_interrupt();
 }
 
@@ -237,7 +272,7 @@ fn block_serial_interrupt() {
 /// stay off inside the kernel, and arrive only while user code runs.
 pub fn set_up_interrupts() {
     // Wake this core's part, then enable the two interrupts.
-    let mine = GIC_PER_CORE.0 + core_id() * 0x2_0000;
+    let mine = this_core().interrupts.load(Ordering::Relaxed);
     device_write(mine + 0x14, device_read(mine + 0x14) & !2);
     while device_read(mine + 0x14) & 4 != 0 {}
     let private = mine + 0x1_0000;
@@ -272,7 +307,12 @@ pub fn stop_timer() {
 
 /// Make another core enter the kernel, to look at who should run.
 pub fn interrupt_core(core: usize) {
-    let request = RESCHEDULE << 24 | 1 << core;
+    // The hardware's number has four parts of 8 bits. The lowest selects one of 16 bits,
+    // and a group of 16.
+    let id = cores::core(core).hardware_id;
+    let part = |i: u64| id >> i & 0xff;
+    let request = part(32) << 48 | (part(0) / 16) << 44 | part(16) << 32 | RESCHEDULE << 24
+        | part(8) << 16 | 1 << (part(0) % 16);
     unsafe { asm!("dsb ish", "msr icc_sgi1r_el1, {}", "isb", in(reg) request) };
 }
 
@@ -348,10 +388,11 @@ pub fn ask_mmu(va: u64, access: Access) -> Option<(u64, bool)> {
     Some((par & 0x0000_ffff_ffff_f000 | va & 0xfff, device))
 }
 
-pub fn core_id() -> u64 {
+/// The number by which the hardware knows this core.
+pub fn hardware_id() -> u64 {
     let id: u64;
     unsafe { asm!("mrs {}, mpidr_el1", out(reg) id) };
-    id & 0xff
+    id & 0xff_00ff_ffff
 }
 
 pub fn exception_level() -> u64 {

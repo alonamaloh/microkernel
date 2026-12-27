@@ -17,14 +17,26 @@ unsafe impl<const N: usize> Sync for Tables<N> {}
 /// How many tables a program that is there from the start can use. This limits
 /// how much it can map at a time, unless large pages fit.
 const FOR_PROGRAM: usize = 64;
-static KERNEL: Tables<64> = Tables(UnsafeCell::new([[0; 512]; 64]));
 static TEST: Tables<16> = Tables(UnsafeCell::new([[0; 512]; 16]));
 static PROGRAMS: [Tables<FOR_PROGRAM>; crate::PROGRAMS] =
     [const { Tables(UnsafeCell::new([[0; 512]; FOR_PROGRAM])) }; crate::PROGRAMS];
 
+#[derive(Clone, Copy)]
+#[repr(C, align(4096))]
+pub struct Table(pub [u64; 512]);
+
+/// How many page tables the kernel needs for itself: the memory of the cores is mapped
+/// page by page.
+pub fn tables_for_kernel(cores: usize) -> usize {
+    64 + cores / 4
+}
+
 /// Call this only once for each.
 fn new_space<const N: usize>(tables: &'static Tables<N>) -> Space {
-    let pages = unsafe { &mut *tables.0.get() };
+    new_space_in(unsafe { &mut *tables.0.get() })
+}
+
+fn new_space_in(pages: &'static mut [[u64; 512]]) -> Space {
     let base = pages.as_ptr() as u64 - machine::HIGH;
     assert!(base % 4096 == 0);
     Space::new(pages, base)
@@ -66,8 +78,12 @@ fn map(s: &mut Space, start: u64, end: u64, frame: u64, perms: Perms) {
 
 /// Each region gets only the permissions it needs. The tables for the high half
 /// ignore the leading ones of an address, so this maps HIGH + p to p.
-pub fn kernel_space(end_of_ram: u64) -> Space {
-    let mut s = new_space(&KERNEL);
+///
+/// The cores have their memory right behind the kernel, up to `after_cores`. `interrupts` says where the interrupt controller has its parts for each core.
+pub fn kernel_space(tables: &'static mut [Table], cores: usize, after_cores: u64,
+    end_of_ram: u64, interrupts: impl Iterator<Item = (u64, u64)>) -> Space {
+    let tables = unsafe { core::slice::from_raw_parts_mut(tables.as_mut_ptr().cast(), tables.len()) };
+    let mut s = new_space_in(tables);
     let l = machine::layout();
     let uart = (machine::UART, machine::UART + 4096);
     let log = crate::log::physical_address();
@@ -76,17 +92,20 @@ pub fn kernel_space(end_of_ram: u64) -> Space {
         (l.text_end, l.rodata_end, CONSTANTS),
         (l.rodata_end, l.data_end, DATA),
         (uart.0, uart.1, DEVICE),
+        (crate::device_tree::RAM, crate::device_tree::END, CONSTANTS),
         (machine::GIC_SHARED.0, machine::GIC_SHARED.1, DEVICE),
-        (machine::GIC_PER_CORE.0, machine::GIC_PER_CORE.1, DEVICE),
         // The kernel's messages, which the console server can read.
         (log, log + 4096, DATA),
         // The kernel's tables, and free memory: programs can provide it for page tables.
-        (l.kernel_end, end_of_ram, DATA),
+        (after_cores, end_of_ram, DATA),
     ];
     for (start, end, perms) in regions {
         map(&mut s, start, end, start, perms);
     }
-    for (bottom, top) in l.stacks {
+    for (start, end) in interrupts {
+        map(&mut s, start, end, start, DEVICE);
+    }
+    for (bottom, top) in l.stacks.into_iter().chain((0..cores).map(crate::cores::mapped)) {
         map(&mut s, bottom, top, bottom, DATA);
     }
     s

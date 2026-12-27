@@ -3,6 +3,7 @@
 #![no_std]
 #![no_main]
 
+mod cores;
 mod device_tree;
 mod image;
 mod log;
@@ -11,26 +12,23 @@ mod mmu;
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use cores::this_core;
 use kernel::context::Context;
-use kernel::ipc::{Cap, Caps, Endpoint, Event, Kernel, Kind, Object, Tables, Thread, BOOT_SLOTS, CORES};
+use kernel::ipc::{Cap, Caps, Endpoint, Event, Kernel, Kind, Object, Tables, Thread, BOOT_SLOTS};
 use kernel::captable::Segment;
 use kernel::lock::Lock;
 use kernel::space::Space;
 
 const _: &[u8] = include_bytes!("../kernel.ld"); // rebuild when it changes
 
-static CORE_1_IS_UP: AtomicBool = AtomicBool::new(false);
+/// How many cores take part.
+static CORES: AtomicUsize = AtomicUsize::new(0);
 
-/// How often each core entered the kernel.
-static ENTRIES: [AtomicU64; CORES] = [const { AtomicU64::new(0) }; CORES];
-
-/// The address space that each core is running, and the console server's.
-static RUNNING: [AtomicUsize; CORES] = [const { AtomicUsize::new(0) }; CORES];
 const CONSOLE_SPACE: usize = 0; // it is the first program
 
-fn is_running_console(core: u64) -> bool {
-    RUNNING[core as usize].load(Ordering::Relaxed) == CONSOLE_SPACE
+fn is_running_console() -> bool {
+    this_core().running.load(Ordering::Relaxed) == CONSOLE_SPACE
 }
 
 /// The kernel's state, behind its lock.
@@ -287,8 +285,10 @@ fn programs(free: Free, threads: usize, total_slots: usize) -> [Program; PROGRAM
         Program { // creates and destroys other programs, with its own pages
             #[cfg(not(feature = "bench"))]
             image: image!("parent"),
-            #[cfg(feature = "bench")]
+            #[cfg(all(feature = "bench", not(feature = "scale")))]
             image: image!("bench"),
+            #[cfg(feature = "scale")]
+            image: image!("scale"),
             serial_port: false,
             caps: slots([
                 send(TO_CONSOLE, 4),
@@ -357,11 +357,20 @@ extern "C" fn kmain() -> ! {
     #[cfg(feature = "hostile")]
     let test = unsafe { ((machine::HIGH + 0x4900_0000) as *const u64).read_volatile() };
     let end_of_ram = device_tree::end_of_ram();
-    // The tables come right behind the kernel, and are protected like the kernel itself.
-    let mut free = Free { start: machine::layout().kernel_end, end: end_of_ram };
+    let mut cores = 0;
+    device_tree::for_each_core(|_| cores += 1);
+    // The stacks and tables come right behind the kernel, and are protected like it.
+    let start = machine::layout().kernel_end;
+    cores::set_memory(start);
+    let mut free = Free { start: start + cores::memory_for(cores), end: end_of_ram };
+    let interrupts = || (0..).map_while(device_tree::interrupts_per_core);
+    let kernel_space = mmu::kernel_space(
+        free.table(mmu::tables_for_kernel(cores), |_| mmu::Table([0; 512])),
+        cores, start + cores::memory_for(cores), end_of_ram, interrupts());
+    cores::set_up_first(kernel_space.base);
     let threads = number_of_threads(end_of_ram - device_tree::RAM);
     let total_slots = threads * SLOTS_PER_THREAD;
-    let tables = Tables {
+    let mut tables = Tables {
         threads: free.table(threads, Kernel::unused),
         endpoints: free.table(threads, |_| Kernel::quiet()),
         cells: free.table(total_slots, |_| None),
@@ -370,19 +379,21 @@ extern "C" fn kmain() -> ! {
         prev: free.table(total_slots, |_| 0),
         segments: free.table(threads, |_| Segment { first: 0, count: 0 }),
         closing: free.table(threads + (end_of_ram / 4096) as usize, |_| false),
+        current: free.table(cores, |_| None),
     };
     let list = free.table(threads, |_| None);
     free.start = free.start.next_multiple_of(2 << 20); // so that large pages fit
     let programs = programs(free, threads, total_slots);
-    let kernel_space = mmu::kernel_space(end_of_ram);
     let memory = |p: &Program| mmu::Memory { image: p.image, serial_port: p.serial_port };
     let spaces = mmu::user_spaces(&programs.each_ref().map(memory), list, free.start);
     unsafe { machine::use_kernel_tables(kernel_space.base) };
     println!("kernel: core 0 running at EL{}, on verified page tables, with {} MB of memory",
         machine::exception_level(), (end_of_ram - device_tree::RAM) >> 20);
+    let cores = start_other_cores(kernel_space.base);
+    CORES.store(cores, Ordering::Relaxed);
+    tables.current = &mut core::mem::take(&mut tables.current)[..cores];
     println!("kernel: room for {threads} threads, as many endpoints, and {total_slots} capabilities");
     mmu::compare_with_hardware(&kernel_space, &spaces);
-    machine::set_up_shared_interrupts();
 
     let mut k = Kernel::new(DEVICES, spaces, tables);
     let mut next_slot = 0;
@@ -412,6 +423,7 @@ extern "C" fn kmain() -> ! {
             ctx.x[4] = count as u64;
         }
         ctx.x[5] = p.slots as u64;
+        ctx.x[6] = cores as u64;
         let ok = k.give_slots(t, Segment { first: next_slot, count: p.slots });
         assert!(ok, "program {t} cannot have its slots");
         next_slot += p.slots;
@@ -419,26 +431,35 @@ extern "C" fn kmain() -> ! {
         assert!(ok, "program {t} has a page that somebody else has too");
     }
     unsafe { (*KERNEL.0.get()).write(Lock::new(k)) };
-    println!("kernel: starting user programs on {CORES} cores");
-    start_core_1(kernel_space.base);
+    println!("kernel: starting user programs on {cores} core{}", if cores == 1 { "" } else { "s" });
+    machine::find_interrupts(interrupts());
+    machine::set_up_shared_interrupts();
     machine::set_up_interrupts();
+    cores::let_all_go();
     machine::run_threads()
 }
 
-fn start_core_1(tables: u64) {
-    let r = machine::start_second_core(tables);
-    if r != 0 {
-        panic!("could not start core 1 (error {r})");
-    }
-    while !CORE_1_IS_UP.load(Ordering::Acquire) {
-        core::hint::spin_loop();
-    }
+/// Start every core but this one. They wait until the kernel is ready. Returns how many
+/// there are now.
+fn start_other_cores(kernel_tables: u64) -> usize {
+    let mut cores = 1;
+    device_tree::for_each_core(|id| {
+        if id != machine::hardware_id() {
+            if cores::start(cores, id, kernel_tables) {
+                cores += 1;
+            } else {
+                println!("kernel: cannot start the core with number {id:#x}");
+            }
+        }
+    });
+    cores
 }
 
 #[no_mangle]
 extern "C" fn secondary_main() -> ! {
+    machine::find_interrupts((0..).map_while(device_tree::interrupts_per_core));
     machine::set_up_interrupts();
-    CORE_1_IS_UP.store(true, Ordering::Release);
+    cores::wait_until_all_ready();
     machine::run_threads()
 }
 
@@ -459,10 +480,10 @@ extern "C" fn handle_trap(ctx: &mut Context, cause: u64, address: u64) {
         enter(ctx, Event::SystemCall);
         return;
     }
-    let core = machine::core_id();
+    let core = this_core().index;
     let pc = ctx.pc;
     // If the console server is what failed, then it cannot print this.
-    let print = if is_running_console(core) { machine::print_line } else { log::write_line };
+    let print = if is_running_console() { machine::print_line } else { log::write_line };
     if matches!(cause >> 26, 0x20 | 0x24) {
         print(format_args!("kernel: core {core} stops its thread for an illegal access to \
                             {address:#x} (at {pc:#x}, cause {cause:#x})"));
@@ -491,18 +512,18 @@ fn which_event() -> Event {
 /// this core has a thread to run, with its registers in `ctx`.
 fn enter(ctx: &mut Context, mut event: Event) {
     let lock = unsafe { (*KERNEL.0.get()).assume_init_ref() };
-    let core = machine::core_id() as usize;
-    assert!(core < CORES);
+    let this = this_core();
+    let core = this.index;
     let mut changed = false;
     loop {
-        ENTRIES[core].fetch_add(1, Ordering::Relaxed);
+        this.entries.fetch_add(1, Ordering::Relaxed);
         // From here on, this core does not look at any program's page tables. So
         // they can be given back while it is still busy with something else.
         machine::set_low_tables(None);
         let next = lock
             .enter(&machine::Hardware, core, ctx, event)
             .expect("event without a thread");
-        if let Some(other) = next.interrupt {
+        for other in [next.interrupt, next.halt].into_iter().flatten() {
             machine::interrupt_core(other);
         }
         if next.rearm == Some(KEYBOARD) {
@@ -510,7 +531,7 @@ fn enter(ctx: &mut Context, mut event: Event) {
         }
         changed |= next.changed;
         if let Some(space) = next.space {
-            RUNNING[core].store(space, Ordering::Relaxed);
+            this.running.store(space, Ordering::Relaxed);
         }
         if log::has_news() {
             // Tell the console server, as if a device had interrupted. If this
@@ -534,15 +555,25 @@ fn enter(ctx: &mut Context, mut event: Event) {
     }
 }
 
+struct Entries;
+
+impl core::fmt::Display for Entries {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        for i in 0..CORES.load(Ordering::Relaxed) {
+            write!(f, " {}", cores::core(i).entries.load(Ordering::Relaxed))?;
+        }
+        Ok(())
+    }
+}
+
 /// No thread can run, on any core, and no device can change that.
 fn finish() -> ! {
     static FINISHING: AtomicBool = AtomicBool::new(false);
     if FINISHING.swap(true, Ordering::Relaxed) {
-        machine::sleep(); // the other core is already doing this
+        machine::sleep(); // another core is already doing this
     }
-    let [a, b] = [0, 1].map(|core: usize| ENTRIES[core].load(Ordering::Relaxed));
-    println!("kernel: no thread can run; powering off (core 0 entered the kernel {a} times, \
-              core 1 {b} times)");
+    println!("kernel: no thread can run; powering off (each core entered the kernel so many \
+              times:{})", Entries);
     machine::power_off()
 }
 

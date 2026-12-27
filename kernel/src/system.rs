@@ -71,7 +71,7 @@ pub open spec fn is_current(
 
 /// Can the MMU of some core find this translation in what it has loaded?
 pub open spec fn is_loaded(s: System, c: Cached) -> bool {
-    exists|core: int| 0 <= core < CORES && (#[trigger] s.roots[core]) is Some
+    exists|core: int| 0 <= core < cores() && (#[trigger] s.roots[core]) is Some
         && s.kernel.current[core] is Some
         && c.space == s.kernel.spaces[s.kernel.current[core].unwrap() as int]
         && walk(s.mem, s.roots[core].unwrap(), c.va)
@@ -123,14 +123,14 @@ pub open spec fn next(s: System, s2: System, step: Step) -> bool {
     &&& match step {
         Step::User { core } => {
             let t = s.kernel.current[core].unwrap() as int;
-            &&& 0 <= core < CORES && s.kernel.current[core] is Some
+            &&& 0 <= core < cores() && s.kernel.current[core] is Some
             &&& s2.kernel == s.kernel
-            &&& s2.cpu.len() == CORES && user_mode(s2.cpu[core])
-            &&& forall|c: int| 0 <= c < CORES && c != core ==> #[trigger] s2.cpu[c] == s.cpu[c]
+            &&& s2.cpu.len() == cores() && user_mode(s2.cpu[core])
+            &&& forall|c: int| 0 <= c < cores() && c != core ==> #[trigger] s2.cpu[c] == s.cpu[c]
             &&& forall|pa: int| #[trigger] (s2.mem)(pa) != (s.mem)(pa) ==> can_write(s, t, pa)
         }
         Step::Kernel { core, event, luck } => {
-            &&& 0 <= core < CORES
+            &&& 0 <= core < cores()
             &&& event matches Event::Interrupt { endpoint } ==> endpoint < endpoints()
             &&& s2.kernel == handle_spec(s.kernel, core, s.cpu[core], event, luck)
             &&& s2.cpu == match s2.kernel.current[core] {
@@ -192,16 +192,16 @@ pub open spec fn inv(s: System) -> bool {
             is_current(s.mem, s.tables, c)
     // What a core has loaded are the page tables of the thread that it runs.
     &&& roots_ok(s)
-    &&& s.cpu.len() == CORES
-    &&& forall|c: int| 0 <= c < CORES && s.kernel.current[c] is Some ==>
+    &&& s.cpu.len() == cores()
+    &&& forall|c: int| 0 <= c < cores() && s.kernel.current[c] is Some ==>
             user_mode(#[trigger] s.cpu[c])
     &&& forall|pa: int| #[trigger] (s.devices)(pa) ==>
             !in_kernel(s, pa) && !is_owned(s.kernel, page_of(pa))
 }
 
 pub open spec fn roots_ok(s: System) -> bool {
-    &&& s.roots.len() == CORES
-    &&& forall|c: int| 0 <= c < CORES && (#[trigger] s.roots[c]) is Some ==> {
+    &&& s.roots.len() == cores()
+    &&& forall|c: int| 0 <= c < cores() && (#[trigger] s.roots[c]) is Some ==> {
             &&& s.kernel.current[c] is Some
             &&& s.kernel.homes[s.kernel.current[c].unwrap() as int] matches Some(h)
                     && s.roots[c] == Some(h.frame as int)
@@ -582,7 +582,7 @@ proof fn lemma_step_images(s: System, s2: System, step: Step)
 /// Nobody owns a page that nobody owned before.
 proof fn lemma_no_new_owner(s: Abs, core: int, frame: u64, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         is_owned(syscall_spec(s, core, luck), frame),
     ensures is_owned(s, frame),
 {
@@ -609,7 +609,7 @@ proof fn lemma_no_new_owner(s: Abs, core: int, frame: u64, luck: Luck)
 /// A system call never makes capabilities for other pages than before.
 proof fn lemma_no_new_pages(s: Abs, core: int, frame: u64, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         some_cap_for(syscall_spec(s, core, luck), frame),
     ensures some_cap_for(s, frame),
 {
@@ -643,7 +643,7 @@ spec fn is_about_pages(r: Request) -> bool {
 
 proof fn lemma_others_map_nothing(s: Abs, core: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         !is_about_pages(request(s.regs[s.current[core].unwrap() as int])), !is_quiet(request(s.regs[s.current[core].unwrap() as int])),
     ensures syscall_spec(s, core, luck).maps == s.maps,
 {
@@ -651,14 +651,14 @@ proof fn lemma_others_map_nothing(s: Abs, core: int, luck: Luck)
 
 proof fn lemma_quiet_map_nothing(s: Abs, core: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         !is_about_pages(request(s.regs[s.current[core].unwrap() as int])), is_quiet(request(s.regs[s.current[core].unwrap() as int])),
     ensures syscall_spec(s, core, luck).maps == s.maps,
 {
 }
 
 proof fn lemma_new_pages_in_window(s: Abs, core: int, r: int, n: int, luck: Luck)
-    requires s.inv(), 0 <= core < CORES, s.current[core] is Some,
+    requires s.inv(), 0 <= core < cores(), s.current[core] is Some,
     ensures ({
         let after = syscall_spec(s, core, luck).maps[r];
         after.contains_key(n) ==> s.maps[r].contains_key(n) && after[n] == s.maps[r][n]
@@ -1085,7 +1085,7 @@ proof fn lemma_step_policy_memory(s: System, s2: System, step: Step, policy: Pol
 
 proof fn lemma_pages_keep_fixed(k: Abs, core: int, luck: Luck)
     requires
-        k.inv(), 0 <= core < CORES, k.current[core] is Some,
+        k.inv(), 0 <= core < cores(), k.current[core] is Some,
         match request(k.regs[k.current[core].unwrap() as int]) {
             Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. }
             | Request::Furnish { .. } | Request::Strip { .. } => true,
@@ -1094,14 +1094,14 @@ proof fn lemma_pages_keep_fixed(k: Abs, core: int, luck: Luck)
     ensures
         syscall_spec(k, core, luck).fixed == k.fixed,
         syscall_spec(k, core, luck).spaces == k.spaces,
-        forall|c: int| 0 <= c < CORES && c != core ==>
+        forall|c: int| 0 <= c < cores() && c != core ==>
             #[trigger] syscall_spec(k, core, luck).current[c] == k.current[c],
 {
 }
 
 proof fn lemma_quiet_keeps_fixed(k: Abs, core: int, luck: Luck)
     requires
-        k.inv(), 0 <= core < CORES, k.current[core] is Some,
+        k.inv(), 0 <= core < cores(), k.current[core] is Some,
         is_quiet(request(k.regs[k.current[core].unwrap() as int])),
         match request(k.regs[k.current[core].unwrap() as int]) {
             Request::Map { .. } | Request::Unmap { .. } | Request::Drop { .. }
@@ -1111,18 +1111,18 @@ proof fn lemma_quiet_keeps_fixed(k: Abs, core: int, luck: Luck)
     ensures
         syscall_spec(k, core, luck).fixed == k.fixed,
         syscall_spec(k, core, luck).spaces == k.spaces,
-        forall|c: int| 0 <= c < CORES && c != core ==>
+        forall|c: int| 0 <= c < cores() && c != core ==>
             #[trigger] syscall_spec(k, core, luck).current[c] == k.current[c],
 {
 }
 
 /// System calls leave other cores alone, and address spaces where they are.
 proof fn lemma_calls_keep_fixed(k: Abs, core: int, luck: Luck)
-    requires k.inv(), 0 <= core < CORES, k.current[core] is Some,
+    requires k.inv(), 0 <= core < cores(), k.current[core] is Some,
     ensures
         syscall_spec(k, core, luck).fixed == k.fixed,
         syscall_spec(k, core, luck).spaces == k.spaces,
-        forall|c: int| 0 <= c < CORES && c != core ==>
+        forall|c: int| 0 <= c < cores() && c != core ==>
             #[trigger] syscall_spec(k, core, luck).current[c] == k.current[c],
 {
     let a = k.current[core].unwrap() as int;
@@ -1142,7 +1142,7 @@ proof fn lemma_calls_keep_fixed(k: Abs, core: int, luck: Luck)
 /// No event but a system call changes anyone's capabilities or memory.
 proof fn lemma_only_calls_give(k: Abs, core: int, regs: Regs, event: Event, luck: Luck)
     requires
-        k.inv(), 0 <= core < CORES, event_ok(k, core, regs, event),
+        k.inv(), 0 <= core < cores(), event_ok(k, core, regs, event),
         !is_call(k, core, event),
     ensures
         handle_spec(k, core, regs, event, luck).caps =~= k.caps,
@@ -1245,7 +1245,7 @@ proof fn lemma_loaded_is_current(s: System, c: Cached)
     requires inv(s), is_loaded(s, c),
     ensures is_current(s.mem, s.tables, c),
 {
-    let core = choose|core: int| 0 <= core < CORES && (#[trigger] s.roots[core]) is Some
+    let core = choose|core: int| 0 <= core < cores() && (#[trigger] s.roots[core]) is Some
         && s.kernel.current[core] is Some
         && c.space == s.kernel.spaces[s.kernel.current[core].unwrap() as int]
         && walk(s.mem, s.roots[core].unwrap(), c.va)
@@ -1261,7 +1261,7 @@ proof fn lemma_step_roots(s: System, s2: System, step: Step)
     ensures roots_ok(s2),
 {
     if let Step::Kernel { core, event, luck } = step {
-        assert forall|c: int| 0 <= c < CORES && (#[trigger] s2.roots[c]) is Some implies {
+        assert forall|c: int| 0 <= c < cores() && (#[trigger] s2.roots[c]) is Some implies {
             &&& s2.kernel.current[c] is Some
             &&& s2.kernel.homes[s2.kernel.current[c].unwrap() as int] matches Some(h)
                     && s2.roots[c] == Some(h.frame as int)
@@ -1290,7 +1290,7 @@ proof fn lemma_step_inv(s: System, s2: System, step: Step)
                 if (s2.mem)(pa) != (s.mem)(pa) { lemma_user_cannot_access(s, t, pa); }
             }
             lemma_tables_stay(s, s2);
-            assert forall|c: int| 0 <= c < CORES && s2.kernel.current[c] is Some implies
+            assert forall|c: int| 0 <= c < cores() && s2.kernel.current[c] is Some implies
                 user_mode(#[trigger] s2.cpu[c]) by {
                 if c != core { assert(s2.cpu[c] == s.cpu[c]); }
             }
@@ -1298,7 +1298,7 @@ proof fn lemma_step_inv(s: System, s2: System, step: Step)
         Step::Kernel { core, event, luck } => {
             lemma_kernel_step(s, core, event, luck);
             lemma_maps_keep_spaces(s, s2, core, event, luck);
-            assert forall|c: int| 0 <= c < CORES && s2.kernel.current[c] is Some implies
+            assert forall|c: int| 0 <= c < cores() && s2.kernel.current[c] is Some implies
                 user_mode(#[trigger] s2.cpu[c]) by {
                 if c == core {
                     assert(user_mode(s2.kernel.regs[s2.kernel.current[c].unwrap() as int]));
@@ -1317,7 +1317,7 @@ proof fn lemma_step_inv(s: System, s2: System, step: Step)
     }
     assert(s2.kernel.inv());
     assert(tables_match(s2.kernel, s2.tables) && in_memory(s2.tables, s2.mem));
-    assert(s2.cpu.len() == CORES);
+    assert(s2.cpu.len() == cores());
     assert forall|pa: int| #[trigger] (s2.devices)(pa) implies
         !in_kernel(s2, pa) && !is_owned(s2.kernel, page_of(pa)) by {
         assert((s.devices)(pa));
@@ -1327,12 +1327,12 @@ proof fn lemma_step_inv(s: System, s2: System, step: Step)
 /// A kernel entry keeps the invariant, and leaves other cores' threads alone.
 proof fn lemma_kernel_step(s: System, core: int, event: Event, luck: Luck)
     requires
-        inv(s), 0 <= core < CORES,
+        inv(s), 0 <= core < cores(),
         event matches Event::Interrupt { endpoint } ==> endpoint < endpoints(),
     ensures ({
         let k2 = handle_spec(s.kernel, core, s.cpu[core], event, luck);
         &&& k2.inv()
-        &&& forall|c: int| 0 <= c < CORES && c != core ==>
+        &&& forall|c: int| 0 <= c < cores() && c != core ==>
                 #[trigger] k2.current[c] == s.kernel.current[c]
     }),
 {
@@ -1407,7 +1407,7 @@ proof fn lemma_step_integrity(s: System, s2: System, step: Step, v: int)
 /// this system call.
 proof fn lemma_not_taken_back(s: System, ran: Abs, core: int, v: int, luck: Luck)
     requires
-        ran.inv(), 0 <= core < CORES, s.kernel.current[core] is Some, 0 <= v < threads(),
+        ran.inv(), 0 <= core < cores(), s.kernel.current[core] is Some, 0 <= v < threads(),
         ran == user_ran(s.kernel, core, ran.regs[s.kernel.current[core].unwrap() as int]),
         s.kernel.current[core] != Some(v as usize),
         !can_take_back(s, s.kernel.current[core].unwrap() as int, v),
@@ -1467,7 +1467,7 @@ proof fn lemma_step_keeps_space(s: System, s2: System, step: Step, v: int)
 /// thread that it controls.
 proof fn lemma_other_spaces(s: Abs, core: int, r: int, luck: Luck)
     requires
-        s.inv(), 0 <= core < CORES, s.current[core] is Some,
+        s.inv(), 0 <= core < cores(), s.current[core] is Some,
         !(request(s.regs[s.current[core].unwrap() as int]) is Revoke),
         r != s.spaces[s.current[core].unwrap() as int],
         forall|t: usize| t < threads()
@@ -1487,7 +1487,7 @@ proof fn lemma_other_spaces(s: Abs, core: int, r: int, luck: Luck)
 /// The kernel's part: neither handling the event nor scheduling disturbs `v`.
 proof fn lemma_kernel_integrity(s: System, core: int, event: Event, v: int, luck: Luck)
     requires
-        inv(s), 0 <= core < CORES, 0 <= v < threads(),
+        inv(s), 0 <= core < cores(), 0 <= v < threads(),
         s.kernel.current[core] != Some(v as usize),
         s.kernel.current[core] is Some ==>
             !can_communicate(s, s.kernel.current[core].unwrap() as int, v)
@@ -1633,10 +1633,10 @@ proof fn lemma_example(k: Abs, tables: Seq<Option<Space>>)
     let first = tables[0].unwrap();
     let s = System {
         kernel: k,
-        cpu: Seq::new(CORES as nat, |c: int| k.regs[0]),
+        cpu: Seq::new(cores() as nat, |c: int| k.regs[0]),
         mem: first.mem(),
         tables,
-        roots: Seq::new(CORES as nat, |c: int| None),
+        roots: Seq::new(cores() as nat, |c: int| None),
         cached: |c: Cached| false,
         devices: |pa: int| false,
     };

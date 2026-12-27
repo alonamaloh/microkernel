@@ -134,7 +134,7 @@ extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoin
     memory = thread.clean_up(loaded).unwrap();
     println!("a child crashed, and I noticed");
 
-    // By now the other core is running the child, most of the time. It has to
+    // By now another core is running the child, most of the time. It has to
     // stop much sooner than at the end of its time slice.
     let (mut running, mut slow) = (0, 0);
     for _ in 0..100 {
@@ -155,8 +155,9 @@ extern "C" fn main(free_pages: usize, first_page: usize, threads: usize, endpoin
         slow += (asked > 5_000) as u32;
         memory = thread.clean_up(loaded).unwrap();
     }
-    assert!(running >= 10 && slow <= 10, "running: {running}, slow: {slow}");
-    println!("stopped 100 programs that would have run forever");
+    assert!(slow <= 10, "running: {running}, slow: {slow}");
+    println!("stopped 100 programs that would have run forever{}",
+        if running >= 10 { "" } else { ", but they were not running: is there only one core?" });
 
     let loaded = start(thread, SIEVE, memory, 0);
     let (primes, used) = (answer(), loaded.pages() / 256);

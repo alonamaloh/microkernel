@@ -17,9 +17,8 @@ _start:                         // core 0 starts here, with the MMU off
     msr  vbar_el1, x0           // report exceptions instead of vanishing
     mov  x1, #(3 << 20)         // allow floating point, for user code. The
     msr  cpacr_el1, x1          // kernel only saves and restores its registers
-    ldr  x0, =__stack0_top
+    ldr  x0, =__boot_stack_top  // later, core 0 gets a stack like the others
     mov  sp, x0
-    msr  tpidr_el1, x0          // remember where its kernel stack starts
     ldr  x0, =__bss_start       // Rust expects zeroed statics
     ldr  x1, =__bss_end
 2:  cmp  x0, x1
@@ -31,8 +30,8 @@ _start:                         // core 0 starts here, with the MMU off
     b    4b
 
 .global _start_secondary
-_start_secondary:               // core 1 starts here, when core 0 asks
-    mov  x19, x0                // the kernel tables' address, from core 0
+_start_secondary:               // the others start here, when core 0 asks
+    mov  x19, x0                // the physical address of its Core: see cores.rs
     adrp x0, boot_root
     bl   enable_mmu
     ldr  x1, =1f
@@ -41,11 +40,11 @@ _start_secondary:               // core 1 starts here, when core 0 asks
     msr  vbar_el1, x0
     mov  x1, #(3 << 20)
     msr  cpacr_el1, x1
-    mov  x0, x19
+    orr  x19, x19, #0xffff000000000000
+    ldr  x0, [x19]              // the first field: the kernel tables' address
     bl   use_kernel_tables
-    ldr  x0, =__stack1_top
-    mov  sp, x0
-    msr  tpidr_el1, x0
+    mov  sp, x19                // its stack ends where its Core begins, and
+    msr  tpidr_el1, x19         // this register always says where that is
     bl   secondary_main
 4:  wfe
     b    4b
