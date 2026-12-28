@@ -15,7 +15,7 @@ mod programs;
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use cores::this_core;
 use kernel::context::Context;
 use kernel::captable::Segment;
@@ -124,6 +124,7 @@ extern "C" fn kmain() -> ! {
         guests: free.table(threads, |_| 0),
     };
     let spaces = free.table(threads, |_| None);
+    LEFT.store(free.table(threads, |_| AtomicU64::new(0)).as_mut_ptr(), Ordering::Relaxed);
     let for_iommu = &free.table(1, |_| iommu::Tables::empty())[0];
     free.start = free.start.next_multiple_of(2 << 20); // so that large pages fit
     let list = programs::all(Supplies {
@@ -328,6 +329,9 @@ fn enter(ctx: &mut Context, mut event: Event) {
     // If the last turn is over, then a new one begins when we are done: we may have to wait for the lock, and
     // that must not take anything from it.
     let mut changed = matches!(event, Event::TimeUp);
+    // What this thread has left of its slice. When it goes on at once after a message, it gets no more than that: only
+    // in the queue one gets a new one. (`theorem_overtaking_costs` is about how often this can happen.)
+    let (mut was, left) = (this.thread.load(Ordering::Relaxed), if changed { 0 } else { machine::time_left() });
     let mut news = None;
     loop {
         let told = log::lines_told();
@@ -379,11 +383,26 @@ fn enter(ctx: &mut Context, mut event: Event) {
                 machine::use_space(core, space, root);
             }
             if changed {
-                machine::start_time_slice(); // whoever is next gets a full one
+                let table = LEFT.load(Ordering::Relaxed);
+                // Safe because the table has a place for each thread, and stays for ever.
+                let of = |t: usize| unsafe { &*table.add(t) };
+                if was != usize::MAX {
+                    of(was).store(left, Ordering::Relaxed);
+                }
+                if let Some(t) = next.thread {
+                    this.thread.store(t, Ordering::Relaxed);
+                    machine::start_time_slice(of(t).load(Ordering::Relaxed));
+                }
             }
             return;
         }
         machine::stop_time_slice();
+        if was != usize::MAX {
+            unsafe { &*LEFT.load(Ordering::Relaxed).add(was) }.store(left, Ordering::Relaxed);
+        }
+        // From here on, it may run on another core.
+        was = usize::MAX;
+        this.thread.store(usize::MAX, Ordering::Relaxed);
         // A thread can also wait for an alarm. And the console server may have something to print that
         // another core is about to tell it.
         if next.finished && !is_alarm_set() && log::lines() == told {
@@ -394,6 +413,9 @@ fn enter(ctx: &mut Context, mut event: Event) {
         changed = true;
     }
 }
+
+/// For each thread: how much it had left of its time slice when it stopped running, or 0 if it gets a new one.
+static LEFT: AtomicPtr<AtomicU64> = AtomicPtr::new(core::ptr::null_mut());
 
 fn is_alarm_set() -> bool {
     (0..CORES.load(Ordering::Relaxed))

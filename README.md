@@ -57,7 +57,7 @@ begin with `fat:`, as in `copy fat:readme.txt mine.txt`.
 | `sides.rs` | If two groups of threads share nothing, neither learns anything about the other, ever |
 | `ids.rs` | What the MMUs of the cores may remember, and when they have to forget it |
 | `streams.rs` | Which device may use which page tables: what the IOMMU is told, and when |
-| `turns.rs` | Nobody can get in front of a thread that waits for a core |
+| `turns.rs` | Getting in front of a thread that waits for a core is limited, so everybody gets a turn |
 | `lock.rs` | The kernel lock, for which cores queue, and the one way into the kernel |
 | `captable.rs` | The slots for capabilities of all threads |
 | `context.rs` | Saved registers and system-call decoding |

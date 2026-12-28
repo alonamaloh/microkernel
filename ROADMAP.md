@@ -10,7 +10,6 @@ Sizes of work: S is hours, M is days, L is weeks or more.
 - [ ] One program can take all of the disk that programs can have: 15 of 16 parts. The rest is for the user. A limit for each program is missing. (S)
 - [ ] When a server ends because of a mistake, nobody starts it again, and whoever asks it waits for ever. (M: disk, files, gate, names, clock, console)
 - [ ] A server that never finishes blocks everybody, as servers have higher priorities. (M: find out, and start it again)
-- [ ] A program that makes many calls gets slow next to others that only compute. (M, in the kernel's scheduler)
 - [ ] After the disk has reported one error, the file server refuses everything until the next start. (M)
 - [ ] Nobody checks the disk for blocks that have become unreadable or changed by themselves. (M: checksums)
 

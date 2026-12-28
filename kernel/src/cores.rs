@@ -26,6 +26,8 @@ pub struct Core {
     /// When the time slice of its thread ends, and when the clock server wants to hear from
     /// it: on the machine's clock, or `u64::MAX` for never.
     pub slice_end: AtomicU64,
+    /// Whose slice this is.
+    pub thread: AtomicUsize,
     pub alarm: AtomicU64,
     /// Can the program that it runs read the clock?
     pub shows_clock: AtomicBool,
@@ -75,6 +77,7 @@ fn set_up(index: usize, hardware_id: u64, kernel_tables: u64) {
         entries: AtomicU64::new(0),
         running: AtomicUsize::new(usize::MAX),
         slice_end: AtomicU64::new(u64::MAX),
+        thread: AtomicUsize::new(usize::MAX),
         alarm: AtomicU64::new(u64::MAX),
         shows_clock: AtomicBool::new(false),
         is_up: AtomicBool::new(false),

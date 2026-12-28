@@ -34,12 +34,14 @@ For secrets, we have only pieces.
       clearing it. (The launcher clears what it lends. The kernel does not clear anything for programs.)
 - [ ] **Timing.** Programs can learn something by measuring how long things take. Processors do
       not promise enough for a complete proof, but one can make this harder.
-- [ ] **Availability.** Proved: programs cannot get a higher priority than others, and nobody can get in front of
-      a thread that waits for a core (`theorem_no_overtaking` in `turns.rs`). The launcher keeps some memory and
+- [ ] **Availability.** Proved: programs cannot get a higher priority than others. And whoever waits for a core gets it
+      after the others in front have had a limited number of turns: getting in front costs credit, and new credit only
+      comes at the end of the queue. (`turns.rs` proves this for each step. That it adds up to a limit over many steps
+      is an argument in words.) That all these turns together are no longer than one whole
+      turn is up to `enter` in `main.rs`, and is not proved. The launcher keeps some memory and
       threads for starting programs. And no request
       can clog a server, so that it could not answer others (`theorem_never_clogged`). Not proved: that our servers, which have higher priorities, always finish.
-      One that does not would block everybody. And a program that makes many calls gets slow next to others
-      that only compute: after each call, it waits for a turn. One program can take the disk space of all
+      One that does not would block everybody. One program can take the disk space of all
       others, but the last sixteenth is only for the user.
 
 ## 2. What the theorems about the kernel rely on

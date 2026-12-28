@@ -132,6 +132,7 @@ pub struct Thread {
     pub space: usize,         // its address space
     pub priority: usize,
     pub stopping: bool,       // it has to stop when its core next enters the kernel
+    pub credit: usize,        // how often it may still go on at once when it gets a message
     pub next: Option<usize>,  // its neighbours in whichever queue holds it
     pub prev: Option<usize>,
 }
@@ -316,6 +317,7 @@ struct Effects {
 /// What a core must do after leaving the kernel's state.
 pub struct Next {
     pub space: Option<usize>,      // continue in this address space, or else idle
+    pub thread: Option<usize>,     // and this is the thread
     pub root: Option<u64>,         // where its page tables are, if it has any
     pub changed: bool,             // is it a different thread from before?
     pub interrupt: Option<usize>,  // a core that should look at who should run
@@ -343,6 +345,8 @@ pub struct Abs {
     pub segments: Seq<Segment>,
     pub priorities: Seq<usize>,
     pub stopping: Seq<bool>,
+    /// How often each may still get in front of others: see `wake_spec`.
+    pub credits: Seq<usize>,
     pub ready: Seq<Seq<usize>>,
     pub endpoints: Seq<AbsEndpoint>,
     pub devices: Seq<usize>,  // the endpoints that devices use
@@ -653,15 +657,29 @@ pub open spec fn block_spec(s: Abs, core: int, e: int, state: State) -> Abs {
     }
 }
 
-/// The first thread waiting on endpoint `e` becomes ready.
+/// So often in a row, a thread can go on at once when it gets a message.
+pub const CREDIT: usize = 1000;
+
+/// To the front of the queue for its priority.
+pub open spec fn enqueue_first(s: Abs, t: usize) -> Seq<Seq<usize>> {
+    let p = s.priorities[t as int] as int;
+    s.ready.update(p, seq![t] + s.ready[p])
+}
+
+/// The first thread that waits at endpoint `e` can go on: at once, before others with the same priority. Otherwise,
+/// whoever asks servers for something would have to wait for all others after each answer. But this costs credit,
+/// and without that, it goes to the end like everybody else. (It does not get more time either: see `Turns` in turns.rs
+/// and `enter` in main.rs.)
 pub open spec fn wake_spec(s: Abs, e: int) -> Abs {
     let b = s.endpoints[e].waiting[0];
+    let credit = s.credits[b as int];
     Abs {
         states: s.states.update(b as int, State::Ready),
         endpoints: s.endpoints.update(e, AbsEndpoint {
             waiting: s.endpoints[e].waiting.drop_first(), ..s.endpoints[e]
         }),
-        ready: enqueue(s, b),
+        ready: if credit > 0 { enqueue_first(s, b) } else { enqueue(s, b) },
+        credits: s.credits.update(b as int, if credit > 0 { (credit - 1) as usize } else { CREDIT }),
         ..s
     }
 }
@@ -1466,6 +1484,7 @@ pub open spec fn preempt_spec(s: Abs, core: int) -> Abs {
     Abs {
         states: s.states.update(a as int, State::Ready),
         ready: enqueue(s, a),
+        credits: s.credits.update(a as int, CREDIT),
         current: s.current.update(core, None),
         ..s
     }
@@ -1609,6 +1628,7 @@ impl Kernel {
             segments: self.table.segs(),
             priorities: self.threads@.map_values(|t: Thread| t.priority),
             stopping: self.threads@.map_values(|t: Thread| t.stopping),
+            credits: self.threads@.map_values(|t: Thread| t.credit),
             ready: self.ready@.map_values(|q: Queue| q.items@),
             endpoints: self.endpoints@.map_values(|e: Endpoint| e@),
             devices: self.devices@,
@@ -2221,7 +2241,7 @@ impl Abs {
         &&& self.spaces.len() == threads() && self.caps.len() == threads()
         &&& self.current.len() == cores() && self.endpoints.len() == endpoints()
         &&& self.priorities.len() == threads() && self.ready.len() == LEVELS
-        &&& self.stopping.len() == threads() && self.segments.len() == threads()
+        &&& self.stopping.len() == threads() && self.credits.len() == threads() && self.segments.len() == threads()
         &&& forall|t: int| 0 <= t < threads() ==> (#[trigger] self.segments[t]).count <= slots()
         &&& forall|t: int| 0 <= t < threads() ==> #[trigger] self.priorities[t] < LEVELS
         // No thread can ever be resumed with the kernel's privileges.
@@ -2791,7 +2811,7 @@ proof fn lemma_start_priorities(s: Abs, core: int, t: int, luck: Luck)
     if let Request::Start { thread, .. } = request(s.regs[a]) { lemma_whom(s, a, Some(thread)); }
 }
 
-proof fn lemma_priorities_stay(s: Abs, core: int, luck: Luck)
+pub proof fn lemma_priorities_stay(s: Abs, core: int, luck: Luck)
     requires
         s.inv(), 0 <= core < cores(), s.current[core] is Some,
         is_quiet(request(s.regs[s.current[core].unwrap() as int])),
@@ -3972,7 +3992,7 @@ pub open spec fn only_links_changed(a: Seq<Thread>, b: Seq<Thread>) -> bool {
     &&& forall|i: int| 0 <= i < a.len() ==>
         (#[trigger] b[i]).state == a[i].state && b[i].ctx == a[i].ctx && b[i].space == a[i].space
         && b[i].priority == a[i].priority
-        && b[i].stopping == a[i].stopping
+        && b[i].stopping == a[i].stopping && b[i].credit == a[i].credit
 }
 
 /// Every queue that shares no thread with `members` survives the change.
@@ -4025,6 +4045,52 @@ impl Queue {
         self.tail = Some(t);
         self.items = Ghost(q.push(t));
         proof { lemma_others_kept(ts0, ts@, q.push(t)); }
+    }
+
+    /// Put this one in front of all others.
+    pub fn push_front(&mut self, ts: &mut [Thread], t: usize)
+        requires
+            old(self).wf(old(ts)@),
+            t < old(ts)@.len(),
+            !old(self).items@.contains(t),
+        ensures
+            final(self).wf(final(ts)@),
+            final(self).items@ == seq![t] + old(self).items@,
+            forall|x: usize| #[trigger] final(self).items@.contains(x)
+                <==> old(self).items@.contains(x) || x == t,
+            only_links_changed(old(ts)@, final(ts)@),
+            others_kept(old(ts)@, final(ts)@, final(self).items@),
+    {
+        let ghost q = self.items@;
+        let ghost n = seq![t] + q;
+        let ghost ts0 = ts@;
+        proof {
+            reveal(Queue::wf);
+            lemma_push_front(q, t);
+            if q.len() > 0 { assert(q.contains(q[0])); }
+        }
+        ts[t].prev = None;
+        ts[t].next = self.head;
+        match self.head {
+            None => { self.tail = Some(t); }
+            Some(first) => { ts[first].prev = Some(t); }
+        }
+        self.head = Some(t);
+        self.items = Ghost(n);
+        proof {
+            assert forall|i: int| 0 <= i < n.len() implies
+                ts@[(#[trigger] n[i]) as int].next == (if i + 1 < n.len() { Some(n[i + 1]) } else { None })
+                && ts@[n[i] as int].prev == (if i > 0 { Some(n[i - 1]) } else { None }) by {
+                if i > 0 { assert(n[i] == q[i - 1] && q.contains(q[i - 1])); }
+                if i > 1 { assert(q[i - 1] != q[0]); }
+                if i + 1 < n.len() { assert(n[i + 1] == q[i]); }
+            }
+            assert(n.last() == if q.len() > 0 { q.last() } else { t });
+            assert forall|i: int| 0 <= i < ts0.len() && !n.contains(i as usize) implies #[trigger] ts@[i] == ts0[i] by {
+                assert(n.contains(t));
+            }
+            lemma_others_kept(ts0, ts@, n);
+        }
     }
 
     /// Remove the front thread, if there is one.
@@ -4295,6 +4361,7 @@ pub fn set_program(
         final(ts)@[t as int].space == space,
         final(ts)@[t as int].priority == priority,
         !final(ts)@[t as int].stopping,
+        final(ts)@[t as int].credit == old(ts)@[t as int].credit,
 {
     ts[t].ctx = ctx;
     ts[t].space = space;
@@ -4313,6 +4380,16 @@ pub fn set_stopping(ts: &mut [Thread], t: usize, stopping: bool)
     proof { reveal(Queue::wf); }
 }
 
+pub fn set_credit(ts: &mut [Thread], t: usize, credit: usize)
+    requires t < old(ts)@.len(),
+    ensures
+        only_thread_changed(old(ts)@, final(ts)@, t as int),
+        final(ts)@[t as int] == (Thread { credit, ..old(ts)@[t as int] }),
+{
+    ts[t].credit = credit;
+    proof { reveal(Queue::wf); }
+}
+
 pub fn set_space(ts: &mut [Thread], t: usize, space: usize)
     requires t < old(ts)@.len(),
     ensures
@@ -4322,6 +4399,7 @@ pub fn set_space(ts: &mut [Thread], t: usize, space: usize)
         final(ts)@[t as int].space == space,
         final(ts)@[t as int].priority == old(ts)@[t as int].priority,
         final(ts)@[t as int].stopping == old(ts)@[t as int].stopping,
+        final(ts)@[t as int].credit == old(ts)@[t as int].credit,
 {
     ts[t].space = space;
     proof { reveal(Queue::wf); }
@@ -4336,6 +4414,7 @@ pub fn set_state(ts: &mut [Thread], t: usize, state: State)
         final(ts)@[t as int].space == old(ts)@[t as int].space,
         final(ts)@[t as int].priority == old(ts)@[t as int].priority,
         final(ts)@[t as int].stopping == old(ts)@[t as int].stopping,
+        final(ts)@[t as int].credit == old(ts)@[t as int].credit,
 {
     ts[t].state = state;
     proof { reveal(Queue::wf); }
@@ -4350,6 +4429,7 @@ pub fn set_context(ts: &mut [Thread], t: usize, ctx: Context)
         final(ts)@[t as int].space == old(ts)@[t as int].space,
         final(ts)@[t as int].priority == old(ts)@[t as int].priority,
         final(ts)@[t as int].stopping == old(ts)@[t as int].stopping,
+        final(ts)@[t as int].credit == old(ts)@[t as int].credit,
 {
     ts[t].ctx = ctx;
     proof { reveal(Queue::wf); }
@@ -4364,6 +4444,7 @@ pub fn set_message(ts: &mut [Thread], t: usize, m: u64, badge: u64, gift: bool)
         final(ts)@[t as int].space == old(ts)@[t as int].space,
         final(ts)@[t as int].priority == old(ts)@[t as int].priority,
         final(ts)@[t as int].stopping == old(ts)@[t as int].stopping,
+        final(ts)@[t as int].credit == old(ts)@[t as int].credit,
 {
     ts[t].ctx.set_message(m, badge, gift);
     proof { reveal(Queue::wf); }
@@ -4378,6 +4459,7 @@ pub fn set_result(ts: &mut [Thread], t: usize, v: u64)
         final(ts)@[t as int].space == old(ts)@[t as int].space,
         final(ts)@[t as int].priority == old(ts)@[t as int].priority,
         final(ts)@[t as int].stopping == old(ts)@[t as int].stopping,
+        final(ts)@[t as int].credit == old(ts)@[t as int].credit,
 {
     ts[t].ctx.set_result(v);
     proof { reveal(Queue::wf); }
@@ -4391,6 +4473,24 @@ proof fn lemma_push(q: Seq<usize>, t: usize)
     assert forall|x: usize| #[trigger] q.push(t).contains(x) <==> q.contains(x) || x == t by {
         if q.contains(x) { let i = q.index_of(x); assert(q.push(t)[i] == x); }
         assert(q.push(t)[q.len() as int] == t);
+    }
+}
+
+proof fn lemma_push_front(q: Seq<usize>, t: usize)
+    ensures
+        forall|x: usize| #[trigger] (seq![t] + q).contains(x) <==> q.contains(x) || x == t,
+        q.no_duplicates() && !q.contains(t) ==> (seq![t] + q).no_duplicates(),
+{
+    let n = seq![t] + q;
+    assert forall|x: usize| #[trigger] n.contains(x) <==> q.contains(x) || x == t by {
+        if q.contains(x) { let i = q.index_of(x); assert(n[i + 1] == x); }
+        if n.contains(x) && x != t { let i = n.index_of(x); assert(q[i - 1] == x); }
+        assert(n[0] == t);
+    }
+    if q.no_duplicates() && !q.contains(t) {
+        assert forall|i: int, j: int| 0 <= i < n.len() && 0 <= j < n.len() && i != j implies n[i] != n[j] by {
+            if i == 0 { assert(q.contains(q[j - 1])); } else if j == 0 { assert(q.contains(q[i - 1])); }
+        }
     }
 }
 
@@ -4624,7 +4724,7 @@ impl Kernel {
     {
         Thread {
             ctx: Context::starting_at(0), state: State::Inactive, space,
-            priority: 0, stopping: false, next: None, prev: None,
+            priority: 0, stopping: false, credit: CREDIT, next: None, prev: None,
         }
     }
 
@@ -4800,14 +4900,14 @@ impl Kernel {
                 let root = match &self.spaces.list[space] { Some(s) => Some(s.base), None => None };
                 assert(self@.homes[space as int] == home_of(self.spaces.list@[space as int]));
                 Some(Next {
-                    space: Some(space), root, changed, interrupt, halt, stopped,
+                    space: Some(space), thread: Some(t), root, changed, interrupt, halt, stopped,
                     rearm, mmu, tables, luck, finished: false,
                 })
             }
             None => {
                 let finished = self.is_finished();
                 Some(Next {
-                    space: None, root: None, changed: true, interrupt, halt, stopped, rearm, mmu,
+                    space: None, thread: None, root: None, changed: true, interrupt, halt, stopped, rearm, mmu,
                     tables, luck, finished,
                 })
             }
@@ -6424,6 +6524,7 @@ impl Kernel {
         set_state(self.threads, a, State::Ready);
         let p = self.threads[a].priority;
         assert(old(self)@.priorities[a as int] < LEVELS);
+        set_credit(self.threads, a, CREDIT);
         self.ready[p].push(self.threads, a);
         self.current[core] = None;
         assert(self@ =~= preempt_spec(old(self)@, core as int));
@@ -6506,7 +6607,15 @@ impl Kernel {
         let p = self.threads[b].priority;
         assert(old(self)@.priorities[b as int] < LEVELS);
         set_state(self.threads, b, State::Ready);
-        self.ready[p].push(self.threads, b);
+        let credit = self.threads[b].credit;
+        assert(credit == old(self)@.credits[b as int]);
+        if credit > 0 {
+            set_credit(self.threads, b, credit - 1);
+            self.ready[p].push_front(self.threads, b);
+        } else {
+            set_credit(self.threads, b, CREDIT);
+            self.ready[p].push(self.threads, b);
+        }
         assert(self@ =~= wake_spec(old(self)@, e as int));
         proof { lemma_wake_inv(old(self)@, e as int); }
     }
@@ -6557,7 +6666,16 @@ impl Kernel {
             set_result(self.threads, b, if allowed { REPLY_BUSY } else { REVOKED });
             let p = self.threads[b].priority;
             assert(old(self)@.priorities[b as int] < LEVELS);
-            self.ready[p].push(self.threads, b);
+            // As in `wake`.
+            let credit = self.threads[b].credit;
+            assert(credit == old(self)@.credits[b as int]);
+            if credit > 0 {
+                set_credit(self.threads, b, credit - 1);
+                self.ready[p].push_front(self.threads, b);
+            } else {
+                set_credit(self.threads, b, CREDIT);
+                self.ready[p].push(self.threads, b);
+            }
         } else {
             set_state(self.threads, b, State::BlockedReceiving { endpoint: r, into });
             self.endpoints[r].waiting.push(self.threads, b);
@@ -6844,7 +6962,7 @@ pub open spec fn is_waiting(state: State) -> bool {
 proof fn lemma_nothing_yet(s: Abs)
     requires
         s.states.len() == threads(), s.regs.len() == threads(), s.spaces.len() == threads(),
-        s.caps.len() == threads(), s.priorities.len() == threads(), s.stopping.len() == threads(),
+        s.caps.len() == threads(), s.priorities.len() == threads(), s.stopping.len() == threads(), s.credits.len() == threads(),
         s.current.len() == cores(), s.endpoints.len() == endpoints(), s.ready.len() == LEVELS,
         forall|t: int| 0 <= t < threads() ==> #[trigger] s.states[t] == State::Inactive,
         forall|t: int| 0 <= t < threads() ==> #[trigger] s.priorities[t] == 0,
@@ -9084,6 +9202,7 @@ proof fn lemma_wake_inv(s: Abs, e: int)
     assert(s.endpoints[e].waiting.contains(b));
     assert(s.priorities[b as int] < LEVELS);
     lemma_push(s.ready[s.priorities[b as int] as int], b);
+    lemma_push_front(s.ready[s.priorities[b as int] as int], b);
     lemma_drop_first(s.endpoints[e].waiting);
     assert forall|i: int| 0 <= i < threads() && i != b implies
         #[trigger] s2.states[i] == s.states[i] by {}

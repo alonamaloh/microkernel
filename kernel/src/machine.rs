@@ -338,14 +338,24 @@ fn set_timer() {
     }
 }
 
-/// Interrupt this core one time slice from now.
-pub fn start_time_slice() {
+/// How long a whole slice is, in ticks of the clock.
+fn time_slice() -> u64 {
     let per_second: u64;
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) per_second) };
-    let end = clock() + per_second * crate::CORES.load(Ordering::Relaxed) as u64 / TURNS_PER_SECOND;
-    this_core().slice_end.store(end, Ordering::Relaxed);
+    per_second * crate::CORES.load(Ordering::Relaxed) as u64 / TURNS_PER_SECOND
+}
+
+/// Interrupt this core when the slice is over of which so much is left, or 0 for a whole one.
+pub fn start_time_slice(left: u64) {
+    let whole = time_slice();
+    // Very short ones would only cost time.
+    let left = if left == 0 { whole } else { left.clamp(whole / 32, whole) };
+    this_core().slice_end.store(clock() + left, Ordering::Relaxed);
     set_timer();
 }
+
+/// How much of the current slice is left: at least 1.
+pub fn time_left() -> u64 { this_core().slice_end.load(Ordering::Relaxed).saturating_sub(clock()).max(1) }
 
 /// This core has no thread to interrupt.
 pub fn stop_time_slice() {
@@ -410,7 +420,7 @@ pub fn acknowledge_interrupt() -> Interrupt {
             Interrupt::Alarm
         }
         TIMER => {
-            start_time_slice();
+            start_time_slice(0);
             Interrupt::Timer
         }
         RESCHEDULE => Interrupt::Reschedule,
