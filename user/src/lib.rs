@@ -190,6 +190,12 @@ impl Sender {
             gift: Some(Gift { slot: reply.0, rights: SEND }), into: Some(into),
         })
     }
+
+    /// The same, but this one does not get the right to answer: we wait for somebody else who has it. (Memory only
+    /// comes with answers, never to somebody who just receives.)
+    pub fn tell_and_wait(self, value: u64, reply: Receiver, into: u64) -> Result<Message, Error> {
+        system_call(Call { number: 5, slot: self.0, message: value, reply: reply.0, gift: None, into: Some(into) })
+    }
 }
 
 impl Receiver {
@@ -649,6 +655,9 @@ impl Thread {
     pub fn drop_slot(self, slot: u64) -> Result<(), Error> {
         page_call_for(self.0 + 1, 9, slot, 0, 0)
     }
+
+    /// The memory in this slot is not visible to it any more.
+    pub fn unmap(self, slot: u64) -> Result<(), Error> { page_call_for(self.0 + 1, 8, slot, 0, 0) }
 
     /// Move something that it owns to our slot `into`.
     pub fn take(self, slot: u64, into: u64) -> Result<(), Error> {
@@ -1494,6 +1503,8 @@ pub struct Clock {
     pub reply: Receiver,
 }
 
+/// From the launcher, which has badge 1 there, plus somebody's badge: they are gone, and so are their alarms.
+pub const CLOCK_FORGET: u64 = 0xfe << 56;
 /// What a client tells the clock server: one of these, or how long to wait.
 pub const CLOCK_NOW: u64 = 1 << 63;
 pub const CLOCK_DATE: u64 = CLOCK_NOW + 1;
@@ -1743,6 +1754,7 @@ pub mod gate;
 pub mod names;
 pub mod text;
 pub mod line;
+pub mod screen;
 
 /// What programs from the disk can ask of the launcher, which starts them, and of the shell. It gives them slots
 /// with some capabilities, and lends them more memory and threads on request. When a program

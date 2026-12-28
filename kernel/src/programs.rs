@@ -454,5 +454,5 @@ fn add_hostile(l: &mut List) {
     // It must not print.
     l.add(image!("busy"), 0, BOOT_SLOTS, slots([]));
     // It borrows a page, and does not want to give it back.
-    l.add(image!("victim"), 1, BOOT_SLOTS, slots([receive(TO_VICTIM)]));
+    l.add(image!("victim"), 1, BOOT_SLOTS, slots([receive(TO_VICTIM), None, send(TO_SQUARE, 2)]));
 }

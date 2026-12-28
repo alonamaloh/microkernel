@@ -36,9 +36,11 @@ For secrets, we have only pieces.
       not promise enough for a complete proof, but one can make this harder.
 - [ ] **Availability.** Proved: programs cannot get a higher priority than others, and nobody can get in front of
       a thread that waits for a core (`theorem_no_overtaking` in `turns.rs`). The launcher keeps some memory and
-      threads for starting programs. Not proved: that our servers, which have higher priorities, always finish.
+      threads for starting programs. And no request
+      can clog a server, so that it could not answer others (`theorem_never_clogged`). Not proved: that our servers, which have higher priorities, always finish.
       One that does not would block everybody. And a program that makes many calls gets slow next to others
-      that only compute: after each call, it waits for a turn. Nothing limits how much of the disk a program fills.
+      that only compute: after each call, it waits for a turn. One program can take the disk space of all
+      others, but the last sixteenth is only for the user.
 
 ## 2. What the theorems about the kernel rely on
 
@@ -76,8 +78,8 @@ The kernel keeps them apart, whatever they do. But each can damage what it has b
       typed. But the kernel keeps it from giving rights to programs, whatever it does.
 - [ ] **The file server** (120): how it uses system calls is proved (`files/src/mail.rs`): each answer goes to whoever
       has asked last, and a buffer is only lent while the server does not see it. Left are the start, a few lines
-      for each system call, and that the kernel does what `files/src/calls.rs` says about messages and about what
-      is in memory. (For who has the memory, this is proved: `whole/src/calls.rs`.) If one of them is wrong, a
+      for each system call, and that between two of its calls, others change nothing that `files/src/calls.rs`
+      relies on, such as what is in memory. (What its own calls do is proved: `whole/src/calls.rs`.) If one of them is wrong, a
       program could get the buffer of another. (This has happened: the first version lent the wrong buffers,
       because of a mistake in the start. The tests found it, not the proofs.)
 - [ ] **The disk driver** (194): what it tells the disk for each request is proved, and what the file server

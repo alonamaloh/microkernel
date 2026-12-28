@@ -73,7 +73,7 @@
 .text
 .global main
 main:
-    cmp  x20, #34
+    cmp  x20, #35
     b.hi failed
     adr  x0, menu
     add  x0, x0, x20, lsl #2    // each entry is one 4-byte branch
@@ -114,6 +114,7 @@ menu:
     b    signals                // 32
     b    threads                // 33
     b    divide_memory          // 34
+    b    clog_server            // 35
 
 // --- Attacks
 
@@ -433,6 +434,9 @@ map_pages:
     b    passed
 
 take_back:                      // from victim.rs, while it is using the page
+    ldr  x1, =0x4000000         // let the victim wait for an answer first: memory only comes with these
+9:  subs x1, x1, #1
+    b.ne 9b
     pass_page 7, 4, 3, 0        // lend it, to write
     map_page 4, 0x40000000, 1     // so now we can neither write...
     expect x0, 6
@@ -457,6 +461,9 @@ take_back:                      // from victim.rs, while it is using the page
     b    passed
 
 move_pages:
+    ldr  x1, =0x4000000         // let the victim wait for an answer first: memory only comes with these
+9:  subs x1, x1, #1
+    b.ne 9b
     pass_page 7, 4, 8, 0        // move it
     map_page 4, 0x40000000, 1     // gone
     expect x0, 3
@@ -733,6 +740,31 @@ acknowledge:
     expect x0, 3
     mov  x0, #2                 // we may receive here, though it has no device
     syscall 6
+    expect x0, 0
+    b    passed
+
+// Send memory to a server that expects the right to answer. If it got that, then nothing would fit into its slot any
+// more, and it could never answer anybody again.
+.macro ask_square value, answer
+    mov  x0, #1
+    mov  x1, #\value
+    mov  x3, #2
+    mov  x4, #3                 // the right to answer, in slot 2
+    mov  x5, #1
+    mov  x6, #0
+    syscall 5
+    expect x0, 0
+    expect x1, \answer
+.endm
+clog_server:
+    ask_square 3, 9
+.rept 20                        // it may be waiting already, or not
+    pass_page 1, 4, 8, 0        // the whole page: it would be the server's then
+    pass_page 1, 4, 3, 0        // or only lent
+.endr
+    ask_square 5, 25
+    ask_square 6, 36
+    map_page 4, 0x40000000, 1   // and it is still ours
     expect x0, 0
     b    passed
 

@@ -574,6 +574,12 @@ pub open spec fn marked(s: Abs, o: Object, closing: bool) -> Abs {
     } else { s }
 }
 
+/// Is it a server that waits for requests, or takes one? All that it gets with them is the right to answer, or to use
+/// some other endpoint. If others could put memory into its slots, then nothing would fit there any more, as only
+/// endpoints are replaced: one client could stop a server for all others. (Memory comes with answers, and from
+/// whoever controls a thread.)
+pub open spec fn is_serving(s: Abs, b: int) -> bool { !is_off(s.states[b]) && s.regs[b].x[7] == RECEIVE }
+
 /// What moves when a message from `a` reaches `b`. Nothing, unless `a` passes on
 /// something that it (still) can, and `b` has a slot for it. That must not hold
 /// a page or a thread, which would be lost.
@@ -587,7 +593,8 @@ pub open spec fn moved(
             else { match share(c, p) {
                 Some((left, new)) =>
                     if s.caps[b][i as int] is Some
-                        && !(s.caps[b][i as int].unwrap().object is Endpoint) { None }
+                        && !(s.caps[b][i as int].unwrap().object is Endpoint)
+                        || !(new.object is Endpoint) && is_serving(s, b) { None }
                     else { Some(Move { from: p.slot as usize, to: i, left, new }) },
                 None => None,
             } },
@@ -5880,7 +5887,9 @@ impl Kernel {
         let c = self.table.get(t, i).unwrap();
         let space = self.threads[t].space;
         proof {
-            assert(self@.spaces[t as int] == space && space < threads());
+            assert(self.threads@[t as int].space == space);
+            assert(self@.spaces[t as int] == space);
+            assert(space < threads());
             self.spaces.lemma_maps();
         }
         if let (Some(At::Window { page, code }), Object::Memory { frame, pages, .. }) =
@@ -6340,6 +6349,17 @@ impl Kernel {
         }
     }
 
+    fn is_serving(&self, b: usize) -> (r: bool)
+        requires self.inv(), b < threads(),
+        ensures r == is_serving(self@, b as int),
+    {
+        assert(user_mode(self@.regs[b as int]));
+        match self.threads[b].state {
+            State::Inactive | State::Faulted => false,
+            _ => self.threads[b].ctx.is_receive(),
+        }
+    }
+
     /// What will move from `a` to `b`?
     fn moved(&self, a: usize, pass: Option<Pass>, b: usize, into: Option<usize>)
         -> (m: Option<Move>)
@@ -6356,6 +6376,10 @@ impl Kernel {
                 Object::Endpoint(_) => {}
                 _ => return None,
             }
+        }
+        match new.object {
+            Object::Endpoint(_) => {}
+            _ => if self.is_serving(b) { return None; }
         }
         Some(Move { from: p.slot as usize, to: i, left, new })
     }

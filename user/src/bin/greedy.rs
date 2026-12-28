@@ -26,6 +26,10 @@ extern "C" fn main() -> ! {
         }
     }
     println!("I took {} MB, and {count} helpers", pages / 256);
+    // And as many alarms as there are, for next week. (If there are none left for us, then they come at once.)
+    for _ in 0..20_000 {
+        let _ = session::CLOCK.alarm(session::OWN, 7 * 86_400_000_000_000);
+    }
     let mut files = session::files().unwrap();
     loop {
         let _ = CLOCK.now();

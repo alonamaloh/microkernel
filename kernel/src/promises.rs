@@ -1088,6 +1088,21 @@ proof fn lemma_hands(s: Abs, core: int, x: int, t: int, e: usize, b: u64)
     assert(s.caps[x][p.slot as int] is Some);
 }
 
+/// NOBODY CAN CLOG A SERVER. Whatever comes with a request is the right to use an endpoint, such as for answering. And
+/// that can always be replaced by what comes with the next request. (Once, a client could send memory. That would have
+/// stayed in the server's slot, and then the server could not have answered anybody any more.)
+pub proof fn theorem_never_clogged(s: Abs, x: int, pass: Option<Pass>, v: int, into: usize)
+    requires
+        is_serving(s, v), 0 <= v < s.caps.len(), 0 <= into < s.caps[v].len(), x != v, 0 <= x < s.caps.len(),
+        s.caps[v][into as int] matches Some(c) ==> c.object is Endpoint,
+    ensures
+        transfer_spec(s, x, v, moved(s, x, pass, v, Some(into))).caps[v][into as int] matches Some(c) ==> c.object is Endpoint,
+        // What fits into an empty slot fits there now, too.
+        moved(s, x, pass, v, Some(into)) is Some <==> (pass matches Some(p) && (cap_at(s.caps[x], p.slot) matches Some(c)
+            && !(is_closing(s, c.object) && !(p.whole && c.own)) && (share(c, p) matches Some((_, new)) && new.object is Endpoint))),
+{
+}
+
 // --------------------------------------------------------- Buffers
 
 /// Thread `v` has this memory to itself: slot `i` is for all of it, and nothing is lent.

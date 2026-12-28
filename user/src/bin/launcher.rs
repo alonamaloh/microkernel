@@ -25,7 +25,7 @@ use user::{gate, names};
 use user::session::{self, network_argument, Heap, ALL_SLOTS, GIVEN, INPUT_SLOT, LAST_PART, MOST_GIVEN};
 use user::{give_up, println, revoke, stop, Endpoints, FileError, Files, Gift};
 use user::{Loaded, Memory, Receiver, Sender, Slots, Thread, Threads};
-use user::{GRANT, LAST_WORDS, NEWS, PAGE_SIZE, RECEIVE, SEND};
+use user::{CLOCK_FORGET, GRANT, LAST_WORDS, NEWS, PAGE_SIZE, RECEIVE, SEND};
 
 // Our slots:
 const CONSOLE: u64 = 0;
@@ -364,14 +364,19 @@ impl Launcher {
         thread.stop().unwrap();
         self.end_right(stack.number);
         // The program may still have the buffer, or wait for an answer.
-        thread.take(STACK_BUFFER, stack.buffer.slot).unwrap();
-        stack.buffer.take_back(true).unwrap();
-        self.free.put_back(stack.buffer, &mut self.spare);
+        // (If somebody has taken over the stack, then it may have given the buffer away. Then that is lost.)
+        let _ = thread.unmap(STACK_BUFFER);
+        if thread.take(STACK_BUFFER, stack.buffer.slot).is_ok() {
+            stack.buffer.take_back(true).unwrap();
+            self.free.put_back(stack.buffer, &mut self.spare);
+        } else {
+            self.spare.put_back(stack.buffer.slot);
+        }
         stack.rooms.take_back(true).unwrap();
         self.free.put_back(stack.rooms, &mut self.spare);
-        for slot in user::SLOTS..ALL_SLOTS {
-            let _ = thread.drop_slot(slot);
-        }
+        self.empty_slots(thread);
+        // Its alarms, too, before somebody else gets its number.
+        let _ = Sender(CLOCK).send(CLOCK_FORGET | (FROM_PROGRAMS + t as u64));
         let memory = thread.clean_up(stack.loaded).unwrap();
         self.free.put_back(memory, &mut self.spare);
         revoke(slot_of(t, ITS_ENDPOINT)).unwrap();
@@ -383,6 +388,20 @@ impl Launcher {
         for i in 0..self.room_for_stacks {
             if self.stacks[i].is_some() && self.thread(self.programs + i).has_ended() {
                 self.end_stack(i);
+            }
+        }
+    }
+
+    /// Before `clean_up`: it must own nothing. We never give it anything to own, but a stack that somebody has taken
+    /// over can give its program its own buffer. We do not know what it is, so we cannot use it again. But it
+    /// must not stop us.
+    fn empty_slots(&mut self, thread: Thread) {
+        for slot in 0..ALL_SLOTS {
+            if thread.drop_slot(slot) == Err(user::Error::InUse) {
+                let _ = thread.unmap(slot);
+                if let Some(ours) = self.spare.take() {
+                    thread.take(slot, ours).expect("something that nobody can take back");
+                }
             }
         }
     }
@@ -510,9 +529,9 @@ impl Hands for Launcher {
                 self.borrowed[place] = None;
             }
         }
-        for slot in user::SLOTS..ALL_SLOTS {
-            let _ = thread.drop_slot(slot);
-        }
+        self.empty_slots(thread);
+        // Its alarms, too, before somebody else gets its number.
+        let _ = Sender(CLOCK).send(CLOCK_FORGET | (FROM_PROGRAMS + t as u64));
         // This fails if there is still anything in its slots.
         let memory = thread.clean_up(self.loaded[t].take().unwrap()).unwrap();
         self.free.put_back(memory, &mut self.spare);

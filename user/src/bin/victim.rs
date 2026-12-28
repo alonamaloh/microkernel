@@ -7,10 +7,12 @@ use user::{stop, Memory, Receiver, Sender};
 
 const PAGES: Receiver = Receiver(0);
 const SLOT: u64 = 1;
+/// It does not answer us, as we do not give it the right to.
+const SQUARE: Sender = Sender(2);
 
 #[no_mangle]
 extern "C" fn main() -> ! {
-    if !matches!(PAGES.receive_into(Sender(SLOT)), Ok(m) if m.gift) {
+    if !matches!(SQUARE.tell_and_wait(0, PAGES, SLOT), Ok(m) if m.gift) {
         stop();
     }
     let mut page = Memory::page(SLOT).write(0).unwrap();

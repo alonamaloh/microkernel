@@ -41,13 +41,13 @@ pub open spec fn inbox(s: Abs, e: usize) -> (u64, Option<(u64, u64, Option<Cap>)
 }
 
 /// Does somebody wait there for a message? And would they take a capability with it? (Whoever sends one
-/// can see from their own whether it was taken.)
-pub open spec fn is_awaited(s: Abs, e: usize) -> (bool, bool) {
+/// can see from their own whether it was taken.) And is it for requests, or for an answer? Memory only comes with answers.
+pub open spec fn is_awaited(s: Abs, e: usize) -> (bool, bool, bool) {
     let ep = s.endpoints[e as int];
     if ep.waiting.len() > 0 && ep.receivers {
         let b = ep.waiting[0] as int;
-        (true, s.states[b]->BlockedReceiving_into matches Some(i) && (s.caps[b][i as int] matches Some(c) ==> c.object is Endpoint))
-    } else { (false, false) }
+        (true, s.states[b]->BlockedReceiving_into matches Some(i) && (s.caps[b][i as int] matches Some(c) ==> c.object is Endpoint), is_serving(s, b))
+    } else { (false, false, false) }
 }
 
 /// About all that somebody with these slots has: is it being taken back? And about what they own: who has
@@ -81,7 +81,7 @@ pub open spec fn knows_same(s: Abs, u: Abs, a: int) -> bool {
     &&& same_things(s, u, s.caps[a])
     // Threads that it controls.
     &&& forall|t: usize| t < threads() && #[trigger] may_control(s.caps[a], t) ==> same_thread(s, u, t as int)
-    // Where it can send: whether somebody waits for a message, and takes capabilities.
+    // Where it can send: whether somebody waits for a message, takes capabilities, and serves requests.
     &&& forall|e: usize, badge: u64| #[trigger] may_send(s.caps[a], e, badge) ==> is_awaited(s, e) == is_awaited(u, e)
     // Where it can receive: what it would get.
     &&& forall|e: usize| #[trigger] may_receive(s.caps[a], e) ==> inbox(s, e) == inbox(u, e)

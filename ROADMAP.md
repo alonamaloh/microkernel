@@ -7,11 +7,10 @@ Sizes of work: S is hours, M is days, L is weeks or more.
 
 ## 1. Robust: nothing may bring the system down, or make it useless
 
-- [ ] A program can fill the whole disk, and then nobody can save anything. (M)
+- [ ] One program can take all of the disk that programs can have: 15 of 16 parts. The rest is for the user. A limit for each program is missing. (S)
 - [ ] When a server ends because of a mistake, nobody starts it again, and whoever asks it waits for ever. (M: disk, files, gate, names, clock, console)
 - [ ] A server that never finishes blocks everybody, as servers have higher priorities. (M: find out, and start it again)
 - [ ] A program that makes many calls gets slow next to others that only compute. (M, in the kernel's scheduler)
-- [ ] Shutting down does not wait until the file server has finished. (S. The disk is safe at any moment, but the last changes may be lost.)
 - [ ] After the disk has reported one error, the file server refuses everything until the next start. (M)
 - [ ] Nobody checks the disk for blocks that have become unreadable or changed by themselves. (M: checksums)
 
@@ -34,8 +33,7 @@ Raised on 2026-12-28, by constants that can go up further. What still costs too 
 
 ## 3. Usable: what people expect
 
-- [ ] Moving and renaming files. When a file was changed, and how large it is. (M)
-- [ ] A way to see what each program uses, and what it may do. (S)
+- [ ] Moving folders (`move` copies files, and then removes the old one). When a file was changed. (M)
 - [ ] Building programs on the system itself, or running those of others: a C library, or the standard library of Rust. (L)
 - [ ] IPv6, and UDP for programs. (M)
 - [ ] A screen with windows, a mouse, and sound. (L)

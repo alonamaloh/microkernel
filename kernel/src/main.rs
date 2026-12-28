@@ -355,7 +355,12 @@ fn enter(ctx: &mut Context, mut event: Event) {
             finish("goodbye"); // the shell wants that
         }
         if next.rearm == Some(TO_CLOCK) {
-            machine::set_alarm(argument); // when the clock server wants to hear from us
+            // When the clock server wants to hear from us. The last time, it may have run on another core. Nobody
+            // else does this at the same time: the clock server goes on here, and only then can it move.
+            for i in (0..CORES.load(Ordering::Relaxed)).filter(|i| *i != core) {
+                cores::core(i).alarm.store(u64::MAX, Ordering::Relaxed);
+            }
+            machine::set_alarm(argument);
         }
         changed |= next.changed;
         if let Some(space) = next.space {

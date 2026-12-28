@@ -284,6 +284,14 @@ impl Context {
         self.pstate & 0x9f == 0
     }
 
+    /// Is this a server that takes requests? See `is_serving` in ipc.rs.
+    pub fn is_receive(&self) -> (b: bool)
+        requires user_mode(self@),
+        ensures b == (self@.x[7] == RECEIVE),
+    {
+        self.x[7] == RECEIVE
+    }
+
     pub fn is_answer(&self) -> (b: bool)
         ensures b == (self@.x[7] == ANSWER),
     {

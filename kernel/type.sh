@@ -17,6 +17,8 @@ fi
 greedy=
 [ "${CORES:-4}" -le "$(sysctl -n hw.ncpu)" ] && greedy=yes
 greedy_adds=${greedy:+1}
+accel="${1:-hvf}" full=
+[ "$accel" = hvf ] && full=yes
 typed=$'12\r7\1778\r\r999999999\r1234567890\r0\r'
 expected=$'961\n1764\n144\n64\n999999998000000001\n15241578750190521\n0\n'
 for ((i = 1; i <= 200; i++)); do
@@ -24,7 +26,7 @@ for ((i = 1; i <= 200; i++)); do
     expected+="$((i * 37 * i * 37))"$'\n'
 done
 
-log=$(mktemp)
+log=${LOG:-$(mktemp)}
 # Is what the shell has copied to the second disk the same, if macOS reads it?
 mount_and_compare() {
     folder=$(mktemp -d)
@@ -71,8 +73,12 @@ cp target/disk.img "$disk" && cp target/exchange.img "$exchange"
     wait_for 'A long name.program$'
     # What one program prints, another reads. The editor waits for the size of the screen, which looks like keys.
     printf 'primes 3000 > new/count.txt\rshow new/count.txt\rfind Welcome welcome.txt | find text > new/one.txt\rshow new/one.txt\r'
-    printf 'write new/edit.txt it has changed\redit +new/edit.txt\r\033[24;80Redited: \023\021show new/edit.txt\r'
+    printf 'write new/edit.txt it has changed\redit +new/edit.txt\r\033[24;80Redited: \023\021move new/edit.txt new//edit.txt\rmove new/edit.txt moved.txt\rmove new/edit.txt x\rshow moved.txt\r'
     wait_for '^\[3\] edited: it has changed'
+    # A program that takes all of the disk that it can get. There is still room for what the user writes.
+    # (Emulated, this takes too long.)
+    [ "$accel" = hvf ] && printf 'fill\rwrite new/still.txt there is still room\rshow new/still.txt\rfill empty\r'
+    [ "$accel" = hvf ] && wait_for 'removed [0-9]* files'
     # From one disk to the other, and back.
     printf 'folder fat:new\rcopy programs/hello fat:new/A long name.program\rcopy programs/hello fat:new/short\rshow fat:readme.txt\r'
     printf 'copy fat:new/short back\rback\rremove fat:new\rlist fat:\r'
@@ -116,7 +122,7 @@ cp target/disk.img "$disk" && cp target/exchange.img "$exchange"
     sleep 0.5
     # Ctrl-C stops it. What comes after that is for the shell again.
     printf '\003list programs\rrun hello\r\004'
-} | DISK="$disk" EXCHANGE="$exchange" KEEP=1 tests/limit 60 ./boot.sh "${1:-hvf}" "$kernel" >"$log" 2>"$log.errors"
+} | DISK="$disk" EXCHANGE="$exchange" KEEP=1 tests/limit 120 ./boot.sh "${1:-hvf}" "$kernel" >"$log" 2>"$log.errors"
 # QEMU complains when our drivers test on purpose what the disks may not do.
 grep -v "zero sized buffers" "$log.errors" >>"$log"
 output=$(<"$log")
@@ -133,8 +139,8 @@ for line in 'Welcome! This text is a file on the disk.' 'there is no such file' 
     'I can read the file that you have named' 'I can change the file with a + before its name' ' *4  a note' 'my arguments are ""' \
     ${greedy:+'I took [0-9]* MB, and [1-9][0-9]* helpers'} 'I can borrow memory' 'I can get random numbers' '4 helpers worked in my memory' '4 threads shared a heap' 'everything works' \
     '9592 prime numbers below 100000, found by 3 threads in [0-9]* ms' \
-    '\[1\] primes  *[0-9]* KB  *1 threads' '\[1\] primes continues in the background' \
-    '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' 'completed by Tab' 'an old lineb' 'edited: it has changed' '430 prime numbers below 3000, .*' \
+    '\[1\] primes  *[0-9]* KB  *1 threads  *primes' '\[1\] primes continues in the background' \
+    '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' ${full:+'I got [4-6][0-9] MB of the disk, and no more' 'there is still room'} 'completed by Tab' 'an old lineb' 'edited: it has changed' '430 prime numbers below 3000, .*' \
     'this is not the right kind of file' ' *[0-9]*  A long name.program' \
     ' *[0-9]*  hello' 'This file is on the second disk, .*' '            new/'; do
     grep -q "^\[3\] $line\$" <<<"$output" || missing="$missing no line: $line."

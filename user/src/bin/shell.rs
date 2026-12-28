@@ -104,6 +104,8 @@ impl Typed {
 #[derive(Clone, Copy)]
 struct Program {
     name: Text,
+    /// What the user has typed: it says what the program may use.
+    command: Text,
     wants: Want,
     /// The pipe where its text goes, and the one that it reads from instead of the keyboard.
     to: Option<usize>,
@@ -487,7 +489,7 @@ impl Shell {
                 }
                 Ok(())
             }
-            ("list" | "show" | "write" | "copy" | "folder" | "remove", _) if command == "list" || argument != "" => {
+            ("list" | "show" | "write" | "copy" | "move" | "folder" | "remove", _) if command == "list" || argument != "" => {
                 Ok(self.file_command(command, argument)?)
             }
             ("run", rest) if rest != "" => self.run_line(rest),
@@ -513,6 +515,7 @@ impl Shell {
             ("show", path) if path != "" => self.at(path).and_then(|(files, path)| show(files, path)),
             ("write", rest) if rest != "" => self.write(rest),
             ("copy", rest) if rest != "" => self.copy(rest),
+            ("move", rest) if rest != "" => self.move_file(rest),
             ("folder", path) if path != "" => self.at(path).and_then(|(files, path)| files.make_folder(path)),
             ("remove", path) if path != "" => self.at(path).and_then(|(files, path)| files.remove(path)),
             _ => Ok(()),
@@ -552,7 +555,7 @@ impl Shell {
             };
             let name = part.trim().split(' ').next().unwrap_or("").rsplit('/').next().unwrap_or("");
             // They can already have asked us for something: we hear about that later.
-            self.programs[t] = Some(Program { name: Text::new(name), wants: Want::Nothing, to, from });
+            self.programs[t] = Some(Program { name: Text::new(name), command: Text::new(part.trim()), wants: Want::Nothing, to, from });
             if let Some(i) = from { self.pipes[i].reader = Some(t); }
             if let Some(i) = to { self.pipes[i] = Pipe { writer: Some(t), ..Pipe::EMPTY }; }
             (from, before) = (to, Some(t));
@@ -602,6 +605,25 @@ impl Shell {
         }
     }
 
+    /// `move FROM TO`: first there are two, so nothing gets lost if the power fails. Only for files.
+    fn move_file(&mut self, argument: &str) -> Result<(), FileError> {
+        let (from, to) = argument.split_once(' ').ok_or(FileError::NotFound)?;
+        // Then the copy would be the only one.
+        if Self::is_same_file(from, to.trim()) {
+            println!("both names are the same, but for large and small letters: nothing has changed");
+            return Ok(());
+        }
+        self.copy(argument)?;
+        self.at(from).and_then(|(files, path)| files.remove(path))
+    }
+
+    /// (FAT has the same file for large and small letters. So we rather do nothing in that case.)
+    fn is_same_file(a: &str, b: &str) -> bool {
+        let names = |p| str::split(p, '/').filter(|n| *n != "");
+        let same = |x: &str, y: &str| x.chars().flat_map(char::to_lowercase).eq(y.chars().flat_map(char::to_lowercase));
+        names(a).count() == names(b).count() && names(a).zip(names(b)).all(|(x, y)| same(x, y))
+    }
+
     /// The program with this number, or the only one there is.
     fn program(&self, number: &str) -> Option<usize> {
         let mut all = (0..MOST_PROGRAMS).filter(|t| self.programs[*t].is_some());
@@ -614,7 +636,7 @@ impl Shell {
     fn show_programs(&self) {
         for (t, p) in self.programs.iter().enumerate() {
             if let (Some(p), Some((pages, threads))) = (p, self.launcher.size(t)) {
-                println!("[{t}] {:<12} {:>8} KB {threads:>3} threads", p.name.as_str(), pages * 4);
+                println!("[{t}] {:<12} {:>8} KB {threads:>3} threads   {}", p.name.as_str(), pages * 4, p.command.as_str());
             }
         }
         println!("{} MB of memory are free", self.launcher.free_pages() / 256);
@@ -637,7 +659,7 @@ fn show(files: &mut Files, path: &str) -> Result<(), FileError> {
 }
 
 /// What the shell does itself.
-const COMMANDS: [&str; 11] = ["help", "programs", "stop", "front", "list", "show", "write", "copy", "folder", "remove", "run"];
+const COMMANDS: [&str; 12] = ["help", "programs", "stop", "front", "list", "show", "write", "copy", "move", "folder", "remove", "run"];
 
 fn help() {
     println!("NAME ...        runs this program. With & at the end, in the background");
@@ -648,13 +670,14 @@ fn help() {
     println!("                :PORT lets others connect to it");
     println!("A | B           gives what A prints to B, as in `primes 100 | find 7`");
     println!("A > FILE        saves it");
-    println!("programs        shows which programs are running");
+    println!("programs        shows which programs are running, and what they may use");
     println!("front [NUMBER]  brings one of them to the front, so that it gets the keys");
     println!("stop [NUMBER]   stops one of them");
     println!("list [FOLDER]   shows what is on the disk: programs are in `programs`");
     println!("show FILE       shows a text");
     println!("write FILE TEXT makes a file with this line");
     println!("copy FILE NEW   copies a file");
+    println!("move FILE NEW   gives a file another name or place");
     println!("folder NAME     makes a folder");
     println!("remove FILE     deletes a file or an empty folder");
     println!("fat:FILE        is on the second disk, for exchanging files with other computers");

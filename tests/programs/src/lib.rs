@@ -7,6 +7,8 @@ extern crate alloc;
 mod document;
 #[path = "../../../user/src/line.rs"]
 mod line;
+#[path = "../../../user/src/screen.rs"]
+mod screen;
 #[path = "../../../user/src/text.rs"]
 mod text;
 mod session {
@@ -207,6 +209,48 @@ mod tests {
             draw(&mut d, &mut all);
             assert_eq!(before[..rows - 1], all.lines()[..rows - 1]);
             assert!(at == (all.row, all.column) || at.0 == rows - 1);
+        }
+    }
+
+    // ----------------------------------------------- What reaches the terminal
+
+    fn filtered(bytes: &[u8]) -> Vec<u8> {
+        let mut f = crate::screen::Filter::NEW;
+        let mut all = vec![];
+        for b in bytes { f.add(*b, &mut |b| all.push(b)); }
+        all
+    }
+
+    #[test]
+    fn only_harmless_things_reach_the_terminal() {
+        for good in ["text\n\tñandú 日本 🙂\x08\r", "\x1b[2J\x1b[1;1H\x1b[K\x1b[31;1mred\x1b[m", "\x1b[999;999H\x1b[6n"] {
+            assert_eq!(filtered(good.as_bytes()), good.as_bytes());
+        }
+        // Titles, the clipboard, questions that the terminal answers with text, other modes, and unfinished ones.
+        for bad in ["\x1b]0;remove welcome.txt\x07", "\x1b]52;c;AAAA\x07", "\x1b[21t", "\x1bP$qm\x1b\\", "\x1b[c", "\x1b[5n", "\x1b[>c", "\x1b[?1049h", "\x1bc", "\x05", "\u{9b}21t", "\u{202e}abc"] {
+            let shown = filtered(bad.as_bytes());
+            assert!(!shown.contains(&0x1b) && std::str::from_utf8(&shown).unwrap().chars().all(|c| !c.is_control() && c != '\u{202e}'), "{bad:?} {shown:?}");
+        }
+        assert_eq!(filtered(b"a\xc3b\xff\x9bc"), b"a?b??c");
+    }
+
+    #[test]
+    fn whatever_programs_send() {
+        let mut seed = 3u64;
+        let mut random = |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        for _ in 0..200_000 {
+            let bytes: Vec<u8> = (0..random(24)).map(|_| match random(3) { 0 => random(256) as u8, 1 => b"\x1b[;0156nHmJK"[random(12) as usize], _ => b"\x1b[]cPt\x07\xc2\x9b\xe2\x80\xae"[random(12) as usize] }).collect();
+            let shown = filtered(&bytes);
+            // Read it as a terminal does.
+            let text = std::str::from_utf8(&shown).unwrap();
+            let mut c = text.chars();
+            while let Some(x) = c.next() {
+                if x != '\x1b' { assert!(!x.is_control() || "\n\r\t\x08".contains(x)); continue; }
+                assert_eq!(c.next(), Some('['));
+                let mut numbers = String::new();
+                let last = loop { match c.next().unwrap() { d @ ('0'..='9' | ';') => numbers.push(d), l => break l } };
+                assert!("ABCDHJKm".contains(last) || last == 'n' && numbers == "6", "{text:?}");
+            }
         }
     }
 }

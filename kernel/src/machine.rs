@@ -353,7 +353,8 @@ pub fn stop_time_slice() {
     set_timer();
 }
 
-/// Tell the clock server at this time, once. An alarm that another core still has stays.
+/// Tell the clock server at this time, once. This is only about our own core. If another one has lost its alarm, then
+/// its timer may still interrupt it once, which does no harm.
 pub fn set_alarm(at: u64) {
     this_core().alarm.store(at, Ordering::Relaxed);
     set_timer();

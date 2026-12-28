@@ -11,6 +11,7 @@
 #![no_main]
 
 use core::sync::atomic::Ordering::SeqCst;
+use user::screen::Filter;
 use user::{serial_port, stop, LiveView, Memory, Receiver, Sender, NEWS, PAGE_SIZE};
 
 const CLIENTS: Receiver = Receiver(0);
@@ -49,6 +50,8 @@ struct Screen {
     front: usize,
     /// Show who has printed what.
     shows_clients: bool,
+    /// What each client may show: see there.
+    filters: &'static mut [Filter; MAX_BADGE + 1],
 }
 
 fn put(byte: u8) {
@@ -57,25 +60,27 @@ fn put(byte: u8) {
 
 impl Screen {
     fn print(&mut self, client: usize, bytes: impl Iterator<Item = u8>) {
+        let mut filter = core::mem::replace(&mut self.filters[client], Filter::NEW);
+        for byte in bytes { filter.add(byte, &mut |b| self.show(client, b)); }
+        self.filters[client] = filter;
+    }
+
+    fn show(&mut self, client: usize, byte: u8) {
         let client = if client == self.front { SHELL } else { client };
-        for byte in bytes {
-            if client != self.last_client && !self.at_line_start {
-                put(b'\n'); // somebody else's line is unfinished
-                self.at_line_start = true;
-            }
-            self.last_client = client;
-            if self.at_line_start {
-                if client != KERNEL && self.shows_clients {
-                    // Programs that the shell has started look like the shell.
-                    let shown = if client > SERVERS { SHELL } else { client.min(PAGE_CLIENTS) };
-                    for b in [b'[', b'0' + shown as u8, b']', b' '] {
-                        put(b);
-                    }
-                }
-            }
-            put(byte);
-            self.at_line_start = byte == b'\n';
+        if client != self.last_client && !self.at_line_start {
+            put(b'\n'); // somebody else's line is unfinished
+            self.at_line_start = true;
         }
+        self.last_client = client;
+        if self.at_line_start && client != KERNEL && self.shows_clients {
+            // Programs that the shell has started look like the shell.
+            let shown = if client > SERVERS { SHELL } else { client.min(PAGE_CLIENTS) };
+            for b in [b'[', b'0' + shown as u8, b']', b' '] {
+                put(b);
+            }
+        }
+        put(byte);
+        self.at_line_start = byte == b'\n';
     }
 
     fn print_text(&mut self, client: usize, text: &mut Text) {
@@ -134,7 +139,9 @@ fn dirty_registers() {
 
 #[no_mangle]
 extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo: u64) -> ! {
-    let mut screen = Screen { at_line_start: true, last_client: 0, front: SHELL, shows_clients: demo != 0 };
+    static mut FILTERS: [Filter; MAX_BADGE + 1] = [Filter::NEW; MAX_BADGE + 1];
+    let filters = unsafe { &mut *(&raw mut FILTERS) };
+    let mut screen = Screen { at_line_start: true, last_client: 0, front: SHELL, shows_clients: demo != 0, filters };
     let log = KERNEL_LOG.live(1, false).unwrap();
     let mut printed = 0;
     static mut TEXTS: [Text; MAX_BADGE + 1] = [Text { bytes: [0; 128], length: 0 }; MAX_BADGE + 1];
