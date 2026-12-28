@@ -184,3 +184,8 @@ print, read what the user types, ask the clock server for the time and date, get
 borrow memory and more threads from the launcher: see `session` in the library, and `primes.rs`.
 
 `trial/` is the first experiment with Verus, kept for reference.
+
+## License
+
+[MIT](LICENSE). The libraries by others that the build downloads, such as `ring`, `rustls`, `smoltcp` and `vstd`, have
+their own licenses. They are not in this repository, but parts of them end up in the programs that it builds.
