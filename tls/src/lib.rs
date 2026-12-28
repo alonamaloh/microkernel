@@ -3,7 +3,7 @@
 //!
 //! The library rustls does the work, with ciphers from `ring`. Here we only move bytes between
 //! that and a connection of any kind. It runs in the program that wants to talk, so not even the
-//! network server sees the text.
+//! stack sees the text.
 #![no_std]
 
 extern crate alloc;

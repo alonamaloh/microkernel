@@ -1,9 +1,9 @@
-# The network in parts: the design
+# The network in parts
 
 > A program can only talk to the computers, and at the ports, that the user has named after it. That stays
 > true even if somebody has taken over the code that handles its connections.
 
-State: the rules for packets are written and verified (`src/lib.rs`). The programs still have to be split.
+State: done.
 
 ## The problem
 
@@ -26,8 +26,8 @@ address and port. So a stack cannot choose where it goes.
 
 - **Connect to ADDRESS at PORT**: TCP to exactly there, from ports that nobody else has. Only what comes from there
   to these ports comes back.
-- **Listen at PORT**: TCP from this port, but only to those who have sent us something there before, and never the
-  beginning of a new connection. So a program that serves others cannot call anybody.
+- **Listen at PORT**: TCP from this port, but only to computers that have sent us something there before, and never
+  the beginning of a new connection. So a program that serves others cannot call anybody.
 - **Names**: UDP to port 67 (DHCP), and to port 53 of the server that DHCP has told us.
 
 Packets that are in any way unusual are dropped: parts of larger ones, or with options in the IP header. We need
@@ -37,3 +37,15 @@ neither, and the rules stay simple.
 
 How large packets are, and when they are sent, can carry information. And a stack can send whatever it likes to the
 one computer that it may talk to. The rules are about *who*, not about *what*.
+
+## What stays unproved
+
+- **`user/src/bin/gate.rs`** (about 446 lines): the network card, and copying packets. It has to ask the library about each
+  packet, after it has copied it, and then send exactly that one.
+- **The launcher** asks the gate for the right that the user has named: it reads `HOST:PORT`, and gives the
+  program the right to ask the stack that is for that. `src/launch.rs` in `files/` only proves that it was a word
+  of the command line.
+- That we read packets as others do. The tests compare that with smoltcp, for two million damaged packets.
+
+We tried it, too: a stack that connects somewhere else on purpose gets there without the checks of the gate, and
+not with them.

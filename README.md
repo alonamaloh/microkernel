@@ -117,8 +117,8 @@ is in it, and can make narrower ones for others, such as for a folder further do
 for reading. Its theorem says that nobody ever gets a wider one like that. All else is up to
 whoever gives out handles. Our shell gives each program a folder of its own, `data/NAME`, and
 the files and folders that you name after it: only for reading, unless there is a `+` before
-the name. The network server works in the same way: a program can only connect to what you
-name, as in `fetch https://www.debian.org/`. Another shell could have users instead, or anything else.
+the name. It is the same in the network: a program can only connect to what you name, as in
+`fetch https://www.debian.org/`. Another shell could have users instead, or anything else.
 These handles are *final*: a program can neither pass them on nor have others made from them.
 
 `random/` is verified too: it makes random numbers with ChaCha20. The proof says that it computes
@@ -145,13 +145,17 @@ what the chain of proofs does not cover yet.
 
 `fat/` reads and writes disks with the FAT32 file system, for exchanging files with other computers. It
 is tested, but not verified, and it need not be trusted with anything else: only the server for the
-second disk uses it. The same is true of the library
-[smoltcp](https://github.com/smoltcp-rs/smoltcp), which `net.rs` uses for TCP/IP.
+second disk uses it. 
+
+`gate/` has the verified rules of the network. The library [smoltcp](https://github.com/smoltcp-rs/smoltcp) does TCP/IP,
+but nobody trusts it: each right to connect has a copy of it in a program of its own (`stack.rs`), and the *gate*
+looks at every packet. So if somebody finds a mistake in it, they only get the connection that they have anyway.
+See [gate/DESIGN.md](gate/DESIGN.md).
 
 `tls/` makes encrypted connections for `https`, with the libraries
 [rustls](https://github.com/rustls/rustls) and [ring](https://github.com/briansmith/ring) and Mozilla's
 list of certificate authorities, which is part of the program: updating it means building a new
-version. This runs in the program that wants to talk, so not even the network server sees the
+version. This runs in the program that wants to talk, so not even the stack sees the
 text. It needs random numbers and the date, and refuses to connect without them.
 
 Everything else in `kernel/` is trusted: `boot.s`, `machine.rs`, `cores.rs`, `mmu.rs`, `iommu.rs`, `pci.rs`, `programs.rs`,

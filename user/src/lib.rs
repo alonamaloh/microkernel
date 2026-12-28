@@ -1736,6 +1736,8 @@ impl Team {
 
 /// What the shell can ask of the launcher.
 pub mod launcher;
+pub mod gate;
+pub mod names;
 pub mod text;
 
 /// What programs from the disk can ask of the launcher, which starts them, and of the shell. It gives them slots
@@ -2104,16 +2106,24 @@ pub mod session {
     }
 }
 
-/// Connections to other computers, through the network server. As with files, the server
-/// lends us a buffer, which has our requests and its answers.
+/// Connections to other computers, through a stack: a program that does TCP/IP for us alone, and that
+/// can only go where we may. As with files, it lends us a buffer, which has our requests and its answers.
 pub mod network {
     use super::*;
 
     // Values of messages:
     pub const MEET: u64 = 0;
     pub const REQUEST: u64 = 1;
-    /// Get the capability for the handle that we have just made with `NARROW`.
-    pub const COLLECT: u64 = 2;
+
+    // What a stack finds in its slots, besides what all programs have: see stack.rs.
+    /// It receives here, from its program, the gate, and the clock.
+    pub const STACK_EVENTS: Receiver = Receiver(3);
+    /// This signal comes from the launcher: the program has ended.
+    pub const STACK_LEAVE: u64 = 1 << 1;
+    pub const STACK_GATE: u64 = 5;
+    pub const STACK_NAMES: u64 = 7;
+    /// Its own memory, to lend to the program.
+    pub const STACK_BUFFER: u64 = 8;
 
     // What a request asks for. Then come two numbers, with 8 bytes each.
     /// A port, and the length of the host's name, which comes after that. The answer is the
@@ -2131,12 +2141,6 @@ pub mod network {
     pub const CLOSE: u64 = 5;
     /// Our address: 4 bytes.
     pub const ADDRESS: u64 = 6;
-    /// Make a handle for somebody else that allows less than ours: the second number is the
-    /// length of a path. `connect/HOST/PORT` is for connections to there, `listen/PORT` for
-    /// connections from others, and shorter paths are for all that begins like that.
-    pub const NARROW: u64 = 7;
-    /// End the handle with this number, which has to come from ours, and its connections.
-    pub const WITHDRAW: u64 = 8;
     pub const DATA_AT: usize = 24;
 
     /// Larger answers are errors: this and the numbers in `NetError`.
@@ -2180,7 +2184,7 @@ pub mod network {
                 NetError::Unreachable => "the other computer does not accept this connection",
                 NetError::Closed => "the connection is closed",
                 NetError::TooMany => "there are too many connections",
-                NetError::BadRequest => "the network server does not understand this",
+                NetError::BadRequest => "the network does not understand this",
                 NetError::NotAllowed => "this connection is not allowed",
             })
         }
@@ -2222,21 +2226,6 @@ pub mod network {
                 Ok(m) => Err(NetError::from_number(m.value)),
                 Err(_) => Err(NetError::NoNetwork),
             }
-        }
-
-        /// Make a capability for somebody else, in our slot `into`, which allows only what
-        /// this path says: see `NARROW`. Returns a number for `withdraw`.
-        pub fn narrow(&mut self, path: &str, into: u64) -> Result<u64, NetError> {
-            let number = self.ask(NARROW, 0, path.len() as u64, path.as_bytes())?;
-            match self.server.call_into(COLLECT, self.reply, into) {
-                Ok(m) if m.value == 0 && m.gift => Ok(number as u64),
-                _ => Err(NetError::NoNetwork),
-            }
-        }
-
-        /// Nobody can use this any more, nor anything that was made from it.
-        pub fn withdraw(&mut self, number: u64) -> Result<(), NetError> {
-            self.ask(WITHDRAW, number, 0, &[]).map(|_| ())
         }
 
         /// Connect to a port of another computer, by its name or its address.

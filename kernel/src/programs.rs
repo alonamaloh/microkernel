@@ -37,7 +37,7 @@ const REPLY_TO_LAUNCHER: usize = 16;
 pub const TO_CLOCK: usize = 17;
 /// The network driver hears from its clients here, from the card, and about the time.
 pub const TO_NETWORK: usize = 18;
-const CLOCK_TO_NETWORK: usize = 19;
+const REPLY_TO_NAMES: usize = 19;
 // 20 is free.
 /// Whoever may receive here can switch the machine off, by acknowledging a "device".
 pub const POWER: usize = 21;
@@ -47,8 +47,9 @@ const TO_EXCHANGE_DISK: usize = 24;
 const REPLY_TO_EXCHANGE: usize = 25;
 const TO_EXCHANGE: usize = 26;
 const TO_LAUNCHER: usize = 27;
+const TO_NAMES: usize = 28;
 /// The others are spare.
-pub const USED_ENDPOINTS: usize = 28;
+pub const USED_ENDPOINTS: usize = 29;
 
 // ------------------------------------------------------------- Capabilities
 
@@ -312,20 +313,31 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
             send(TO_CONSOLE, 14),
             Supplies::range(Kind::Threads, network_space..network_space + 1),
             l.supplies.slots(BOOT_SLOTS),
-            // Its own memory, the pages for requests and answers, and buffers for packets.
-            l.supplies.memory(4096, false),
+            // Page tables for the card, the pages for requests and answers, and buffers for packets.
+            l.supplies.memory(16, false),
             page(free_page!(), true),
             page(free_page!(), true),
             registers(pci::Kind::Network),
             // It decides which badges there are, as the file server does.
             own(TO_NETWORK),
-            send(TO_CLOCK, 2),
-            own(CLOCK_TO_NETWORK),
+            // For each of 64 clients, what it shares with that.
+            l.supplies.memory(64 * 17, true),
+            None,
             l.supplies.memory(64, true),
             l.supplies.memory(64, true),
-            send(TO_RANDOMNESS, 2),
         ]);
-        l.add(image!("net"), 2, 16 * BOOT_SLOTS, caps).is = Role::NetworkDriver;
+        l.add(image!("gate"), 2, 16 * BOOT_SLOTS, caps).is = Role::NetworkDriver;
+
+        // This one finds the addresses of other computers. It is the gate's first client.
+        l.add(image!("names"), 2, 6 * BOOT_SLOTS, slots([
+            send(TO_CONSOLE, 16),
+            send(TO_NETWORK, 1),
+            own(REPLY_TO_NAMES),
+            // It lets the gate and the clock signal it there. (But the launcher owns this, and chooses badges.)
+            Some(Cap { grant: true, receive: true, ..send(TO_NAMES, 1).unwrap() }),
+            send(TO_CLOCK, 2),
+            send(TO_RANDOMNESS, 2),
+        ]));
     }
 
     // The launcher starts programs, and gives them parts of what it has. With the demo, the
@@ -347,7 +359,8 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
         l.supplies.slots(for_others),
         // Programs read what the user types: from the shell, which receives there.
         own_to_send(INPUT, 3),
-        None,
+        // It chooses the badges there: the numbers of rights at the gate.
+        if demo { None } else { own_to_send(TO_NAMES, 0) },
         // Everything on the disk, to pass on parts of that: badge 1 is the first handle.
         Some(Cap { grant: true, ..send(TO_FILES, 1).unwrap() }),
         own(REPLY_TO_LAUNCHER),
@@ -355,7 +368,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
         // 11 is for its files.
         None,
         // If nobody listened there, then the launcher would wait for ever.
-        if demo { None } else { Some(Cap { grant: true, ..send(TO_NETWORK, 1).unwrap() }) },
+        if demo { None } else { send(TO_NETWORK, 0) },
         // The same for the second disk.
         Some(Cap { grant: true, ..send(TO_EXCHANGE, 1).unwrap() }),
         own_to_send(TO_RANDOMNESS, 1),

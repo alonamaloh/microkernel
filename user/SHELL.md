@@ -45,4 +45,5 @@ a program more than the command line says.
 ## What stays unproved
 
 The launcher's system calls, as with the file server. That the shell passes on the command line that the
-user has typed. And the network: the same launcher gives out those rights, but its server is not proved.
+user has typed. And that the launcher asks the gate for the
+right computer and port: see `gate/DESIGN.md`.

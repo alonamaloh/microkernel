@@ -47,7 +47,7 @@ These steps from the theorems to the running system are not proved:
 - **`user/src/bin/files.rs`** (about 135 lines) makes the system calls for the library. It has to do what the
   library says at `Post`, and what `is_careful` and `fits` say. For example, it must answer whoever has
   sent the message, and must have taken back a buffer before the library looks at it.
-- **`user/src/bin/launcher.rs`** (about 405 lines) makes the system calls for starting and ending programs. It
+- **`user/src/bin/launcher.rs`** (about 577 lines) makes the system calls for starting and ending programs. It
   has to do what the library says at `Hands`, in `src/launch.rs`. For example, `give_file` must give exactly
   this right, to exactly this thread, without `GRANT`.
 - **`user/src/bin/disk.rs`** (about 221 lines), the disk driver, sets up the disk, and has to do what the library says at

@@ -7,8 +7,7 @@
 //! withdrawn, everything derived from it is gone too, and no number is ever used again.
 //!
 //! This knows nothing about disks. It only computes with paths. That the file system finds
-//! `a/b` inside of `a` is for others to show. (There are never any `..` in our paths.) The
-//! network server uses it too: there, a path is like `connect/example.com/80`.
+//! `a/b` inside of `a` is for others to show. (There are never any `..` in our paths.)
 //!
 //! Read it in this order:
 //!   1. Paths     what it means that one is within another

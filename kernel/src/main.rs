@@ -223,6 +223,9 @@ extern "C" fn kmain() -> ! {
     if let Some(t) = list.find(Role::Files) {
         assert!(k.is_only_server(t, TO_FILES), "somebody has power over the file server, or could hear what is sent to it");
     }
+    if let Some(t) = list.find(Role::NetworkDriver) {
+        assert!(k.is_only_server(t, TO_NETWORK), "somebody has power over the gate, or could hear what is sent to it");
+    }
     if let Some(t) = list.find(Role::Shell) {
         assert!(k.can_give_only(t, REPLY_TO_SHELL), "the shell could give rights to programs");
     }

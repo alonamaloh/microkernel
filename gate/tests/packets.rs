@@ -153,6 +153,13 @@ fn nobody_goes_elsewhere() {
         assert!(run(&mut gate, i, &mut a, &mut b, 100) > 0);
         assert_eq!(b.tcp().state(), tcp::State::Listen);
     }
+    // As long as nobody has found the address, there is nothing to send to.
+    let (mut gate, i) = new_gate(Rule::Connect { address: 0, port: 443 });
+    let (mut a, mut b) = (Computer::new(US, 1), Computer::new(THEM, 2));
+    b.tcp().listen(443).unwrap();
+    a.connect(THEM, 443, first(i) + 7);
+    assert!(run(&mut gate, i, &mut a, &mut b, 100) > 0);
+    assert_eq!(b.tcp().state(), tcp::State::Listen);
     // Not even from the port where it listens.
     let (mut gate, i) = new_gate(Rule::Listen { port: 80 });
     let (mut a, mut b) = (Computer::new(US, 1), Computer::new(THEM, 2));

@@ -9,7 +9,7 @@
 //!   1. Packets  what the bytes mean
 //!   2. Rules    who may send what, and who gets what
 //!   3. Code
-//!   4. Proofs
+//!   4. Requests  who may ask for which rights
 #![no_std]
 #![allow(non_shorthand_field_patterns)] // caused by the verus! macro
 
@@ -62,7 +62,8 @@ pub open spec fn read(b: Seq<u8>) -> Packet {
 /// What a client may do.
 #[derive(Clone, Copy, PartialEq, Eq, Structural)]
 pub enum Rule {
-    /// Connect to this address at this port, and nowhere else.
+    /// Connect to this address at this port, and nowhere else. The address is 0 as long as nobody has found
+    /// it: then it cannot send anything.
     Connect { address: u32, port: u16 },
     /// Let others connect to this port of ours.
     Listen { port: u16 },
@@ -75,7 +76,7 @@ pub const CLIENTS: usize = 64;
 /// Each has so many ports of its own, from here on. Nobody can listen at these.
 pub const FIRST_PORT: u16 = 49152;
 pub const PORTS: u16 = 256;
-/// Whoever listens can answer the last so many who have sent something.
+/// Whoever listens can answer so many other computers: those that have sent something last.
 pub const PEERS: usize = 64;
 
 pub const ASKS_FOR_ADDRESS: u16 = 68;
@@ -92,17 +93,17 @@ pub struct Client {
     /// Its number, which nobody else ever gets.
     pub badge: u64,
     pub rule: Rule,
-    /// Who has sent something to the port where it listens: address and port.
-    pub peers: [(u32, u16); PEERS],
-    /// How many there are, and which one we forget next.
+    /// Who has sent something to the port where it listens, and when, by the number of packets.
+    pub peers: [(u32, u64); PEERS],
+    /// How many there are, and how many packets have come.
     pub known: usize,
-    pub oldest: usize,
+    pub count: u64,
 }
 
 impl Client {
-    pub open spec fn knows(self, address: u32, port: u16) -> bool { exists|k: int| 0 <= k < self.known && #[trigger] self.peers@[k] == (address, port) }
+    pub open spec fn knows(self, address: u32) -> bool { exists|k: int| 0 <= k < self.known && (#[trigger] self.peers@[k]).0 == address }
 
-    pub open spec fn ok(self) -> bool { self.known <= PEERS && self.oldest < PEERS }
+    pub open spec fn ok(self) -> bool { self.known <= PEERS }
 }
 
 pub struct Gate {
@@ -117,12 +118,13 @@ pub struct Gate {
 /// WHO MAY SEND WHAT. Client `i` wants to send this packet.
 pub open spec fn may_leave(g: Gate, i: int, p: Packet) -> bool {
     g.clients@[i] matches Some(c) && match c.rule {
-        Rule::Connect { address, port } => p.is_tcp && g.address != 0 && p.from == g.address && is_port_of(i, p.from_port) && p.to == address && p.to_port == port,
+        Rule::Connect { address, port } => p.is_tcp && g.address != 0 && p.from == g.address && is_port_of(i, p.from_port) && address != 0 && p.to == address && p.to_port == port,
         // Only an answer, to somebody who has sent us something there.
-        Rule::Listen { port } => p.is_tcp && g.address != 0 && p.from == g.address && p.from_port == port && !p.begins && c.knows(p.to, p.to_port),
+        Rule::Listen { port } => p.is_tcp && g.address != 0 && p.from == g.address && p.from_port == port && !p.begins && c.knows(p.to),
         Rule::Names => !p.is_tcp && {
             ||| p.from_port == ASKS_FOR_ADDRESS && p.to_port == GIVES_ADDRESSES && (p.from == 0 || p.from == g.address)
-            ||| g.address != 0 && p.from == g.address && is_port_of(i, p.from_port) && g.names != 0 && p.to == g.names && p.to_port == GIVES_NAMES
+            // From any port: nobody else has UDP, and the more ports there are, the harder it is to forge an answer.
+            ||| g.address != 0 && p.from == g.address && g.names != 0 && p.to == g.names && p.to_port == GIVES_NAMES
         },
     }
 }
@@ -130,11 +132,11 @@ pub open spec fn may_leave(g: Gate, i: int, p: Packet) -> bool {
 /// WHO GETS WHAT. Is this packet from the network for client `i`?
 pub open spec fn is_for(g: Gate, i: int, p: Packet) -> bool {
     g.clients@[i] matches Some(c) && match c.rule {
-        Rule::Connect { address, port } => p.is_tcp && g.address != 0 && p.to == g.address && is_port_of(i, p.to_port) && p.from == address && p.from_port == port,
+        Rule::Connect { address, port } => p.is_tcp && g.address != 0 && p.to == g.address && is_port_of(i, p.to_port) && address != 0 && p.from == address && p.from_port == port,
         Rule::Listen { port } => p.is_tcp && g.address != 0 && p.to == g.address && p.to_port == port,
         Rule::Names => !p.is_tcp && {
             ||| p.to_port == ASKS_FOR_ADDRESS && p.from_port == GIVES_ADDRESSES
-            ||| g.address != 0 && p.to == g.address && is_port_of(i, p.to_port) && g.names != 0 && p.from == g.names && p.from_port == GIVES_NAMES
+            ||| g.address != 0 && p.to == g.address && g.names != 0 && p.from == g.names && p.from_port == GIVES_NAMES
         },
     }
 }
@@ -142,8 +144,8 @@ pub open spec fn is_for(g: Gate, i: int, p: Packet) -> bool {
 /// Which rules make sense.
 pub open spec fn is_good(r: Rule) -> bool {
     match r {
-        // Not nobody (0), nor many at once (from 224.0.0.0 on).
-        Rule::Connect { address, port } => port != 0 && 0 < address < 0xe000_0000,
+        // Not many computers at once (from 224.0.0.0 on).
+        Rule::Connect { address, port } => port != 0 && address < 0xe000_0000,
         Rule::Listen { port } => 0 < port < FIRST_PORT,
         Rule::Names => true,
     }
@@ -187,8 +189,18 @@ pub proof fn theorem_only_there(g: Gate, i: int, p: Packet)
     requires 0 <= i < CLIENTS, may_leave(g, i, p),
     ensures
         g.clients@[i]->0.rule matches Rule::Connect { address, port } ==> p.to == address && p.to_port == port,
-        g.clients@[i]->0.rule is Listen ==> !p.begins && g.clients@[i]->0.knows(p.to, p.to_port),
+        g.clients@[i]->0.rule is Listen ==> !p.begins && g.clients@[i]->0.knows(p.to),
         !(g.clients@[i]->0.rule is Names) ==> p.is_tcp && p.from == g.address,
+{
+}
+
+/// EVERYBODY CAN BE ANSWERED. Client `i` has just got packet `p`. Then it may send one back to where that came
+/// from. (Unless it listens, and wants to begin a new connection.)
+pub proof fn theorem_can_answer(new: Gate, old: Gate, i: int, p: Packet, answer: Packet)
+    requires
+        0 <= i < CLIENTS, is_for(old, i, p), is_known_now(new, old, i, p), new.address == old.address, new.names == old.names,
+        answer.is_tcp == p.is_tcp && answer.from == new.address && answer.from_port == p.to_port && answer.to == p.from && answer.to_port == p.from_port && !answer.begins,
+    ensures may_leave(new, i, answer),
 {
 }
 
@@ -244,7 +256,7 @@ fn makes_sense(r: Rule) -> (b: bool)
     ensures b == is_good(r),
 {
     match r {
-        Rule::Connect { address, port } => port != 0 && 0 < address && address < 0xe000_0000,
+        Rule::Connect { address, port } => port != 0 && address < 0xe000_0000,
         Rule::Listen { port } => 0 < port && port < FIRST_PORT,
         Rule::Names => true,
     }
@@ -261,38 +273,66 @@ fn go_together(r: Rule, q: Rule) -> (b: bool)
 }
 
 impl Client {
-    fn has_met(&self, address: u32, port: u16) -> (b: bool)
+    fn find(&self, address: u32) -> (r: Option<usize>)
         requires self.ok(),
-        ensures b == self.knows(address, port),
+        ensures match r { Some(k) => k < self.known && self.peers@[k as int].0 == address, None => !self.knows(address) },
     {
         let mut k = 0;
         while k < self.known
-            invariant k <= self.known, self.ok(), forall|l: int| 0 <= l < k ==> #[trigger] self.peers@[l] != (address, port),
+            invariant k <= self.known, self.ok(), forall|l: int| 0 <= l < k ==> (#[trigger] self.peers@[l]).0 != address,
             decreases self.known - k,
         {
-            if self.peers[k].0 == address && self.peers[k].1 == port { return true; }
+            if self.peers[k].0 == address { return Some(k); }
             k += 1;
         }
-        false
+        None
     }
 
-    /// Remember this one, and forget the oldest if there is no room.
-    fn meet(&mut self, address: u32, port: u16)
+    fn has_met(&self, address: u32) -> (b: bool)
+        requires self.ok(),
+        ensures b == self.knows(address),
+    {
+        let r = self.find(address);
+        assert(r matches Some(k) ==> self.peers@[k as int].0 == address);
+        r.is_some()
+    }
+
+    /// Of whom have we heard nothing for the longest time?
+    fn quietest(&self) -> (k: usize)
+        ensures k < PEERS, forall|l: int| 0 <= l < PEERS ==> self.peers@[k as int].1 <= (#[trigger] self.peers@[l]).1,
+    {
+        let mut k = 0;
+        let mut l = 1;
+        while l < PEERS
+            invariant k < PEERS, 1 <= l <= PEERS, forall|m: int| 0 <= m < l ==> self.peers@[k as int].1 <= (#[trigger] self.peers@[m]).1,
+            decreases PEERS - l,
+        {
+            if self.peers[l].1 < self.peers[k].1 { k = l; }
+            l += 1;
+        }
+        k
+    }
+
+    /// Remember this one, and forget somebody else if there is no room.
+    fn meet(&mut self, address: u32)
         requires old(self).ok(),
         ensures
-            final(self).ok(), final(self).rule == old(self).rule, final(self).badge == old(self).badge, final(self).knows(address, port),
-            forall|a: u32, p: u16| #[trigger] final(self).knows(a, p) ==> old(self).knows(a, p) || a == address && p == port,
+            final(self).ok(), final(self).rule == old(self).rule, final(self).badge == old(self).badge, final(self).knows(address),
+            forall|a: u32| #[trigger] final(self).knows(a) ==> old(self).knows(a) || a == address,
     {
-        if self.has_met(address, port) { return; }
         let ghost before = *self;
-        let k = if self.known < PEERS { self.known } else { self.oldest };
-        self.peers[k] = (address, port);
-        if self.known < PEERS { self.known += 1; } else { self.oldest = if self.oldest + 1 < PEERS { self.oldest + 1 } else { 0 }; }
+        if self.count < u64::MAX { self.count += 1; }
+        let k = match self.find(address) {
+            Some(k) => k,
+            None => if self.known < PEERS { self.known } else { self.quietest() },
+        };
+        self.peers[k] = (address, self.count);
+        if k == self.known { self.known += 1; }
         proof {
-            assert(self.peers@[k as int] == (address, port));
-            assert forall|a: u32, p: u16| #[trigger] self.knows(a, p) implies before.knows(a, p) || a == address && p == port by {
-                let l = choose|l: int| 0 <= l < self.known && #[trigger] self.peers@[l] == (a, p);
-                if l != k { assert(before.peers@[l] == (a, p)); }
+            assert(self.peers@[k as int].0 == address);
+            assert forall|a: u32| #[trigger] self.knows(a) implies before.knows(a) || a == address by {
+                let l = choose|l: int| 0 <= l < self.known && (#[trigger] self.peers@[l]).0 == a;
+                if l != k { assert(before.peers@[l].0 == a); }
             }
         }
     }
@@ -358,7 +398,7 @@ impl Gate {
         let Some(f) = free else { return None };
         let badge = self.next;
         self.next = self.next + 1;
-        self.clients[f] = Some(Client { badge, rule, peers: [(0, 0); PEERS], known: 0, oldest: 0 });
+        self.clients[f] = Some(Client { badge, rule, peers: [(0, 0); PEERS], known: 0, count: 0 });
         assert(self.is_at(badge, f as int));
         assert(self.clients@ =~= old(self).clients@.update(f as int, self.clients@[f as int]));
         assert(is_new(*self, *old(self), f as int, badge, rule));
@@ -385,10 +425,10 @@ impl Gate {
         let Some(c) = &self.clients[i] else { return false };
         let is_from_us = self.address != 0 && p.from == self.address;
         match c.rule {
-            Rule::Connect { address, port } => p.is_tcp && is_from_us && is_my_port(i, p.from_port) && p.to == address && p.to_port == port,
-            Rule::Listen { port } => p.is_tcp && is_from_us && p.from_port == port && !p.begins && c.has_met(p.to, p.to_port),
+            Rule::Connect { address, port } => p.is_tcp && is_from_us && is_my_port(i, p.from_port) && address != 0 && p.to == address && p.to_port == port,
+            Rule::Listen { port } => p.is_tcp && is_from_us && p.from_port == port && !p.begins && c.has_met(p.to),
             Rule::Names => !p.is_tcp && (p.from_port == ASKS_FOR_ADDRESS && p.to_port == GIVES_ADDRESSES && (p.from == 0 || p.from == self.address)
-                || is_from_us && is_my_port(i, p.from_port) && self.names != 0 && p.to == self.names && p.to_port == GIVES_NAMES),
+                || is_from_us && self.names != 0 && p.to == self.names && p.to_port == GIVES_NAMES),
         }
     }
 
@@ -399,10 +439,10 @@ impl Gate {
         let Some(c) = &self.clients[i] else { return false };
         let is_to_us = self.address != 0 && p.to == self.address;
         match c.rule {
-            Rule::Connect { address, port } => p.is_tcp && is_to_us && is_my_port(i, p.to_port) && p.from == address && p.from_port == port,
+            Rule::Connect { address, port } => p.is_tcp && is_to_us && is_my_port(i, p.to_port) && address != 0 && p.from == address && p.from_port == port,
             Rule::Listen { port } => p.is_tcp && is_to_us && p.to_port == port,
             Rule::Names => !p.is_tcp && (p.to_port == ASKS_FOR_ADDRESS && p.from_port == GIVES_ADDRESSES
-                || is_to_us && is_my_port(i, p.to_port) && self.names != 0 && p.from == self.names && p.from_port == GIVES_NAMES),
+                || is_to_us && self.names != 0 && p.from == self.names && p.from_port == GIVES_NAMES),
         }
     }
 
@@ -425,7 +465,7 @@ impl Gate {
             if self.is_mine(i, &p) {
                 if let Some(mut c) = self.clients[i] {
                     if let Rule::Listen { .. } = c.rule {
-                        c.meet(p.from, p.from_port);
+                        c.meet(p.from);
                         self.clients[i] = Some(c);
                     }
                 }
@@ -452,8 +492,179 @@ pub open spec fn is_known_now(new: Gate, old: Gate, i: int, p: Packet) -> bool {
     &&& old.clients@[i] is Some && new.clients@[i] is Some
     &&& ({
         let (c, d) = (old.clients@[i]->0, new.clients@[i]->0);
-        c.badge == d.badge && c.rule == d.rule && forall|a: u32, q: u16| #[trigger] d.knows(a, q) ==> c.knows(a, q) || a == p.from && q == p.from_port
+        &&& c.badge == d.badge && c.rule == d.rule && forall|a: u32| #[trigger] d.knows(a) ==> c.knows(a) || a == p.from
+        // So it can answer: see `theorem_can_answer`.
+        &&& c.rule is Listen ==> d.knows(p.from)
     })
+}
+
+// ------------------------------------------------------------ 4. Requests
+
+/// The launcher has this number. Nobody else can get it: new ones begin with 1.
+pub const LAUNCHER: u64 = 0;
+
+// The kind of a request is in the upper 8 bits. What it is about is in the other 56.
+pub const IN: u64 = 1;
+pub const OUT: u64 = 2;
+pub const WAKE: u64 = 3;
+pub const SEND: u64 = 4;
+pub const RULE: u64 = 5;
+pub const ADDRESS: u64 = 6;
+pub const FIRST: u64 = 7;
+pub const HARDWARE: u64 = 8;
+// Only from whoever asks for names:
+pub const OUR_ADDRESS: u64 = 9;
+pub const ROUTER: u64 = 10;
+pub const SERVER: u64 = 11;
+pub const FOUND: u64 = 12;
+// Only from the launcher:
+pub const CONNECT: u64 = 13;
+pub const LISTEN: u64 = 14;
+pub const REMOVE: u64 = 15;
+
+pub const REFUSED: u64 = 0xffff_ffff_ffff_ffff;
+
+/// What to do for a request.
+#[derive(Clone, Copy)]
+pub enum Reply {
+    /// Answer with this number.
+    Number(u64),
+    /// With this one, which belongs to a new client, and the right to send messages with it.
+    New(u64),
+    /// Client `i` wants the memory for what arrives, or for what it sends.
+    In(usize),
+    Out(usize),
+    /// This capability is for telling client `i` that something has arrived.
+    Wake(usize),
+    /// Client `i` has put a packet there, with so many bytes.
+    Packet(usize, usize),
+    /// Client `i` is gone. Its number was this one.
+    Gone(usize),
+    /// We know our network now: our address with the length of its prefix, or the router.
+    Near(u32, u32),
+    Router(u32),
+}
+
+/// The right of client `i`, if there is one.
+pub open spec fn rule_of(g: Gate, i: int) -> Option<Rule> { match g.clients@[i] { Some(c) => Some(c.rule), None => None } }
+
+/// Is this number for the one who asks for names?
+pub open spec fn is_names(g: Gate, badge: u64) -> bool { exists|i: int| #[trigger] g.is_at(badge, i) && rule_of(g, i) == Some(Rule::Names) }
+
+/// WHO MAY CHANGE RIGHTS. A request with this number has turned `old` into `new`. Then nobody has got a right, or
+/// another one, except in these ways.
+pub open spec fn is_allowed(new: Gate, old: Gate, badge: u64) -> bool {
+    &&& forall|i: int| 0 <= i < CLIENTS && #[trigger] rule_of(new, i) != rule_of(old, i) ==> {
+            // The launcher gives rights, and ends them.
+            ||| badge == LAUNCHER && (rule_of(old, i) is None || rule_of(new, i) is None)
+            // Names can find an address for somebody who has none yet. The port stays.
+            ||| is_names(old, badge) && (rule_of(old, i) matches Some(Rule::Connect { address: 0, port }) && rule_of(new, i) matches Some(Rule::Connect { port: p, .. }) && p == port)
+        }
+    // Only names can say who we are, and who knows names.
+    &&& new.address != old.address || new.names != old.names ==> is_names(old, badge)
+}
+
+impl Gate {
+    /// This address has been found for the client with this number, if it still waits for one.
+    fn found(&mut self, badge: u64, address: u32) -> (done: bool)
+        requires old(self).ok(),
+        ensures
+            final(self).ok(), final(self).address == old(self).address, final(self).names == old(self).names, final(self).next == old(self).next,
+            forall|i: int| 0 <= i < CLIENTS && #[trigger] rule_of(*final(self), i) != rule_of(*old(self), i) ==>
+                (rule_of(*old(self), i) matches Some(Rule::Connect { address: 0, port }) && rule_of(*final(self), i) matches Some(Rule::Connect { port: p, .. }) && p == port),
+    {
+        let Some(i) = self.find(badge) else { return false };
+        let Some(mut c) = self.clients[i] else { return false };
+        if let Rule::Connect { address: old_address, port } = c.rule {
+            if old_address != 0 || address == 0 || address >= 0xe000_0000 { return false; }
+            c.rule = Rule::Connect { address, port };
+            self.clients[i] = Some(c);
+            return true;
+        }
+        false
+    }
+
+    /// Decide about a request. Most of them change nothing here.
+    pub fn serve(&mut self, badge: u64, message: u64) -> (r: Reply)
+        requires old(self).ok(),
+        ensures
+            final(self).ok(), is_allowed(*final(self), *old(self), badge),
+            // What is about memory and packets is for the client itself.
+            match r {
+                Reply::In(i) | Reply::Out(i) | Reply::Wake(i) => old(self).is_at(badge, i as int),
+                Reply::Packet(i, n) => old(self).is_at(badge, i as int) && n <= 0xffff,
+                Reply::New(b) => badge == LAUNCHER && b == old(self).next,
+                Reply::Gone(i) => badge == LAUNCHER && i < CLIENTS && final(self).clients@[i as int] is None,
+                _ => true,
+            },
+    {
+        let kind = message / 0x100_0000_0000_0000;
+        let about = message % 0x100_0000_0000_0000;
+        let low = (about % 0x1_0000_0000) as u32;
+        let port = (about % 0x1_0000) as u16;
+        if badge == LAUNCHER {
+            if kind == CONNECT || kind == LISTEN {
+                let rule = if kind == CONNECT { Rule::Connect { address: (about / 0x1_0000 % 0x1_0000_0000) as u32, port } } else { Rule::Listen { port } };
+                return match self.add(rule) {
+                    Some(b) => {
+                        proof {
+                            let i = choose|i: int| #[trigger] is_new(*self, *old(self), i, b, rule);
+                            assert(is_new(*self, *old(self), i, b, rule));
+                        }
+                        Reply::New(b)
+                    }
+                    None => Reply::Number(REFUSED),
+                };
+            }
+            if kind == REMOVE {
+                if let Some(i) = self.find(about) {
+                    // Names has to stay.
+                    if let Some(c) = &self.clients[i] {
+                        if let Rule::Names = c.rule { return Reply::Number(REFUSED); }
+                    }
+                    self.remove(i);
+                    return Reply::Gone(i);
+                }
+            }
+            return Reply::Number(REFUSED);
+        }
+        let Some(i) = self.find(badge) else { return Reply::Number(REFUSED) };
+        let rule = match &self.clients[i] { Some(c) => c.rule, None => return Reply::Number(REFUSED) };
+        assert(self.is_at(badge, i as int));
+        if kind == IN { return Reply::In(i); }
+        if kind == OUT { return Reply::Out(i); }
+        if kind == WAKE { return Reply::Wake(i); }
+        if kind == SEND { return if about <= 0xffff { Reply::Packet(i, about as usize) } else { Reply::Number(REFUSED) }; }
+        if kind == ADDRESS { return Reply::Number(self.address as u64); }
+        if kind == FIRST {
+            assert(PORTS * i <= 256 * 63) by (nonlinear_arith) requires i <= 63, PORTS == 256;
+            return Reply::Number(FIRST_PORT as u64 + PORTS as u64 * i as u64);
+        }
+        if kind == RULE {
+            return Reply::Number(match rule {
+                Rule::Listen { port } => 0x1_0000_0000_0000 + port as u64,
+                Rule::Connect { address, port } => 0x2_0000_0000_0000 + address as u64 * 0x1_0000 + port as u64,
+                Rule::Names => 0,
+            });
+        }
+        if let Rule::Names = rule {
+            assert(is_names(*old(self), badge)) by { assert(rule_of(*old(self), i as int) == Some(Rule::Names)); }
+            if kind == OUR_ADDRESS {
+                let address = (about / 0x100 % 0x1_0000_0000) as u32;
+                let names = self.names;
+                self.configure(address, names);
+                return Reply::Near(address, (about % 0x100) as u32);
+            }
+            if kind == SERVER {
+                let address = self.address;
+                self.configure(address, low);
+                return Reply::Number(0);
+            }
+            if kind == ROUTER { return Reply::Router(low); }
+            if kind == FOUND { return Reply::Number(if self.found(about / 0x1_0000_0000, low) { 0 } else { REFUSED }); }
+        }
+        Reply::Number(REFUSED)
+    }
 }
 
 } // verus!

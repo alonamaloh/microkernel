@@ -17,10 +17,12 @@ understands, such as:
 - [ ] For files: from the shell, through the file server and the kernel, down to the disk. This
       is proved for the file server and the kernel together, for every run of the machine. Missing are
       the system calls of the file server, the launcher and the disk driver: see `files/DESIGN.md`.
-- [ ] For the network: a program only connects to what the user has named
+- [ ] For the network: a program only connects to what the user has named. The rules for packets are proved, and
+      the kernel keeps programs apart. Missing are the gate's network card, and how the launcher asks for rights:
+      see `gate/DESIGN.md`.
 - [ ] For secrets: what is sent with `https` can only be read by the computer with that name
 
-For the other two, we have only pieces: the theorems about the kernel, and the rule in `handles/`.
+For secrets, we have only pieces.
 
 ## 1. Promises that the kernel does not make
 
@@ -52,7 +54,7 @@ If something here is wrong, then they may not be true for the real machine.
   | `iommu.rs`, `pci.rs` | 200 | A device reaches memory that it should not. (What we write into the IOMMU's tables, and when, is proved: `streams.rs`) |
   | `device_tree.rs`, `log.rs` | 180 | We misunderstand the machine, or a message gets lost |
   | `main.rs` | 343 | What the verified part decides is not what happens |
-  | `programs.rs` | 327 | It is the policy: somebody gets too many rights at the start. (Verified code checks that nobody has power over the file server, and that the shell can give nothing to programs.) |
+  | `programs.rs` | 327 | It is the policy: somebody gets too many rights at the start. (Verified code checks that nobody has power over the file server or the gate, and that the shell can give nothing to programs.) |
 
 - [ ] **Our description of the hardware**, in the verified files: what the MMU does with a table,
       what the MMU and the IOMMU remember, and what a core or a device can do between two system
@@ -67,7 +69,7 @@ If something here is wrong, then they may not be true for the real machine.
 
 The kernel keeps them apart, whatever they do. But each can damage what it has been trusted with.
 
-- [ ] **The launcher** (405): what it gives to which program is proved, and that threads are empty in between. Only its
+- [ ] **The launcher** (577): what it gives to which program is proved, and that threads are empty in between. Only its
       system calls are left. If they are wrong, a program could get what is meant for another, or see what
       another has left in memory.
 - [ ] **The shell** (419): it speaks for the user, so it can change all files, or run another command than the one
@@ -81,9 +83,13 @@ The kernel keeps them apart, whatever they do. But each can damage what it has b
       there. Tested against macOS, and with simulated power failures.
 - [ ] **`tools/disk`** (130), the program for the Mac: it uses the verified library too.
 - [ ] **The library for all programs**, `user/src/lib.rs` (1,625). Some of it is `unsafe`.
-- [ ] **The network server** (673) **and smoltcp** (about 41,000): they could let a program connect
-      to somewhere else, or show it the data of another. With `https`, they can only cut
-      connections, not read or change them.
+- [ ] **The gate** (446) has the network card. Which packet may leave, and whom one is for, is proved: see
+      `gate/DESIGN.md`. The card and copying packets are left. If they are wrong, a program could reach other
+      computers, or get packets of others.
+- [ ] **Stacks** (406) **and `names.rs`** (276) **with smoltcp** (about 41,000): each program has a stack of its own,
+      which can only talk to where the program may connect anyway. If somebody takes over a stack, they have that
+      connection. If somebody takes over `names.rs`, then names lead to the wrong computers. The network could
+      always do that: only `https` notices.
 - [ ] **Console, keyboard, clock and randomness servers** (295 together). They see what is typed and
       printed, wake others up, tell the date, and pass on the seed.
 - [ ] **How servers use verified libraries.** `queue/`, `handles/` and `random/` are proved. That

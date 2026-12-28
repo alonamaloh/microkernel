@@ -138,9 +138,6 @@ fn check_network(word: &str) {
     for p in [80, port] {
         assert_eq!(network.listen(p), Err(NetError::NotAllowed));
     }
-    for number in 0..2000 {
-        assert_eq!(network.withdraw(number), Err(NetError::NotAllowed));
-    }
     // The third argument allows nothing.
     assert_eq!(session::given_network(2).err(), Some(NetError::NotAllowed));
     let c = network.connect(host, port).unwrap();

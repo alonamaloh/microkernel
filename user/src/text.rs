@@ -41,14 +41,7 @@ impl Text {
     }
 
     /// Up to 7 characters from here on, as an answer to a program.
-    pub fn part(&self, from: usize) -> u64 {
-        let rest = &self.bytes[from.min(self.length)..self.length];
-        let mut word = [0; 8];
-        let n = rest.len().min(7);
-        word[..n].copy_from_slice(&rest[..n]);
-        word[7] = n as u8;
-        u64::from_le_bytes(word) | if n == rest.len() { LAST_PART } else { 0 }
-    }
+    pub fn part(&self, from: usize) -> u64 { part(&self.bytes[..self.length], from) }
 }
 
 impl core::fmt::Write for Text {
@@ -56,4 +49,14 @@ impl core::fmt::Write for Text {
         self.add(s);
         Ok(())
     }
+}
+
+/// Up to 7 characters of this text from here on, how many there are, and whether these are the last.
+pub fn part(text: &[u8], from: usize) -> u64 {
+    let rest = &text[from.min(text.len())..];
+    let mut word = [0; 8];
+    let n = rest.len().min(7);
+    word[..n].copy_from_slice(&rest[..n]);
+    word[7] = n as u8;
+    u64::from_le_bytes(word) | if n == rest.len() { LAST_PART } else { 0 }
 }

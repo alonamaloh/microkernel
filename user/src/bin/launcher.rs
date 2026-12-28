@@ -16,10 +16,12 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::net::Ipv4Addr;
 use core::str::from_utf8;
 use files::launch::{self, Event, Hands};
 use user::launcher::{RunError, FAILED};
-use user::network::Network;
+use user::network::{BUFFER_PAGES, STACK_BUFFER, STACK_EVENTS, STACK_GATE, STACK_LEAVE, STACK_NAMES};
+use user::{gate, names};
 use user::session::{self, network_argument, Heap, ALL_SLOTS, GIVEN, INPUT_SLOT, LAST_PART, MOST_GIVEN};
 use user::{give_up, println, revoke, stop, Endpoints, FileError, Files, Gift};
 use user::{Loaded, Memory, Receiver, Sender, Slots, Thread, Threads};
@@ -38,14 +40,17 @@ const FILE_SERVER: Sender = Sender(8);
 const FILE_REPLY: Receiver = Receiver(9);
 const CLOCK: u64 = 10;
 const FILE_BUFFER: u64 = 11;
-const NETWORK: Sender = Sender(12);
+/// Whoever has the network card, and whoever finds addresses: see gate/DESIGN.md.
+const GATE: Sender = Sender(12);
+const NAMES: Sender = Sender(7);
 /// We only ask one server at a time, so the answers can all come to the same place.
 const NETWORK_REPLY: Receiver = FILE_REPLY;
 /// The second disk, for exchanging files with other computers.
 const EXCHANGE_SERVER: Sender = Sender(13);
 const RANDOMNESS: u64 = 14;
 // (Slot 15 is special: see `LAST_WORDS`.)
-const NETWORK_BUFFER: u64 = 16;
+/// A right from the gate, on its way to a stack.
+const NEW_RIGHT: u64 = 16;
 const EXCHANGE_BUFFER: u64 = 17;
 /// What the shell may use on the two disks.
 const FOR_SHELL: [u64; 2] = [18, 19];
@@ -59,6 +64,8 @@ const ITS_ENDPOINT: u64 = 1;
 const ITS_PIECES: u64 = 2; // and 8 more
 /// For the capability to answer it later.
 const ITS_REPLY: u64 = 11;
+/// Or, if it is a stack: where it hears from its program and the gate.
+const STACK_EVENTS_OF: u64 = 11;
 
 // Who sends us something, by badge.
 const FROM_SHELL: u64 = 1;
@@ -69,14 +76,15 @@ const DATA: &str = "data";
 
 // These are the sizes of our tables. What we really have depends on the machine.
 const MOST_THREADS: usize = 256;
+/// Threads for TCP/IP, one for each right to connect. Their numbers come after those of programs.
+const MOST_STACKS: usize = 64;
 const MOST_PIECES: usize = 512;
 /// What nobody has can lie between all others.
-const MOST_FREE: usize = MOST_PIECES + 2 * MOST_THREADS + 2;
+const MOST_FREE: usize = MOST_PIECES + 2 * (MOST_THREADS + MOST_STACKS) + 2;
 const MOST_SPARE: usize = 1024;
 
 // Where we map things, as page numbers.
 const FILE_BUFFER_AT: usize = 0;
-const NETWORK_BUFFER_AT: usize = 0x100;
 const EXCHANGE_BUFFER_AT: usize = 0x180;
 const IMAGE_AT: usize = 0x10_0000;
 const LOADING_AT: usize = 0x20_0000;
@@ -89,6 +97,8 @@ const HEAP_PAGES: usize = 64;
 
 // The library, and those who ask us, have to mean the same with these numbers.
 const _: () = {
+    // Our own signals to stacks have the badge 1: see `endpoints.open` below.
+    assert!(STACK_LEAVE == 1 << 1);
     use user::launcher as l;
     assert!(session::MEMORY == launch::MEMORY && session::ENTRY == launch::ENTRY && session::HELPER == launch::HELPER);
     assert!(session::WAIT == launch::WAIT && session::ARGUMENTS == launch::ARGUMENTS && session::FAILED == launch::NO_ANSWER);
@@ -167,6 +177,22 @@ impl FreeMemory {
 
 // ------------------------------------------------------------------- Programs
 
+/// It comes with us, not from the disk. So nobody can replace it.
+static STACK: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/images/stack"));
+
+/// A stack that runs, for one right to connect.
+struct Stack {
+    /// The number of this right at the gate.
+    number: u64,
+    /// Where it lets others connect, if it does.
+    listens: Option<u16>,
+    loaded: Loaded,
+    /// For its program and itself.
+    buffer: Memory,
+    /// Its program has ended. It still sends what it has.
+    is_leaving: bool,
+}
+
 /// A program that we have read, and where it will be.
 struct Prepared {
     file: Memory,
@@ -176,6 +202,8 @@ struct Prepared {
 
 struct Launcher {
     threads: Threads,
+    /// How many of them are for programs. The others are for stacks.
+    programs: usize,
     spare: Spare,
     free: FreeMemory,
     /// So many pages are only for starting programs. Nobody can borrow them.
@@ -192,7 +220,9 @@ struct Launcher {
     replies: [(u64, bool); MOST_THREADS],
     files: Option<Files>,
     exchange: Option<Files>,
-    network: Option<Network>,
+    stacks: [Option<Stack>; MOST_STACKS],
+    /// How many of these there can be.
+    room_for_stacks: usize,
     /// Which of `FOR_SHELL` are there?
     has_disk: [bool; 2],
 }
@@ -258,6 +288,95 @@ impl Launcher {
         Ok(Gift { slot, rights: SEND })
     }
 
+    // ---------------------------------------------------------------- Network
+
+    /// Ask the gate for a right. It comes into `NEW_RIGHT`. Returns its number.
+    fn new_right(&mut self, host: &str, port: u16) -> Option<u64> {
+        let (kind, address) = match host {
+            "" => (gate::LISTEN, 0),
+            // If this is a name, then somebody else will find the address.
+            _ => (gate::CONNECT, host.parse::<Ipv4Addr>().map_or(0, u32::from)),
+        };
+        let message = kind << 56 | (address as u64) << 16 | port as u64;
+        let ask = || GATE.call_into(message, NETWORK_REPLY, NEW_RIGHT).ok().filter(|m| m.gift).map(|m| m.value);
+        ask().or_else(|| {
+            // Perhaps somebody who listened there has just ended, but not quite.
+            let old = (0..MOST_STACKS).find(|i| self.stacks[*i].as_ref().is_some_and(|s| s.is_leaving && s.listens == Some(port) && host == ""))?;
+            self.end_stack(old);
+            ask()
+        })
+    }
+
+    fn end_right(&mut self, number: u64) {
+        let _ = NAMES.call(names::FORGET << 56 | number, NETWORK_REPLY);
+        let _ = GATE.call(gate::REMOVE << 56 | number, NETWORK_REPLY);
+    }
+
+    fn start_stack(&mut self, place: usize, number: u64, host: &str, port: u16) -> Option<()> {
+        if host != "" {
+            for part in host.as_bytes().chunks(7) {
+                let mut word = [0; 8];
+                word[..part.len()].copy_from_slice(part);
+                NAMES.call(names::TEXT << 56 | u64::from_le_bytes(word), NETWORK_REPLY).ok()?;
+            }
+            NAMES.call(names::BIND << 56 | number, NETWORK_REPLY).ok().filter(|r| *r == 0)?;
+        }
+        let memory = self.free.take(user::pages_for(STACK)?, &mut self.spare)?;
+        let Some(buffer) = self.free.take(BUFFER_PAGES, &mut self.spare) else {
+            self.free.put_back(memory, &mut self.spare);
+            return None;
+        };
+        buffer.write(buffer.good_place(IMAGE_AT)).unwrap().fill(0);
+        let t = self.programs + place;
+        self.equip(t);
+        let (thread, badge) = (self.thread(t), FROM_PROGRAMS + t as u64);
+        let to_send = |slot| Gift { slot, rights: SEND };
+        let everything = SEND | RECEIVE | GRANT;
+        thread.give_with_badge(to_send(CONSOLE), badge, 0).unwrap();
+        thread.give_with_badge(to_send(CLOCK), badge, 1).unwrap();
+        thread.give(Gift { slot: slot_of(t, ITS_ENDPOINT), rights: everything }, 2).unwrap();
+        // Our own signals there have another badge: see `STACK_LEAVE`.
+        thread.give_with_badge(Gift { slot: slot_of(t, STACK_EVENTS_OF), rights: everything }, 0, STACK_EVENTS.0).unwrap();
+        thread.give(to_send(NEW_RIGHT), STACK_GATE).unwrap();
+        thread.give_with_badge(to_send(RANDOMNESS), badge, 6).unwrap();
+        thread.give_with_badge(to_send(NAMES.0), number, STACK_NAMES).unwrap();
+        thread.give(buffer.move_away(), STACK_BUFFER).unwrap();
+        let _ = give_up(NEW_RIGHT);
+        let pieces: [u64; 9] = core::array::from_fn(|i| slot_of(t, ITS_PIECES + i as u64));
+        let loaded = thread.load(STACK, memory, &pieces, LOADING_AT, 0, 1).expect("cannot load a stack");
+        let listens = if host == "" { Some(port) } else { None };
+        self.stacks[place] = Some(Stack { number, listens, loaded, buffer, is_leaving: false });
+        Some(())
+    }
+
+    fn end_stack(&mut self, place: usize) {
+        let Some(stack) = self.stacks[place].take() else { return };
+        let t = self.programs + place;
+        let thread = self.thread(t);
+        thread.stop().unwrap();
+        self.end_right(stack.number);
+        // The program may still have the buffer, or wait for an answer.
+        thread.take(STACK_BUFFER, stack.buffer.slot).unwrap();
+        stack.buffer.take_back(true).unwrap();
+        self.free.put_back(stack.buffer, &mut self.spare);
+        for slot in user::SLOTS..ALL_SLOTS {
+            let _ = thread.drop_slot(slot);
+        }
+        let memory = thread.clean_up(stack.loaded).unwrap();
+        self.free.put_back(memory, &mut self.spare);
+        revoke(slot_of(t, ITS_ENDPOINT)).unwrap();
+        revoke(slot_of(t, STACK_EVENTS_OF)).unwrap();
+    }
+
+    /// Some thread has ended. If it was a stack, then it has finished, or failed.
+    fn look_after_stacks(&mut self) {
+        for i in 0..self.room_for_stacks {
+            if self.stacks[i].is_some() && self.thread(self.programs + i).has_ended() {
+                self.end_stack(i);
+            }
+        }
+    }
+
     fn answer_with(&mut self, value: u64, gift: Option<Gift>) { reply(self.incoming, value, gift); }
 }
 
@@ -272,7 +391,7 @@ fn reply(slot: u64, value: u64, gift: Option<Gift>) {
 }
 
 impl Hands for Launcher {
-    fn threads(&self) -> usize { self.threads.count }
+    fn threads(&self) -> usize { self.programs }
 
     fn prepare(&mut self, path: &Vec<u8>) -> u64 {
         match self.read_program(path) {
@@ -301,22 +420,19 @@ impl Hands for Launcher {
 
     fn is_for_network(&self, word: &Vec<u8>) -> bool { from_utf8(word).is_ok_and(|w| network_argument(w).is_some()) }
 
-    /// As in `http://HOST/PATH` or `HOST:PORT`. Or it lets others connect to a port, as in `:80`.
+    /// As in `http://HOST/PATH` or `HOST:PORT`. Or it lets others connect to a port, as in `:80`. What the program
+    /// gets is the right to ask a stack, which has the right to go there, and no other.
     fn give_network(&mut self, t: usize, word: &Vec<u8>, i: usize) -> Option<u64> {
         let (host, port) = network_argument(from_utf8(word).ok()?)?;
-        let mut path = if host == "" { alloc::format!("listen/{port}") } else { alloc::format!("connect/{host}/{port}") };
-        path.make_ascii_lowercase();
-        if self.network.is_none() {
-            self.network = Network::meet(NETWORK, NETWORK_REPLY, NETWORK_BUFFER, NETWORK_BUFFER_AT).ok();
+        let place = (0..self.room_for_stacks).find(|i| self.stacks[*i].is_none())?;
+        let number = self.new_right(host, port)?;
+        if self.start_stack(place, number, host, port).is_none() {
+            self.end_right(number);
+            return None;
         }
-        let slot = self.spare.take()?;
-        let number = self.network.as_mut().and_then(|network| network.narrow(&path, slot).ok());
-        if number.is_some() {
-            self.thread(t).give(Gift { slot, rights: SEND }, GIVEN + i as u64).unwrap();
-            let _ = give_up(slot);
-        }
-        self.spare.put_back(slot);
-        number
+        let events = slot_of(self.programs + place, STACK_EVENTS_OF);
+        self.thread(t).give(Gift { slot: events, rights: SEND }, GIVEN + i as u64).unwrap();
+        Some(number)
     }
 
     fn make_folder(&mut self, path: &Vec<u8>) {
@@ -401,9 +517,13 @@ impl Hands for Launcher {
         }
     }
 
+    /// The program is gone. Its stack ends as soon as it has sent everything.
     fn withdraw_network(&mut self, number: u64) {
-        if let Some(Err(e)) = self.network.as_mut().map(|network| network.withdraw(number)) {
-            println!("taking back connections: {e}");
+        for (i, stack) in self.stacks.iter_mut().enumerate() {
+            if let Some(s) = stack.as_mut().filter(|s| s.number == number) {
+                s.is_leaving = true;
+                let _ = Sender(slot_of(self.programs + i, STACK_EVENTS_OF)).signal();
+            }
         }
     }
 
@@ -412,7 +532,10 @@ impl Hands for Launcher {
             let message = EVENTS.receive_into(Sender(self.incoming)).ok()?;
             let (kind, value) = (message.value >> 56, message.value & 0xff_ffff_ffff_ffff);
             match message.badge {
-                NEWS => return Some(Event::News),
+                NEWS => {
+                    self.look_after_stacks();
+                    return Some(Event::News);
+                }
                 // Without a capability, we cannot answer.
                 _ if !message.gift => {}
                 FROM_SHELL => return Some(Event::Shell { kind, value }),
@@ -489,6 +612,7 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
     our_slots: usize) -> ! {
     static mut LAUNCHER: Launcher = Launcher {
         threads: Threads { slot: THREADS, count: 0 },
+        programs: 0,
         spare: Spare { list: [0; MOST_SPARE], count: 0 },
         free: FreeMemory { pieces: [Memory { slot: 0, pages: 0, first: 0 }; MOST_FREE], count: 1 },
         reserve: 0,
@@ -498,24 +622,32 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         borrowed: [None; MOST_PIECES],
         incoming: 0,
         replies: [(0, false); MOST_THREADS],
-        files: None, exchange: None, network: None, has_disk: [false; 2],
+        files: None, exchange: None, stacks: [const { None }; MOST_STACKS], room_for_stacks: 0, has_disk: [false; 2],
     };
     let launcher = unsafe { &mut *(&raw mut LAUNCHER) };
     let ours = Memory { slot: OUR_MEMORY, pages, first };
     // Each thread needs slots, both of its own and of ours, and an endpoint.
-    let count = threads.min(MOST_THREADS).min((slots - 1) / ALL_SLOTS as usize).min(endpoints - 1)
+    let all = threads.min(MOST_THREADS + MOST_STACKS).min((slots - 1) / ALL_SLOTS as usize).min(endpoints - MOST_STACKS - 1)
         .min((our_slots - FIRST as usize) / 2 / FOR_EACH as usize);
-    launcher.threads.count = count;
+    // Some of them are for TCP/IP.
+    let stacks = MOST_STACKS.min(all / 4);
+    let count = all - stacks;
+    launcher.threads.count = all;
+    (launcher.programs, launcher.room_for_stacks) = (count, stacks);
     launcher.free.pieces[0] = ours;
     launcher.reserve = pages / 16;
     let mut supply = Slots { slot: SPARE_SLOTS, count: slots };
     let mut endpoints = Endpoints { slot: ENDPOINTS, count: endpoints };
-    for t in 0..count {
+    for t in 0..all {
         supply.take(ALL_SLOTS as usize, slot_of(t, ITS_SLOTS)).unwrap();
         endpoints.open(slot_of(t, ITS_ENDPOINT), 0).unwrap();
-        launcher.replies[t].0 = slot_of(t, ITS_REPLY);
+        if t < count {
+            launcher.replies[t].0 = slot_of(t, ITS_REPLY);
+        } else {
+            endpoints.open(slot_of(t, STACK_EVENTS_OF), 1).unwrap();
+        }
     }
-    for slot in (slot_of(count, 0)..our_slots as u64).take(MOST_SPARE) {
+    for slot in (slot_of(all, 0)..our_slots as u64).take(MOST_SPARE) {
         launcher.spare.put_back(slot);
     }
     launcher.incoming = launcher.spare.take().unwrap();

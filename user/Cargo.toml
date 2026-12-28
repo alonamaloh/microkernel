@@ -11,8 +11,9 @@ random = { path = "../random" }
 tls = { path = "../tls" }
 fat = { path = "../fat" }
 files = { path = "../files" }
+gate = { path = "../gate" }
 smoltcp = { version = "=0.12.0", default-features = false, features = [
-    "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-dhcpv4", "socket-dns"] }
+    "medium-ethernet", "medium-ip", "proto-ipv4", "socket-tcp", "socket-dhcpv4", "socket-dns"] }
 
 [profile.release]
 panic = "abort"
