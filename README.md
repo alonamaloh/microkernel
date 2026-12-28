@@ -13,7 +13,8 @@ them: `edit +notes.txt` can change that one file, and `fetch https://www.debian.
 
 **Proved**, among other things:
 
-- The kernel keeps programs apart, in every possible run of the machine: any number of steps, on any number of cores.
+- The kernel keeps threads apart that nobody can connect, in every possible run of the machine: any number of steps, on any
+  number of cores. For two programs that you start from the shell, this is only proved for each single step, not yet for whole runs.
 - A page of memory never has two writers, and whoever takes memory back really has it alone.
 - The file system does exactly what its specification says. If the power fails, the old files are there, or the new ones.
 - The file server and the kernel together: a program can only read or change the files that you have named, and those in
@@ -107,7 +108,8 @@ The main theorem, `theorem_integrity`, is about a *policy*: a list of the
 capabilities that each thread may ever hold. Threads can pass on capabilities
 that carry the `grant` right, so the policy has to take that into account. If
 it does, then no thread ever holds anything outside it, and threads that it keeps
-apart can never disturb each other.
+apart can never disturb each other. This does not cover two programs that the launcher has started, as it controls
+the threads of both: see [UNPROVED.md](UNPROVED.md).
 
 Memory works the same way. A capability for some pages, however many, lets a
 thread map them into its address space. The owner can split them, lend them, take
@@ -172,7 +174,8 @@ erases its own copy. Without a seed, that server refuses to answer. See `Randomn
 - Whatever a program asks for, and however often, it only changes what the user has named with a `+`,
   and what is in its own folder (`theorem_program_changes`), and only learns about what the user has
   named (`theorem_program_learns`).
-- Together with the kernel, this is true for every run of the whole machine, whatever other programs do
+- Together with the kernel, this is true for every run of the machine, whatever other programs do. This assumes that the file
+  server makes its system calls correctly, and that programs begin with the right handles, and get no others from elsewhere
   (`theorem_program` in `together.rs`, and `theorem_contract` in the kernel's `promises.rs`. `whole/` makes one
   theorem of both.)
 - Every request does exactly what the specification says. If the power fails at any moment, then

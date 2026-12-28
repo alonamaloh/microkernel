@@ -26,6 +26,12 @@ For secrets, we have only pieces.
 
 ## 1. Promises that the kernel does not make
 
+- [ ] **Two programs from the same launcher.** `theorem_integrity` says nothing about them. It asks for a list of all that each
+      thread may ever hold, and whoever controls two threads could give both the same, or let them into one address space. The
+      launcher controls the threads of all programs, so for that theorem they are all in one group. What is proved:
+      each single step of a program disturbs no other one, as long as they share nothing at that moment (`lemma_step_integrity`).
+      And for files, `theorem_program` holds for each program. Missing: that programs share nothing in every run,
+      because the launcher never gives them the same. If it did, then one program could read or change another.
 - [ ] **Secrets.** Proved: who can have memory in their address space; that the answers to a program's own
       system calls depend only on a short list of things that it has capabilities for (`secrets.rs`); and
       that if two groups of threads share nothing, then nothing that one of them does or knows makes any
