@@ -48,7 +48,8 @@ These steps from the theorems to the running system are not proved:
   library needs (`Post`) is proved from what single system calls do, in `src/mail.rs`: every answer goes to
   whoever has asked last, a buffer is only lent when we do not see it, and nothing else ever leaves the server
   but the right to send with a new badge. Left are:
-  - what `src/calls.rs` says about system calls. We have not proved that the kernel does that.
+  - what `src/calls.rs` says about system calls. That the kernel does this is proved for taking memory back,
+    mapping and unmapping it (`whole/src/calls.rs`), but not for messages, nor for what is in the memory.
   - what `Mail::new` requires at the start, such as buffer `c` being in slot `16 + c`. We had this wrong once, and
     clients would have got the buffers of others. Now the server checks it when it starts.
   - that `is_careful` and `fits` follow from what `src/mail.rs` proves.

@@ -76,7 +76,8 @@ The kernel keeps them apart, whatever they do. But each can damage what it has b
       typed. But the kernel keeps it from giving rights to programs, whatever it does.
 - [ ] **The file server** (119): how it uses system calls is proved (`files/src/mail.rs`): each answer goes to whoever
       has asked last, and a buffer is only lent while the server does not see it. Left are the start, a few lines
-      for each system call, and that the kernel does what `files/src/calls.rs` says. If one of them is wrong, a
+      for each system call, and that the kernel does what `files/src/calls.rs` says about messages and about what
+      is in memory. (For who has the memory, this is proved: `whole/src/calls.rs`.) If one of them is wrong, a
       program could get the buffer of another. (This has happened: the first version lent the wrong buffers,
       because of a mistake in the start. The tests found it, not the proofs.)
 - [ ] **The disk driver** (221): what it tells the disk for each request is proved, and what the file server
