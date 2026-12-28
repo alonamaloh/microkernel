@@ -151,7 +151,10 @@ impl<D: Device> Server<D> {
             Ask::Look => self.volume.look_at(full.as_slice()),
             Ask::Read { from, count } => self.volume.read_at(full.as_slice(), *from, *count),
             Ask::Remove => self.volume.remove(full.as_slice()),
-            Ask::MakeFolder => self.volume.make_folder(full.as_slice()),
+            Ask::MakeFolder => {
+                let is_guest = !self.table.is_for_all(i);
+                self.volume.make_folder(full.as_slice(), is_guest)
+            }
         };
         proof {
             if !self.failed() {
@@ -237,7 +240,7 @@ impl<D: Device> Server<D> {
         let ghost s0 = *self;
         self.forget(c)?;
         let ghost s1 = *self;
-        let r = self.volume.begin();
+        let r = self.volume.begin(!self.table.is_for_all(i));
         proof {
             if !s0.failed() { lemma_quiet_joined(self.volume, s1.volume, s0.volume); }
             lemma_others_kept(*self, s1, c as int, s1.volume.next);
@@ -255,7 +258,7 @@ impl<D: Device> Server<D> {
         Ok(Reply::Done)
     }
 
-    pub fn append(&mut self, c: usize, more: &[u8]) -> (r: Result<Reply, Problem>)
+    pub fn append(&mut self, c: usize, badge: u64, more: &[u8]) -> (r: Result<Reply, Problem>)
         requires old(self).ok(), c < old(self).news@.len(),
         ensures
             final(self).quiet(*old(self)), final(self).only(*old(self), c as int),
@@ -264,13 +267,15 @@ impl<D: Device> Server<D> {
     {
         proof { lemma_nothing_happened(self.volume); }
         if self.has_failed() { return Err(Problem::Disk); }
+        // Only whoever has a handle for the whole disk can use all of it. So no program can fill it.
+        let is_guest = match self.table.find(badge) { Some(i) => !self.table.is_for_all(i), None => true };
         let ghost s0 = *self;
         let mut new: Option<NewFile> = None;
         core::mem::swap(&mut self.news[c], &mut new);
         let Some(mut new) = new else { return Ok(Reply::NotAllowed) };
         assert(s0.news@[c as int] == Some(new));
         assert(s0.volume.has_new(new));
-        let r = self.volume.append(&mut new, more);
+        let r = self.volume.append(&mut new, more, is_guest);
         proof { lemma_others_kept(*self, s0, c as int, new.id); }
         let ghost s1 = *self;
         self.news[c] = Some(new);

@@ -48,8 +48,9 @@ These steps from the theorems to the running system are not proved:
   library needs (`Post`) is proved from what single system calls do, in `src/mail.rs`: every answer goes to
   whoever has asked last, a buffer is only lent when we do not see it, and nothing else ever leaves the server
   but the right to send with a new badge. Left are:
-  - what `src/calls.rs` says about system calls. That the kernel does this is proved for taking memory back,
-    mapping and unmapping it (`whole/src/calls.rs`), but not for messages, nor for what is in the memory.
+  - what `src/calls.rs` says about system calls. That the kernel does this to the server's slots and memory is
+    proved for each call that the server makes (`whole/src/calls.rs`), but not for what others do in between, nor
+    for what is in the memory.
   - what `Mail::new` requires at the start, such as buffer `c` being in slot `16 + c`. We had this wrong once, and
     clients would have got the buffers of others. Now the server checks it when it starts.
   - that `is_careful` and `fits` follow from what `src/mail.rs` proves.
@@ -111,7 +112,7 @@ cover a power failure at any moment, also in the middle of a function.
 This is layer 4.
 
 - Every folder and file has a number that is never used again. The keys are "folder, name" for an entry,
-  with the number and the length as its value, and "file, position" for 1 KB of contents.
+  with the number and the length as its value, and "file, position" for 1000 bytes of contents: four of these fill a block.
 - The contents are in the table itself, not in blocks of their own. So the proof of this layer is only
   about a table, and needs to know nothing about blocks. The price is speed, as every piece goes
   through the tree. The cache makes up for most of that: 1 MB is read in about 20 ms, and written in 100.

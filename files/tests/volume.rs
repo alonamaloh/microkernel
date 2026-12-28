@@ -30,12 +30,12 @@ fn some_place(random: &mut Random, model: &Model) -> Vec<String> {
 }
 
 fn write(v: &mut Volume<Cached<Disk>>, path: &[u8], data: &[u8], random: &mut Random) -> Result<Reply, Problem> {
-    let mut new = v.begin()?;
+    let mut new = v.begin(false)?;
     let mut rest = data;
     let mut result = Ok(Reply::Done);
     while !rest.is_empty() {
         let (now, later) = rest.split_at((1 + random.next(3000)).min(rest.len()));
-        if let Err(e) = v.append(&mut new, now) { result = Err(e); break; }
+        if let Err(e) = v.append(&mut new, now, false) { result = Err(e); break; }
         rest = later;
     }
     if result.is_ok() { result = v.finish(&new, path); }
@@ -66,7 +66,7 @@ fn change(v: &mut Volume<Cached<Disk>>, model: &mut Model, random: &mut Random, 
             let expected = if place.is_empty() { "kind" } else if !parent_is_folder { "missing" }
                 else if model.contains_key(&place) { "kind" } else if is_long { "name" }
                 else { new.insert(place, None); "done" };
-            (expected, v.make_folder(&path))
+            (expected, v.make_folder(&path, false))
         }
         _ => {
             let expected = if place.is_empty() { "kind" } else if !model.contains_key(&place) { "missing" }
@@ -155,7 +155,7 @@ fn like_the_model() {
         model.remove(&place);
     }
     // This commits what is left.
-    v.make_folder(b"last").good();
+    v.make_folder(b"last", false).good();
     v = open(disk).ok().unwrap();
     assert_eq!((0..8000).filter(|b| v.table.store.used.get(*b)).count(), 3);
 }
@@ -170,10 +170,10 @@ fn unfinished_files() {
     let mut news: Vec<(NewFile, Vec<u8>)> = vec![];
     for i in 0..3000 {
         change(&mut v, &mut model, &mut random, 3000).1.good();
-        if news.len() < 10 { news.push((v.begin().good(), vec![])); }
+        if news.len() < 10 { news.push((v.begin(false).good(), vec![])); }
         let k = random.next(news.len());
         let more = data(&mut random, 5000);
-        v.append(&mut news[k].0, &more).good();
+        v.append(&mut news[k].0, &more, false).good();
         news[k].1.extend(more);
         if i % 5 == 0 {
             let (new, data) = news.swap_remove(random.next(news.len()));
@@ -192,7 +192,7 @@ fn unfinished_files() {
     assert!(is_same(&mut v, &model));
     let used = |v: &Volume<Cached<Disk>>| (0..8000).filter(|b| v.table.store.used.get(*b)).count();
     let bytes: usize = model.values().flatten().map(|d| d.len()).sum();
-    v.make_folder(b"one more").good();
+    v.make_folder(b"one more", false).good();
     v = open(disk).ok().unwrap();
     assert!(used(&v) < 30 + bytes / 4096 * 3, "{} blocks for {bytes} bytes", used(&v));
 }

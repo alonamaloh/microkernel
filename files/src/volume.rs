@@ -37,6 +37,11 @@ pub open spec fn le(n: u64) -> Seq<u8> {
         (n >> 48) as u8, (n >> 56) as u8]
 }
 
+/// The other way round, so that the table has the pieces of a file in their order.
+pub open spec fn be(n: u64) -> Seq<u8> {
+    seq![(n >> 56) as u8, (n >> 48) as u8, (n >> 40) as u8, (n >> 32) as u8, (n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8]
+}
+
 /// What all entries of a folder begin with, and all pieces of a file.
 pub open spec fn folder_prefix(id: u64) -> Key { seq![1u8] + le(id) }
 pub open spec fn file_prefix(id: u64) -> Key { seq![2u8] + le(id) }
@@ -45,12 +50,22 @@ pub open spec fn file_prefix(id: u64) -> Key { seq![2u8] + le(id) }
 pub open spec fn entry_key(folder: u64, name: Name) -> Key { folder_prefix(folder) + name }
 
 #[verifier::opaque]
-pub open spec fn piece_key(id: u64, i: u64) -> Key { file_prefix(id) + le(i) }
+pub open spec fn piece_key(id: u64, i: u64) -> Key { file_prefix(id) + be(i) }
 
 #[verifier::opaque]
 pub open spec fn note_key(id: u64) -> Key { seq![3u8] + le(id) }
 
 pub open spec fn starts_with(k: Key, p: Key) -> bool { k.len() >= p.len() && k.take(p.len() as int) == p }
+
+proof fn lemma_be(n: u64, m: u64)
+    ensures be(n).len() == 8, be(n) == be(m) ==> n == m,
+{
+    lemma_le(n, m);
+    if be(n) == be(m) {
+        assert forall|k: int| 0 <= k < 8 implies le(n)[k] == le(m)[k] by { assert(be(n)[7 - k] == be(m)[7 - k]); }
+        assert(le(n) =~= le(m));
+    }
+}
 
 pub proof fn lemma_le(n: u64, m: u64)
     ensures le(n).len() == 8, word(le(n), 0) == n, le(n) == le(m) ==> n == m,
@@ -96,7 +111,7 @@ proof fn lemma_keys()
         lemma_prefix(1, f, n); lemma_prefix(1, g, m); lemma_le(f, g);
     }
     assert forall|f: u64, i: u64, g: u64, j: u64| #[trigger] piece_key(f, i) == #[trigger] piece_key(g, j) implies f == g && i == j by {
-        lemma_prefix(2, f, le(i)); lemma_prefix(2, g, le(j)); lemma_le(f, g); lemma_le(i, j);
+        lemma_prefix(2, f, be(i)); lemma_prefix(2, g, be(j)); lemma_le(f, g); lemma_be(i, j);
     }
     assert forall|f: u64, g: u64| #[trigger] note_key(f) == #[trigger] note_key(g) implies f == g by {
         lemma_prefix(3, f, seq![]); lemma_prefix(3, g, seq![]); lemma_le(f, g);
@@ -129,7 +144,7 @@ proof fn lemma_file_prefix(id: u64, k: Key)
     assert forall|f: u64, n: Name| k != #[trigger] entry_key(f, n) by { assert(entry_key(f, n)[0] == 1); }
     assert forall|g: u64| k != #[trigger] note_key(g) by { assert(note_key(g)[0] == 3); }
     assert forall|g: u64, i: u64| k == #[trigger] piece_key(g, i) implies g == id by {
-        lemma_prefix(2, g, le(i));
+        lemma_prefix(2, g, be(i));
         lemma_prefix(2, id, seq![]);
         assert(file_prefix(id) =~= seq![2u8] + le(id) + seq![]);
         assert(file_prefix(id).subrange(1, 9) =~= file_prefix(g).subrange(1, 9));
@@ -160,20 +175,20 @@ pub open spec fn item_in(v: Value) -> Option<Item> {
     if v.len() == 17 { Some(Item { is_folder: v[16] == 1, id: word(v, 0), size: word(v, 8) }) } else { None }
 }
 
-pub const PIECE_SIZE: usize = 1024;
+pub const PIECE_SIZE: usize = 1000;
 
 /// How many bytes piece `i` has.
 pub open spec fn piece_len(size: int, i: int) -> int {
-    if size - 1024 * i >= 1024 { 1024 } else { size - 1024 * i }
+    if size - 1000 * i >= 1000 { 1000 } else { size - 1000 * i }
 }
 
 /// Are all pieces there?
 pub open spec fn has_pieces(t: Look, id: u64, size: u64) -> bool {
-    forall|i: u64| 1024 * i < size ==> (#[trigger] t(piece_key(id, i)) matches Some(v) && v.len() == piece_len(size as int, i as int))
+    forall|i: u64| 1000 * i < size ==> (#[trigger] t(piece_key(id, i)) matches Some(v) && v.len() == piece_len(size as int, i as int))
 }
 
 pub open spec fn contents(t: Look, id: u64, size: u64) -> Seq<u8> {
-    Seq::new(size as nat, |j: int| t(piece_key(id, (j / 1024) as u64))->0[j % 1024])
+    Seq::new(size as nat, |j: int| t(piece_key(id, (j / 1000) as u64))->0[j % 1000])
 }
 
 /// Which item is at which place? This is what a table is about.
@@ -283,7 +298,7 @@ proof fn lemma_unnoticed(t: Look, u: Look, ids: Items, next: u64, more: u64)
         assert(!is_unused(ids, ids[p].id));
         if !ids[p].is_folder {
             let (id, size) = (ids[p].id, ids[p].size);
-            assert forall|i: u64| 1024 * i < size implies (#[trigger] u(piece_key(id, i)) matches Some(v) && v.len() == piece_len(size as int, i as int)) by {
+            assert forall|i: u64| 1000 * i < size implies (#[trigger] u(piece_key(id, i)) matches Some(v) && v.len() == piece_len(size as int, i as int)) by {
                 assert(t(piece_key(id, i)) is Some);
             }
             assert(contents(u, id, size) =~= contents(t, id, size));
@@ -338,7 +353,7 @@ proof fn lemma_named(t: Look, u: Look, ids: Items, next: u64, more: u64, p: Plac
             assert(!is_unused(ids, ids[q].id));
             if !ids[q].is_folder {
                 let (id, size) = (ids[q].id, ids[q].size);
-                assert forall|i: u64| 1024 * i < size implies (#[trigger] u(piece_key(id, i)) matches Some(v) && v.len() == piece_len(size as int, i as int)) by {
+                assert forall|i: u64| 1000 * i < size implies (#[trigger] u(piece_key(id, i)) matches Some(v) && v.len() == piece_len(size as int, i as int)) by {
                     assert(t(piece_key(id, i)) is Some);
                 }
             }
@@ -399,7 +414,7 @@ proof fn lemma_unnamed(t: Look, u: Look, ids: Items, next: u64, p: Place)
         }
         if !ids[q].is_folder {
             let (id, size) = (ids[q].id, ids[q].size);
-            assert forall|i: u64| 1024 * i < size implies (#[trigger] u(piece_key(id, i)) matches Some(v) && v.len() == piece_len(size as int, i as int)) by {
+            assert forall|i: u64| 1000 * i < size implies (#[trigger] u(piece_key(id, i)) matches Some(v) && v.len() == piece_len(size as int, i as int)) by {
                 assert(t(piece_key(id, i)) is Some);
             }
         }
@@ -423,8 +438,8 @@ proof fn lemma_unnamed(t: Look, u: Look, ids: Items, next: u64, p: Place)
 /// More at the end of a file: piece `i` gets longer, or is new.
 proof fn lemma_longer(t: Look, id: u64, size: u64, i: u64, more: Seq<u8>, v: Value)
     requires
-        has_pieces(t, id, size), i == size / 1024, size % 1024 + more.len() <= 1024, more.len() > 0, size + more.len() <= u64::MAX,
-        v == (if size % 1024 == 0 { seq![] } else { t(piece_key(id, i))->0 }) + more,
+        has_pieces(t, id, size), i == size / 1000, size % 1000 + more.len() <= 1000, more.len() > 0, size + more.len() <= u64::MAX,
+        v == (if size % 1000 == 0 { seq![] } else { t(piece_key(id, i))->0 }) + more,
     ensures ({
         let u = put(t, piece_key(id, i), Some(v));
         let new = (size + more.len()) as u64;
@@ -434,9 +449,9 @@ proof fn lemma_longer(t: Look, id: u64, size: u64, i: u64, more: Seq<u8>, v: Val
     lemma_keys();
     let u = put(t, piece_key(id, i), Some(v));
     let new = (size + more.len()) as u64;
-    if size % 1024 != 0 { assert(t(piece_key(id, i)) is Some); }
-    assert(v.len() == size % 1024 + more.len());
-    assert forall|j: u64| 1024 * j < new implies (#[trigger] u(piece_key(id, j)) matches Some(w) && w.len() == piece_len(new as int, j as int)) by {
+    if size % 1000 != 0 { assert(t(piece_key(id, i)) is Some); }
+    assert(v.len() == size % 1000 + more.len());
+    assert forall|j: u64| 1000 * j < new implies (#[trigger] u(piece_key(id, j)) matches Some(w) && w.len() == piece_len(new as int, j as int)) by {
         if j != i {
             assert(j < i);
             assert(t(piece_key(id, j)) is Some);
@@ -444,13 +459,13 @@ proof fn lemma_longer(t: Look, id: u64, size: u64, i: u64, more: Seq<u8>, v: Val
     }
     let (a, b) = (contents(u, id, new), contents(t, id, size) + more);
     assert forall|j: int| 0 <= j < new implies a[j] == b[j] by {
-        let q = j / 1024;
+        let q = j / 1000;
         if q < i {
             assert(q as u64 != i);
             assert(j < size);
         } else {
             assert(q == i);
-            if j < size { assert(t(piece_key(id, i)) is Some); } else { assert(v[j % 1024] == more[j - size]); }
+            if j < size { assert(t(piece_key(id, i)) is Some); } else { assert(v[j % 1000] == more[j - size]); }
         }
     }
     assert(a =~= b);
@@ -587,7 +602,23 @@ fn piece_key_of(id: u64, i: u64) -> (v: Vec<u8>)
 {
     reveal(piece_key);
     let mut v = prefix_of(2, id);
-    push_number(&mut v, i);
+    let mut k = 0u64;
+    while k < 8
+        invariant k <= 8, v@ == file_prefix(id) + be(i).take(k as int),
+        decreases 8 - k,
+    {
+        proof {
+            let n = i;
+            assert(((n >> (56 - 8 * k)) as u8) == be(n)[k as int]) by {
+                if k == 0 {} else if k == 1 {} else if k == 2 {} else if k == 3 {} else if k == 4 {} else if k == 5 {} else if k == 6 {} else { assert(n >> 0u64 == n) by (bit_vector); }
+            }
+            assert(be(i).take(k as int).push(be(i)[k as int]) =~= be(i).take(k + 1));
+        }
+        v.push((i >> (56 - 8 * k)) as u8);
+        assert(v@ =~= file_prefix(id) + be(i).take(k + 1));
+        k += 1;
+    }
+    assert(be(i).take(8) =~= be(i));
     v
 }
 
@@ -875,7 +906,7 @@ impl<D: Device> Volume<D> {
             assert(puts(v0.look(), cs@) == put(v0.look(), key@, wanted(&value)));
         }
         let count = self.table.store.log.len();
-        if count >= MANY || count >= 20 && !self.has_room() { return self.change(&cs, next, self.ids); }
+        if count >= MANY || count >= 20 && !self.has_room(false) { return self.change(&cs, next, self.ids); }
         let r = apply(&mut self.table, &cs);
         proof {
             let s0 = v0.snap();
@@ -1000,7 +1031,7 @@ impl<D: Device> Volume<D> {
                 out@ == data.subrange(start as int, at as int), data.len() == file.size,
             decreases end - at,
         {
-            let (i, skip) = (at / 1024, (at % 1024) as usize);
+            let (i, skip) = (at / 1000, (at % 1000) as usize);
             let ghost v1 = *self;
             let key = piece_key_of(file.id, i);
             let r = self.get(&key);
@@ -1008,7 +1039,7 @@ impl<D: Device> Volume<D> {
             let Some(piece) = r? else {
                 proof {
                     assert(v0.ids@.contains_key(p@));
-                    assert(1024 * i < file.size);
+                    assert(1000 * i < file.size);
                     assert(v0.look()(piece_key(file.id, i)) is Some);
                     assert(false);
                 }
@@ -1016,7 +1047,7 @@ impl<D: Device> Volume<D> {
             };
             proof {
                 assert(v0.ids@.contains_key(p@));
-                assert(1024 * i < file.size);
+                assert(1000 * i < file.size);
                 assert(v0.look()(piece_key(file.id, i)) == Some(piece@));
                 assert(piece@.len() == piece_len(file.size as int, i as int));
             }
@@ -1027,7 +1058,7 @@ impl<D: Device> Volume<D> {
             proof {
                 assert(out@ =~= data.subrange(start as int, at as int)) by {
                     assert forall|x: int| first <= x < at implies data[x] == piece@[skip + (x - first)] by {
-                        assert(x / 1024 == i && x % 1024 == skip + (x - first));
+                        assert(x / 1000 == i && x % 1000 == skip + (x - first));
                     }
                 }
             }
@@ -1135,9 +1166,9 @@ proof fn lemma_no_more_pieces(t: Look, id: u64, x: Option<Key>)
     let p = file_prefix(id);
     assert(p + seq![] =~= p);
     assert forall|i: u64| (#[trigger] t(piece_key(id, i))) is None by {
-        lemma_same_start(p, le(i), seq![]);
+        lemma_same_start(p, be(i), seq![]);
         if let Some(x) = x {
-            if !less(p + le(i), x) { lemma_between(p, seq![], le(i), x); }
+            if !less(p + be(i), x) { lemma_between(p, seq![], be(i), x); }
         }
     }
 }
@@ -1168,7 +1199,7 @@ proof fn lemma_pieces_same(t: Look, u: Look, id: u64, size: u64)
     requires has_pieces(t, id, size), forall|i: u64| #[trigger] u(piece_key(id, i)) == t(piece_key(id, i)),
     ensures has_pieces(u, id, size), contents(u, id, size) == contents(t, id, size),
 {
-    assert forall|i: u64| 1024 * i < size implies (#[trigger] u(piece_key(id, i)) matches Some(v) && v.len() == piece_len(size as int, i as int)) by {
+    assert forall|i: u64| 1000 * i < size implies (#[trigger] u(piece_key(id, i)) matches Some(v) && v.len() == piece_len(size as int, i as int)) by {
         assert(t(piece_key(id, i)) is Some);
     }
     assert(contents(u, id, size) =~= contents(t, id, size));
@@ -1212,14 +1243,25 @@ proof fn lemma_becomes_joined<D: Device>(c: Volume<D>, b: Volume<D>, a: Volume<D
     lemma_safe_joined(c.history(), b.history(), a.history(), a.files(), new);
 }
 
+/// How much of this can we add at the end of a file, without beginning another piece?
+fn fits_in_piece(size: u64, rest: usize) -> (n: usize)
+    requires 0 < rest,
+    ensures 0 < n <= rest, size % 1000 + n <= 1000,
+{
+    let room = 1000 - (size % 1000) as usize;
+    if rest < room { rest } else { room }
+}
+
 impl<D: Device> Volume<D> {
-    fn has_room(&self) -> bool {
+    /// The last sixteenth of the disk is only for the user: `is_guest` is about everybody else.
+    fn has_room(&self, is_guest: bool) -> bool {
         let size = self.table.store.used.size;
-        self.table.store.free > if size / 8 < RESERVE { size / 8 } else { RESERVE }
+        let reserve = if size / 8 < RESERVE { size / 8 } else { RESERVE };
+        self.table.store.free > if is_guest && size / 16 > reserve { size / 16 } else { reserve }
     }
 
     /// Is there enough room for something new? Perhaps only after a commit.
-    fn make_room(&mut self) -> (r: Result<bool, Problem>)
+    fn make_room(&mut self, is_guest: bool) -> (r: Result<bool, Problem>)
         requires old(self).ok(), !old(self).failed(),
         ensures
             final(self).same(*old(self)), forall|id: u64| final(self).keeps(*old(self), id),
@@ -1230,7 +1272,7 @@ impl<D: Device> Volume<D> {
             lemma_nothing_happened(*self);
             assert forall|id: u64| self.keeps(*old(self), id) by { lemma_keeps(*self, *self, id); }
         }
-        if self.has_room() { return Ok(true); }
+        if self.has_room(is_guest) { return Ok(true); }
         if self.table.store.log.len() == 0 { return Ok(false); }
         let nothing: Vec<Change> = Vec::new();
         let next = self.next;
@@ -1241,11 +1283,11 @@ impl<D: Device> Volume<D> {
             }
         }
         r?;
-        Ok(self.has_room())
+        Ok(self.has_room(is_guest))
     }
 
     /// Start with a new file. Nobody sees it until `finish`.
-    pub fn begin(&mut self) -> (r: Result<NewFile, Problem>)
+    pub fn begin(&mut self, is_guest: bool) -> (r: Result<NewFile, Problem>)
         requires old(self).ok(), !old(self).failed(),
         ensures
             final(self).quiet(*old(self)),
@@ -1257,7 +1299,7 @@ impl<D: Device> Volume<D> {
     {
         let ghost v0 = *self;
         let id = self.next;
-        if !self.make_room()? || id == u64::MAX { return Err(Problem::Full); }
+        if !self.make_room(is_guest)? || id == u64::MAX { return Err(Problem::Full); }
         let ghost v1 = *self;
         let key = note_key_of(id);
         let nothing: Vec<u8> = Vec::new();
@@ -1279,7 +1321,7 @@ impl<D: Device> Volume<D> {
     /// The same for what still belongs into the last piece.
     fn append_piece(&mut self, new: &mut NewFile, more: &[u8]) -> (r: Result<(), Problem>)
         requires
-            old(self).ok(), !old(self).failed(), old(self).has_new(*old(new)), 0 < more@.len(), old(new).size % 1024 + more@.len() <= 1024,
+            old(self).ok(), !old(self).failed(), old(self).has_new(*old(new)), 0 < more@.len(), old(new).size % 1000 + more@.len() <= 1000,
         ensures
             final(self).quiet(*old(self)), final(new).id == old(new).id, final(self).keeps(*old(self), old(new).id),
             !final(self).failed() ==> final(self).has_new(*final(new)) && final(self).ids == old(self).ids && final(self).next == old(self).next,
@@ -1289,14 +1331,14 @@ impl<D: Device> Volume<D> {
         let ghost (v1, n1) = (*self, *new);
         proof { lemma_nothing_happened(v1); lemma_keeps(v1, v1, new.id); }
         let id = new.id;
-        let (i, skip) = (new.size / 1024, new.size % 1024);
+        let (i, skip) = (new.size / 1000, new.size % 1000);
         if u64::MAX - new.size < more.len() as u64 { return Err(Problem::Full); }
         let key = piece_key_of(id, i);
-        let mut v: Vec<u8> = Vec::with_capacity(1024);
+        let mut v: Vec<u8> = Vec::with_capacity(1000);
         if skip > 0 {
             let r = self.get(&key);
             proof { if !self.failed() { lemma_keeps(*self, v1, id); } }
-            assert(1024 * i < new.size);
+            assert(1000 * i < new.size);
             assert(v1.look()(piece_key(id, i)) is Some);
             match r? {
                 Some(old) => { v = old; }
@@ -1325,9 +1367,9 @@ impl<D: Device> Volume<D> {
     }
 
     /// Make room first, if necessary.
-    fn append_some(&mut self, new: &mut NewFile, more: &[u8]) -> (r: Result<(), Problem>)
+    fn append_some(&mut self, new: &mut NewFile, more: &[u8], is_guest: bool) -> (r: Result<(), Problem>)
         requires
-            old(self).ok(), !old(self).failed(), old(self).has_new(*old(new)), 0 < more@.len(), old(new).size % 1024 + more@.len() <= 1024,
+            old(self).ok(), !old(self).failed(), old(self).has_new(*old(new)), 0 < more@.len(), old(new).size % 1000 + more@.len() <= 1000,
         ensures
             final(self).quiet(*old(self)), final(new).id == old(new).id, final(self).keeps(*old(self), old(new).id),
             !final(self).failed() ==> final(self).has_new(*final(new)) && final(self).ids == old(self).ids && final(self).next == old(self).next,
@@ -1335,7 +1377,7 @@ impl<D: Device> Volume<D> {
             r matches Err(p) ==> p != Problem::Format && (final(self).failed() <==> p == Problem::Disk),
     {
         let ghost v0 = *self;
-        if !self.make_room()? { return Err(Problem::Full); }
+        if !self.make_room(is_guest)? { return Err(Problem::Full); }
         let ghost v1 = *self;
         proof {
             lemma_pieces_same(v0.look(), v1.look(), new.id, new.size);
@@ -1351,7 +1393,7 @@ impl<D: Device> Volume<D> {
     }
 
     /// Write more at the end of a new file. If the disk is full, a part of it may be there.
-    pub fn append(&mut self, new: &mut NewFile, more: &[u8]) -> (r: Result<(), Problem>)
+    pub fn append(&mut self, new: &mut NewFile, more: &[u8], is_guest: bool) -> (r: Result<(), Problem>)
         requires old(self).ok(), !old(self).failed(), old(self).has_new(*old(new)),
         ensures
             final(self).quiet(*old(self)), final(new).id == old(new).id, final(self).keeps(*old(self), old(new).id),
@@ -1374,9 +1416,8 @@ impl<D: Device> Volume<D> {
             decreases more@.len() - at,
         {
             let ghost v1 = *self;
-            let (rest, room) = (more.len() - at, 1024 - (new.size % 1024) as usize);
-            let n = if rest < room { rest } else { room };
-            let r = self.append_some(new, vstd::slice::slice_subrange(more, at, at + n));
+            let n = fits_in_piece(new.size, more.len() - at);
+            let r = self.append_some(new, vstd::slice::slice_subrange(more, at, at + n), is_guest);
             proof {
                 lemma_quiet_joined(*self, v1, v0);
                 lemma_keeps_joined(*self, v1, v0, n0.id);
@@ -1760,7 +1801,7 @@ impl<D: Device> Volume<D> {
         r
     }
 
-    pub fn make_folder(&mut self, path: &[u8]) -> (r: Result<Reply, Problem>)
+    pub fn make_folder(&mut self, path: &[u8], is_guest: bool) -> (r: Result<Reply, Problem>)
         requires old(self).ok(), !old(self).failed(),
         ensures
             final(self).did(*old(self), names_of(path@), Request::MakeFolder, r), final(self).keeps(*old(self), old(self).next),
@@ -1777,7 +1818,7 @@ impl<D: Device> Volume<D> {
         let Some((folder, old_item)) = r? else { return Ok(Reply::NotFound) };
         if old_item.is_some() { return Ok(Reply::WrongKind); }
         if c - b > LONGEST_NAME { return Ok(Reply::BadName); }
-        let r = self.make_room();
+        let r = self.make_room(is_guest);
         let ghost v2 = *self;
         proof { lemma_same_joined(v2, v1, v0); lemma_quiet_is_safe(v2, v0); if !self.failed() { lemma_keeps(v2, v0, id); } }
         if !r? || id == u64::MAX { return Err(Problem::Full); }

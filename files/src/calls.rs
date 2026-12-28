@@ -1,7 +1,7 @@
 //! What system calls do, as a program sees it: what is in its slots and in its memory, and which messages came and
 //! went. Programs like the file server are verified with this: see `mail.rs`. `whole/src/calls.rs`
-//! proves that the kernel does this, but only for `take_back`, `map` and `unmap` so far, and not yet that the bytes in
-//! memory stay the same. For the rest, compare this with the kernel's specification by reading.
+//! proves that the kernel does this to our slots and to the memory in them, for each call that we make. Not yet for what
+//! others do between two of our calls, and not yet that the bytes in memory stay the same.
 //!
 //! This is only about what such programs need: memory that they own, lend, and take back; an endpoint of their own;
 //! and capabilities for answering, each for once.

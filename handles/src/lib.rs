@@ -309,6 +309,13 @@ impl Table {
         self.handles[i].may_change
     }
 
+    /// Is this for everything, and not only for some folder or file?
+    pub fn is_for_all(&self, i: usize) -> (b: bool)
+        requires inv(self@), i < SIZE,
+    {
+        self.handles[i].path.length == 0
+    }
+
     pub fn may_share(&self, i: usize) -> (b: bool)
         requires inv(self@), i < SIZE,
         ensures b == self@.handles[i as int].shares(),

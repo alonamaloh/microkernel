@@ -17,7 +17,7 @@ verus! {
 // --------------------------------------------------------------- The root
 
 /// Our format, and its version.
-pub const MAGIC: u64 = 0x3253_454c_4946_5556;
+pub const MAGIC: u64 = 0x3353_454c_4946_5556;
 
 /// Where a block is, and the checksum of what it should have.
 #[derive(Clone, Copy)]

@@ -98,7 +98,7 @@ fn join(folder: &str, name: &str) -> String { if folder.is_empty() { name.into()
 fn put(v: &mut Volume<Disk>, from: &Path, to: &str) {
     if mac(from.metadata(), from).is_dir() {
         if !to.is_empty() && !matches!(good(v.look_at(to.as_bytes())), Reply::Is(None)) {
-            done(good(v.make_folder(to.as_bytes())), to);
+            done(good(v.make_folder(to.as_bytes(), false)), to);
         }
         let mut names: Vec<_> = mac(std::fs::read_dir(from), from).map(|e| mac(e, from).path()).collect();
         names.sort();
@@ -109,8 +109,8 @@ fn put(v: &mut Volume<Disk>, from: &Path, to: &str) {
         }
     } else {
         let data = mac(std::fs::read(from), from);
-        let mut new = good(v.begin());
-        good(v.append(&mut new, &data));
+        let mut new = good(v.begin(false));
+        good(v.append(&mut new, &data, false));
         done(good(v.finish(&new, to.as_bytes())), to);
     }
 }

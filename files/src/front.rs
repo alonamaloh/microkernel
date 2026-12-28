@@ -589,7 +589,7 @@ impl<D: Device> Front<D> {
             else if q.what == REMOVE { self.server.ask(badge, path, &Ask::Remove) }
             else if q.what == MAKE_FOLDER { self.server.ask(badge, path, &Ask::MakeFolder) }
             else if q.what == BEGIN { self.server.begin(c, badge) }
-            else if q.what == APPEND { self.server.append(c, path) }
+            else if q.what == APPEND { self.server.append(c, badge, path) }
             else if q.what == COMMIT { self.server.finish(c, badge, path) }
             else {
                 proof { lemma_nothing_happened(self.server.volume); }

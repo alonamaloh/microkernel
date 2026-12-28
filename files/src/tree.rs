@@ -1064,6 +1064,49 @@ fn middle_of(v: &Vec<Entry>, size: usize) -> (m: usize)
     m
 }
 
+/// Where to cut if the entry with this key is new: right after it, or before it, if there is at least half of it all on
+/// the left. So when a file grows at its end, the blocks before that are full.
+fn before_new(v: &Vec<Entry>, size: usize, middle: usize, key: &Vec<u8>) -> (m: usize)
+    requires
+        are_short(pairs(v@)), size == total(pairs(v@)), size <= BLOCK + LARGEST,
+        0 < middle < v@.len(), fits(pairs(v@).take(middle as int)), fits(pairs(v@).skip(middle as int)),
+    ensures 0 < m < v@.len(), fits(pairs(v@).take(m as int)), fits(pairs(v@).skip(m as int)),
+{
+    let ghost e = pairs(v@);
+    let (mut m, mut left) = (0usize, 0usize);
+    assert(e.take(0) =~= seq![]);
+    while m < v.len() && !is_same(&v[m].key, key)
+        invariant m <= v@.len(), e == pairs(v@), left == total(e.take(m as int)), are_short(e), size == total(e), left <= size <= BLOCK + LARGEST,
+        decreases v@.len() - m,
+    {
+        proof {
+            lemma_total(e, m as int);
+            assert(e[m as int].0.len() <= LONGEST_KEY);
+            assert(e =~= e.take(m + 1) + e.skip(m + 1));
+            lemma_total_joined(e.take(m + 1), e.skip(m + 1));
+        }
+        left = left + 4 + v[m].key.len() + v[m].value.len();
+        m += 1;
+    }
+    if m < v.len() && v.len() - m > 1 && left >= size / 2 {
+        proof { lemma_total(e, m as int); assert(e[m as int].0.len() <= LONGEST_KEY); }
+        let with_it = left + 4 + v[m].key.len() + v[m].value.len();
+        proof {
+            assert(e =~= e.take(m + 1) + e.skip(m + 1));
+            lemma_total_joined(e.take(m + 1), e.skip(m + 1));
+            assert(are_short(e.take(m + 1)) && are_short(e.skip(m + 1)));
+        }
+        if 2 + with_it <= BLOCK && 2 + (size - with_it) <= BLOCK { return m + 1; }
+    }
+    if m == 0 || m == v.len() || left < size / 2 || 2 + left > BLOCK || 2 + (size - left) > BLOCK { return middle; }
+    proof {
+        assert(e =~= e.take(m as int) + e.skip(m as int));
+        lemma_total_joined(e.take(m as int), e.skip(m as int));
+        assert(are_short(e.take(m as int)) && are_short(e.skip(m as int)));
+    }
+    m
+}
+
 /// Write these entries as two nodes, the second one beginning with entry `m`.
 fn emit_two<D: Device>(store: &mut Store<D>, v: Vec<Entry>, m: usize,
     kids: Ghost<Seq<Tree>>, h: Ghost<nat>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
@@ -1127,8 +1170,8 @@ fn emit_two<D: Device>(store: &mut Store<D>, v: Vec<Entry>, m: usize,
     Ok((Out::Two(b, k, c), Ghost(ts)))
 }
 
-/// Write these entries as one node, or as two if they need more room.
-fn emit<D: Device>(store: &mut Store<D>, v: Vec<Entry>,
+/// Write these entries as one node, or as two if they need more room. The one with the key `new` was not there before.
+fn emit<D: Device>(store: &mut Store<D>, v: Vec<Entry>, new: &Vec<u8>,
     kids: Ghost<Seq<Tree>>, h: Ghost<nat>, lo: Ghost<Key>, hi: Ghost<Option<Key>>)
     -> (r: Result<(Out, Ghost<Seq<Tree>>), Problem>)
     requires
@@ -1150,7 +1193,8 @@ fn emit<D: Device>(store: &mut Store<D>, v: Vec<Entry>,
         proof { lemma_one_node(*store, *old(store), e, kids@, h@, b.block as int, t@); }
         return Ok((Out::One(b), Ghost(ts)));
     }
-    let m = middle_of(&v, size);
+    let mut m = middle_of(&v, size);
+    m = before_new(&v, size, m, new);
     emit_two(store, v, m, kids, h, lo, hi)
 }
 
@@ -1417,7 +1461,7 @@ fn change_leaf<D: Device>(store: &mut Store<D>, ptr: Ptr, key: &Vec<u8>, value: 
         }
         return Ok((Out::Nothing, Ghost(ts0)));
     }
-    let (out, ts) = match emit(store, v, Ghost(t@.kids), Ghost(0), lo, hi) {
+    let (out, ts) = match emit(store, v, key, Ghost(t@.kids), Ghost(0), lo, hi) {
         Ok(x) => x,
         Err(p) => {
             proof { lemma_later(*store, s1, *old(store)); }
@@ -1661,7 +1705,8 @@ fn write_above<D: Device>(store: &mut Store<D>, b: u64, v: Vec<Entry>, t: Ghost<
 {
     let ghost s2 = *store;
     let ghost ks = swapped(t@.kids, i@, ts@);
-    let (out, us) = match emit(store, v, Ghost(ks), h, lo, hi) {
+    let nothing: Vec<u8> = Vec::new();
+    let (out, us) = match emit(store, v, &nothing, Ghost(ks), h, lo, hi) {
         Ok(x) => x,
         Err(p) => {
             proof { lemma_later(*store, s2, s0@); }
