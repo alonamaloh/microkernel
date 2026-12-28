@@ -21,6 +21,7 @@ need OpenSSL (`brew install openssl`).
     ./net.sh                # test the network, between the system and this Mac
     ./random.sh             # test that random numbers differ after each start
     ./crash.sh              # stop the machine at random moments, and check the disk
+    ./fail.sh               # make servers fail all the time: they have to start again
     ./attack.sh             # run hostile user programs
     ./attack.sh tcg         # the same, emulated: this notices more kinds of bugs
     ./stability.sh          # check the proofs under several solver seeds

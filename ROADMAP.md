@@ -8,13 +8,12 @@ Sizes of work: S is hours, M is days, L is weeks or more.
 ## 1. Robust: nothing may bring the system down, or make it useless
 
 - [ ] One program can take all of the disk that programs can have: 15 of 16 parts. The rest is for the user. A limit for each program is missing. (S)
-- [ ] When a server ends because of a mistake, nobody starts it again. Whoever asks it waits for ever, and if that is the
-      launcher, then the machine even switches itself off, as nothing can happen any more. (M) Done for `names.rs`, which
-      reads what strangers send: the kernel tells the launcher, and only the network is gone. Missing: disk, files,
-      second disk, gate, clock, console, and starting any of them again.
+- [ ] When the launcher fails, then nobody starts it again, and the system stops. All other servers start again by themselves when
+      one of their checks fails: see `user/src/restart.rs`. (M) Also missing for them: stacks that are too small, which are
+      faults and not failed checks. And programs that had files open lose them, instead of going on.
 - [ ] A server that never finishes blocks everybody, as servers have higher priorities. (M: find out, and start it again)
-- [ ] After the disk has reported one error, the file server refuses everything until the next start. (M)
-- [ ] Nobody checks the disk for blocks that have become unreadable or changed by themselves. (M: checksums)
+- [ ] Whoever reads a file on a damaged part of the disk makes the file server start again, and others lose their open files. (S)
+- [ ] Nobody looks for damaged parts of the disk before somebody needs them. (S) (When they are read, checksums find them.)
 
 ## 2. No small limits
 

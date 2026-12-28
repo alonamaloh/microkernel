@@ -11,7 +11,7 @@ const _: (&[u8], &[u8]) = // rebuild when they change
 
 // The image starts with a header that tells the kernel where each part ends
 // (see user.ld, and kernel/src/image.rs, which reads it). We start without a
-// stack, so setting one up comes first.
+// stack, so setting one up comes first: see restart.rs.
 global_asm!(
     ".section .header, \"ax\"",
     ".quad _start, __text_end, __rodata_end, __data_end, __stack_bottom, __stack_top, __file_end",
@@ -19,13 +19,6 @@ global_asm!(
     ".section .stack_end, \"aw\"",
     ".quad 0",
     ".text",
-    ".global _start",
-    "_start:",
-    "adrp x9, __stack_top", // x0 and x1 are arguments from whoever started us
-    "add  x9, x9, :lo12:__stack_top",
-    "mov  sp, x9",
-    "bl   main",
-    "brk  #0",
 );
 
 // --------------------------------------------------------------- System calls
@@ -51,6 +44,8 @@ pub enum Error {
     Revoked,
     /// There is more to do: make the same call again.
     Unfinished,
+    /// This is not from the kernel: the server does not know, or it has failed.
+    NoAnswer,
 }
 
 fn check(result: u64) -> Result<(), Error> {
@@ -116,7 +111,9 @@ fn system_call(call: Call) -> Result<Message, Error> {
              inout("x1") call.message => value, out("x2") badge, inout("x4") pass => gift,
              options(nostack));
     }
-    check(result).map(|_| Message { value, badge, gift: gift != 0 })
+    let message = check(result).map(|_| Message { value, badge, gift: gift != 0 });
+    if call.number == 3 && message.is_ok() { restart::perhaps_fail(); }
+    message
 }
 
 impl Sender {
@@ -165,22 +162,14 @@ impl Sender {
     }
 
     /// Send, then wait for the answer on `reply`, in one step. The server gets
-    /// a copy of `reply` that only allows sending, to answer with.
+    /// a copy of `reply` that only allows sending, to answer with. If it has no answer, then it signals instead: every
+    /// number could be taken for one.
     pub fn call(self, value: u64, reply: Receiver) -> Result<u64, Error> {
-        system_call(Call {
-            number: 5, slot: self.0, message: value, reply: reply.0,
-            gift: Some(Gift { slot: reply.0, rights: SEND }), into: None,
-        })
-        .map(|m| m.value)
-    }
-
-    /// The same, if any number can be an answer. When a server has none, it signals instead.
-    fn call_for_number(self, value: u64, reply: Receiver) -> Result<u64, Error> {
         let answer = system_call(Call {
             number: 5, slot: self.0, message: value, reply: reply.0,
             gift: Some(Gift { slot: reply.0, rights: SEND }), into: None,
         })?;
-        if answer.badge == NEWS { Err(Error::NoCapability) } else { Ok(answer.value) }
+        if answer.badge == NEWS { Err(Error::NoAnswer) } else { Ok(answer.value) }
     }
 
     /// The same, for an answer that brings a capability into slot `into`.
@@ -242,7 +231,9 @@ impl Receiver {
             // Somebody more important ran after the reply, so the kernel stopped there.
             return self.receive_into(into);
         }
-        check(result).map(|_| Message { value: received, badge, gift: gift != 0 })
+        let message = check(result).map(|_| Message { value: received, badge, gift: gift != 0 });
+        if message.is_ok() { restart::perhaps_fail(); }
+        message
     }
 
     /// We have served the device behind this endpoint: it may interrupt again.
@@ -298,10 +289,19 @@ impl Memory {
     /// its slot. The rest goes to an empty slot.
     pub fn split(self, at: usize, into: u64) -> Result<(Memory, Memory), Error> {
         cut(self.slot, at, into)?;
-        Ok((
+        Ok(self.pieces(at, into))
+    }
+
+    /// The same for a server that prepares its memory: if it has started again, then it is cut already.
+    pub fn split_once(self, at: usize, into: u64) -> Result<(Memory, Memory), Error> {
+        if restart::has_happened() { Ok(self.pieces(at, into)) } else { self.split(at, into) }
+    }
+
+    fn pieces(self, at: usize, into: u64) -> (Memory, Memory) {
+        (
             Memory { pages: at, ..self },
             Memory { slot: into, pages: self.pages - at, first: self.first + at },
-        ))
+        )
     }
 
     /// Undo that. `next` has to come right after this. Its slot is empty then.
@@ -1085,7 +1085,7 @@ macro_rules! println {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     println!("{info}");
-    stop()
+    restart::after_panic()
 }
 
 // ------------------------------------------------------------ The serial port
@@ -1170,9 +1170,12 @@ impl Disk {
             return Err(Error::NoCapability);
         }
         let buffer = |i: usize, kind: u64| {
-            driver.call_into(kind << 60, reply, slots[i])?;
             let memory = Memory { slot: slots[i], pages: DISK_BUFFER_PAGES, first: 0 };
-            memory.live(place + i * DISK_BUFFER_PAGES, i == 1)
+            let see = || memory.live(place + i * DISK_BUFFER_PAGES, i == 1);
+            // After a restart, we still have them, and the driver could not lend them twice.
+            if let (true, Ok(view)) = (restart::has_happened(), see()) { return Ok(view); }
+            driver.call_into(kind << 60, reply, slots[i])?;
+            see()
         };
         let input = buffer(0, disk_request::INPUT_BUFFER)?;
         let output = buffer(1, disk_request::OUTPUT_BUFFER)?;
@@ -1309,6 +1312,8 @@ pub enum FileError {
     NotAllowed = 8,
     /// There are too many clients or handles.
     TooMany = 9,
+    /// The server had to start again, and has forgotten us. Perhaps it has done what we asked for, or perhaps not.
+    Restarted = 10,
 }
 
 impl FileError {
@@ -1316,11 +1321,13 @@ impl FileError {
         match n.wrapping_sub(file_request::FAILED) {
             2 => FileError::NotFound,
             3 => FileError::WrongKind,
+            5 => FileError::NoServer,
             4 => FileError::BadRequest,
             6 => FileError::Full,
             7 => FileError::BadName,
             8 => FileError::NotAllowed,
             9 => FileError::TooMany,
+            10 => FileError::Restarted,
             _ => FileError::Disk,
         }
     }
@@ -1338,6 +1345,7 @@ impl fmt::Display for FileError {
             FileError::BadName => "this name is not allowed",
             FileError::NotAllowed => "this is not allowed",
             FileError::TooMany => "too many programs use files",
+            FileError::Restarted => "the file server had to start again: please try again",
         })
     }
 }
@@ -1366,7 +1374,8 @@ impl Files {
         let number = self.ask(file_request::NARROW, rights, 0, path)?;
         match self.server.call_into(file_request::COLLECT, self.reply, into) {
             Ok(m) if m.value == 0 && m.gift => Ok(number),
-            _ => Err(FileError::NoServer),
+            Ok(m) => Err(FileError::from_number(m.value)),
+            Err(_) => Err(FileError::NoServer),
         }
     }
 
@@ -1389,6 +1398,18 @@ impl Files {
     /// The path has this length, and more can come after it.
     fn ask_for(&mut self, what: u64, a: u64, b: u64, length: usize, path: &[u8]) -> Result<u64, FileError> {
         use file_request::*;
+        if let Some(answer) = self.try_to_ask(what, a, b, length, path)? { return Ok(answer); }
+        // It has started again, and does not know us any more. If our right still means something there, then we go on. (Most
+        // do not: it only knows the first one, for everything.) But our new file is lost.
+        *self = Files::connect(self.server, self.reply, self.buffer.slot, self.place)
+            .map_err(|e| if e == FileError::Disk { e } else { FileError::Restarted })?;
+        if what == APPEND || what == COMMIT { return Err(FileError::Restarted); }
+        self.try_to_ask(what, a, b, length, path)?.ok_or(FileError::Restarted)
+    }
+
+    /// This is `None` if the server has done nothing, because it does not know us.
+    fn try_to_ask(&mut self, what: u64, a: u64, b: u64, length: usize, path: &[u8]) -> Result<Option<u64>, FileError> {
+        use file_request::*;
         {
             let mut view = self.buffer.write(self.place).map_err(|_| FileError::NoServer)?;
             for (i, word) in [what, a, b, length as u64].into_iter().enumerate() {
@@ -1397,7 +1418,9 @@ impl Files {
             view[PATH_AT..][..path.len()].copy_from_slice(path);
         }
         match self.server.call_into(REQUEST, self.reply, self.buffer.slot) {
-            Ok(m) if m.value < FAILED => Ok(m.value),
+            // Every answer brings our buffer, if we have one.
+            Ok(m) if !m.gift && matches!(FileError::from_number(m.value), FileError::BadRequest | FileError::NotAllowed) => Ok(None),
+            Ok(m) if m.value < FAILED => Ok(Some(m.value)),
             Ok(m) => Err(FileError::from_number(m.value)),
             Err(_) => Err(FileError::NoServer),
         }
@@ -1508,34 +1531,53 @@ pub const CLOCK_FORGET: u64 = 0xfe << 56;
 /// What a client tells the clock server: one of these, or how long to wait.
 pub const CLOCK_NOW: u64 = 1 << 63;
 pub const CLOCK_DATE: u64 = CLOCK_NOW + 1;
+/// Added to how long to wait: the last such alarm of this client does not count any more.
+pub const CLOCK_ONLY: u64 = 1 << 62;
 
 impl Clock {
     /// How long the machine has been running.
     pub fn now(self) -> Result<u64, Error> {
-        self.server.call(CLOCK_NOW, self.reply)
+        self.ask(CLOCK_NOW)
+    }
+
+    /// If the server only had to start again, then it has an answer the next time.
+    fn ask(self, question: u64) -> Result<u64, Error> {
+        let ask = || self.server.call(question, self.reply);
+        ask().or_else(|_| ask()).or_else(|_| ask())
     }
 
     /// The date and time, in seconds since the beginning of 1970, in UTC. This fails if the
     /// machine does not know.
     pub fn date(self) -> Result<u64, Error> {
-        self.server.call_for_number(CLOCK_DATE, self.reply)
+        self.ask(CLOCK_DATE)
     }
 
     /// Wait for at least so long.
     pub fn sleep(self, time: u64) -> Result<(), Error> {
-        self.server.call(time.min(CLOCK_NOW - 1), self.reply).map(|_| ())
+        match self.server.call(time.min(CLOCK_ONLY - 1), self.reply) {
+            // It always wakes us with a signal.
+            Ok(_) | Err(Error::NoAnswer) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Have the clock server signal this endpoint of ours after some time. So one can wait
     /// for a message there, but not for ever: the news that comes instead has our badge.
     pub fn alarm(self, endpoint: Receiver, time: u64) -> Result<(), Error> {
         let gift = Gift { slot: endpoint.0, rights: SEND };
-        self.server.send_with(time.min(CLOCK_NOW - 1), gift)
+        self.server.send_with(time.min(CLOCK_ONLY - 1), gift)
+    }
+
+    /// The same, in place of the last alarm that we have set in this way. So there is never more than one. Set it again
+    /// after every signal: if the clock had to start again, it can come too early.
+    pub fn only_alarm(self, endpoint: Receiver, time: u64) -> Result<(), Error> {
+        let gift = Gift { slot: endpoint.0, rights: SEND };
+        self.server.send_with(CLOCK_ONLY | time.min(CLOCK_ONLY - 1), gift)
     }
 }
 
 /// As the slot for what comes with a message: we take nothing.
-const NOWHERE: Sender = Sender(u64::MAX);
+pub const NOWHERE: Sender = Sender(u64::MAX);
 
 /// A server that we cannot rely on: perhaps it has crashed, and will never answer. The kernel tells us so, and until then
 /// we ask again if no answer comes, however long that takes: the machine may be very busy. It has to do the same when it gets a question twice, and to answer with the
@@ -1558,7 +1600,7 @@ impl Doubtful {
         if self.is_lost { return false; }
         loop {
             // This has to be there before, as the answer can come at once.
-            let _ = self.clock.alarm(self.reply, Self::AGAIN);
+            let _ = self.clock.only_alarm(self.reply, Self::AGAIN);
             // Ask, if it waits for questions, and wait for the answer: in one step, or the answer could come in between,
             // and get lost. (It sometimes does, if something more important happens then.)
             let gift = Gift { slot: self.reply.0, rights: SEND };
@@ -1587,7 +1629,10 @@ pub struct Randomness {
 impl Randomness {
     /// This fails if the machine has no source of randomness.
     pub fn next(self) -> Result<u64, Error> {
-        self.server.call_for_number(0, self.reply)
+        let ask = || self.server.call(0, self.reply);
+        // If the server only had to start again, then it has an answer the next time. Nobody should use something worse
+        // because of that.
+        ask().or_else(|_| ask()).or_else(|_| ask())
     }
 
     /// As many of them as one likes, without asking again.
@@ -1793,6 +1838,7 @@ impl Team {
 
 /// What the shell can ask of the launcher.
 pub mod launcher;
+pub mod restart;
 pub mod gate;
 pub mod names;
 pub mod text;

@@ -13,7 +13,7 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{DnsQueryType, EthernetAddress, IpAddress, IpCidr, Ipv4Address};
 use user::gate::{Wire, FOUND, HARDWARE, LARGEST, OUR_ADDRESS, PLACE, ROUTER, SERVER};
 use user::names::{BIND, FAILED, FIND, FORGET, HOST, LAUNCHER, TEXT, PART};
-use user::{give_up, println, stop, Clock, Randomness, Receiver, Sender, NEWS};
+use user::{give_up, println, restart, stop, Clock, Randomness, Receiver, Sender, NEWS, NOWHERE};
 
 // Our slots:
 const GATE: Sender = Sender(1);
@@ -143,11 +143,13 @@ impl Names {
     /// A request from the launcher.
     fn serve_launcher(&mut self, dns: &mut dns::Socket, kind: u64, about: u64) -> u64 {
         match kind {
-            // The first byte says which part this is. (It can come twice.)
+            // The first byte says which part this is. (It can come twice. But if we have started again in between, then the first
+            // ones are missing, and what we have is part of another name.)
             TEXT => {
                 let bytes = about.to_le_bytes();
                 let from = bytes[0] as usize * PART;
                 let part = bytes[1..=PART].split(|b| *b == 0).next().unwrap_or(&[]);
+                if from > self.length { return FAILED; }
                 let Some(place) = self.text.get_mut(from..from + part.len()) else { return FAILED };
                 place.copy_from_slice(part);
                 self.length = from + part.len();
@@ -156,7 +158,7 @@ impl Names {
             BIND => {
                 if about != 0 && self.find(about).is_some() { return 0; }
                 let (text, length) = (self.text, core::mem::take(&mut self.length));
-                let Some(s) = self.find(0).filter(|_| about != 0) else { return FAILED };
+                let Some(s) = self.find(0).filter(|_| about != 0 && length > 0) else { return FAILED };
                 (s.number, s.host, s.length) = (about, text, length);
                 0
             }
@@ -177,7 +179,15 @@ impl Names {
 
 #[no_mangle]
 extern "C" fn main() -> ! {
-    // Without a network card, nobody will ask us.
+    // Whoever waits for an address gets none if we had to start again.
+    if restart::has_happened() {
+        for slot in FIRST_REPLY..=FIRST_REPLY + STACKS as u64 {
+            let _ = Sender(slot).try_send(FAILED);
+            let _ = give_up(slot);
+        }
+    }
+    restart::is_possible("server for names", FIRST_REPLY as usize + STACKS + 1, NOWHERE, FAILED);
+    if restart::is_hopeless() { serve_without_card(); }
     let Ok(wire) = Wire::connect(GATE, REPLY, EVENTS, SHARED, 0) else { serve_without_card() };
     let Some(hardware) = wire.ask(HARDWARE, 0) else { serve_without_card() };
     let ours: [u8; 6] = hardware.to_be_bytes()[2..].try_into().unwrap();
@@ -208,6 +218,7 @@ extern "C" fn main() -> ! {
     let mut incoming = FIRST_REPLY;
     let mut alarm = u64::MAX;
     loop {
+        assert!(!device.wire.is_lost(), "the network card's driver had to start again");
         iface.poll(time(), device, &mut sockets);
         match sockets.get_mut::<dhcpv4::Socket>(dhcp).poll() {
             Some(dhcpv4::Event::Configured(c)) => {
@@ -248,21 +259,21 @@ extern "C" fn main() -> ! {
 
         // When does the library have something to do by itself?
         let now = CLOCK.now().unwrap_or(0);
-        if alarm <= now {
-            alarm = u64::MAX;
-        }
         if let Some(delay) = iface.poll_delay(Instant::from_micros(now as i64 / 1000), &sockets) {
             let delay = delay.total_micros() * 1000;
             if delay == 0 || device.answer.is_some() {
                 continue;
             }
+            // An alarm that comes too early does no harm.
             if now + delay < alarm {
-                // A later alarm that is still set does no harm.
                 alarm = now + delay;
-                let _ = CLOCK.alarm(EVENTS, delay);
+                let _ = CLOCK.only_alarm(EVENTS, delay);
             }
         }
+        restart::there_is_hope();
         let Ok(message) = EVENTS.receive_into(Sender(incoming)) else { stop() };
+        // Perhaps this was the alarm.
+        if message.badge == NEWS { alarm = u64::MAX; }
         if message.badge == NEWS || !message.gift {
             continue;
         }
@@ -291,11 +302,14 @@ extern "C" fn main() -> ! {
     }
 }
 
+/// Perhaps there is no card, or the gate has just had to start again. So whoever asks us makes us try again.
 fn serve_without_card() -> ! {
-    let incoming = Sender(FIRST_REPLY);
-    let mut next = EVENTS.receive_into(incoming);
-    while let Ok(_) = next {
-        next = EVENTS.answer(incoming, FAILED, incoming);
+    loop {
+        let Ok(request) = EVENTS.receive_into(Sender(FIRST_REPLY)) else { stop() };
+        if request.gift {
+            let _ = Sender(FIRST_REPLY).try_send(FAILED);
+            restart::there_is_hope();
+            restart::now();
+        }
     }
-    stop()
 }

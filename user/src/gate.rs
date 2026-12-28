@@ -31,6 +31,9 @@ pub fn copy_to(view: &LiveView, first: usize, from: &[u8]) {
     }
 }
 
+/// The gate writes this in place of the number of packets when it has started again, and has forgotten us.
+pub const FORGOTTEN: u64 = u64::MAX;
+
 /// Our connection to the gate.
 pub struct Wire {
     gate: Sender,
@@ -55,13 +58,16 @@ impl Wire {
         Ok(Wire { gate, reply, incoming, outgoing, taken: 0 })
     }
 
+    /// Has the gate started again? Then we cannot use this any more.
+    pub fn is_lost(&self) -> bool { self.incoming[0].load(Acquire) == FORGOTTEN }
+
     pub fn ask(&self, kind: u64, about: u64) -> Option<u64> {
         self.gate.call(kind << 56 | about, self.reply).ok().filter(|n| *n != REFUSED)
     }
 
     /// The next packet that has arrived, if there is one. Returns its length.
     pub fn receive(&mut self, to: &mut [u8; PLACE]) -> Option<usize> {
-        if self.incoming[0].load(Acquire) == self.taken { return None; }
+        if self.incoming[0].load(Acquire) == self.taken || self.is_lost() { return None; }
         let first = (1 + self.taken as usize % PLACES) * PLACE / 8;
         let length = (self.incoming[first].load(Acquire) as usize).min(LARGEST);
         copy_from(&self.incoming, first + 1, &mut to[..length]);

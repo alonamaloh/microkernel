@@ -411,6 +411,11 @@ extern "C" fn main(places: usize) -> ! {
     let mut incoming = REPLIES[1];
     let mut alarm = u64::MAX;
     loop {
+        if s.device.0.is_lost() {
+            // The gate has forgotten us, and all our connections are gone.
+            if s.wants.is_some() { s.answer(Err(NetError::NoNetwork)); }
+            exit();
+        }
         // Do everything that can be done now.
         loop {
             s.iface.poll(time(), &mut s.device, &mut s.sockets);
@@ -423,18 +428,15 @@ extern "C" fn main(places: usize) -> ! {
         }
         // When does the library have something to do by itself?
         let now = CLOCK.now().unwrap_or(0);
-        if alarm <= now {
-            alarm = u64::MAX;
-        }
         if let Some(delay) = s.iface.poll_delay(Instant::from_micros(now as i64 / 1000), &s.sockets) {
             let delay = delay.total_micros() * 1000;
             if delay == 0 {
                 continue;
             }
+            // An alarm that comes too early does no harm.
             if now + delay < alarm {
-                // A later alarm that is still set does no harm.
                 alarm = now + delay;
-                let _ = CLOCK.alarm(STACK_EVENTS, delay);
+                let _ = CLOCK.only_alarm(STACK_EVENTS, delay);
             }
         }
         let Ok(message) = STACK_EVENTS.receive_into(Sender(incoming)) else { stop() };
@@ -442,6 +444,8 @@ extern "C" fn main(places: usize) -> ! {
             s.forget();
             s.leaving = true;
         }
+        // Perhaps this was the alarm.
+        if message.badge == NEWS { alarm = u64::MAX; }
         if message.badge == NEWS || !message.gift {
             continue;
         }

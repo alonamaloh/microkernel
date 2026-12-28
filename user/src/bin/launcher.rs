@@ -229,8 +229,8 @@ struct Launcher {
     names: Doubtful,
     /// How many of these there can be.
     room_for_stacks: usize,
-    /// Which of `FOR_SHELL` are there?
-    has_disk: [bool; 2],
+    /// Which of `FOR_SHELL` are there, with their numbers at the file servers?
+    for_shell: [Option<u64>; 2],
 }
 
 /// Our slots for thread `t`: which of them.
@@ -286,11 +286,12 @@ impl Launcher {
 
     fn try_disk_for_shell(&mut self, which: usize) -> Result<Gift, FileError> {
         let slot = FOR_SHELL[which];
-        // We keep a copy, in case that it asks again.
-        if !self.has_disk[which] {
-            self.disk(which == 1)?.narrow("", true, false, slot)?;
-            self.has_disk[which] = true;
+        // It asks again if the file server has started again. Then the old one is worth nothing.
+        if let Some(old) = self.for_shell[which].take() {
+            let _ = self.disk(which == 1)?.withdraw(old);
+            let _ = give_up(slot);
         }
+        self.for_shell[which] = Some(self.disk(which == 1)?.narrow("", true, false, slot)?);
         Ok(Gift { slot, rights: SEND })
     }
 
@@ -318,16 +319,19 @@ impl Launcher {
         let _ = GATE.call(gate::REMOVE << 56 | number, NETWORK_REPLY);
     }
 
+    /// The stack with this number may connect to where this name leads.
+    fn tell_name(&mut self, number: u64, host: &str) -> bool {
+        host.as_bytes().chunks(names::PART).enumerate().all(|(i, part)| {
+            let mut word = [0; 8];
+            word[0] = i as u8;
+            word[1..][..part.len()].copy_from_slice(part);
+            self.names.ask(names::TEXT << 56 | u64::from_le_bytes(word))
+        }) && self.names.ask(names::BIND << 56 | number)
+    }
+
     fn start_stack(&mut self, place: usize, number: u64, host: &str, port: u16) -> Option<()> {
-        if host != "" {
-            for (i, part) in host.as_bytes().chunks(names::PART).enumerate() {
-                let mut word = [0; 8];
-                word[0] = i as u8;
-                word[1..][..part.len()].copy_from_slice(part);
-                if !self.names.ask(names::TEXT << 56 | u64::from_le_bytes(word)) { return None; }
-            }
-            if !self.names.ask(names::BIND << 56 | number) { return None; }
-        }
+        // Twice: if it has to start again in the middle, then it has forgotten the beginning.
+        if host != "" && !self.tell_name(number, host) && !self.tell_name(number, host) { return None; }
         // Whoever listens needs more connections, but not most of the memory.
         let places = if host != "" { 16 } else { (self.free.pages() / 16 / ROOM_PAGES).clamp(16, MOST_CONNECTIONS) };
         let sizes = [user::pages_for(STACK)?, BUFFER_PAGES, places * ROOM_PAGES];
@@ -546,8 +550,10 @@ impl Hands for Launcher {
     }
 
     fn withdraw_file(&mut self, exchange: bool, number: u64) {
-        if let Err(e) = self.disk(exchange).and_then(|files| files.withdraw(number)) {
-            println!("taking back files: {e}");
+        match self.disk(exchange).and_then(|files| files.withdraw(number)) {
+            // (If the server has started again, then it does not know this any more. That is as good.)
+            Ok(()) | Err(FileError::NotAllowed) => {}
+            Err(e) => println!("taking back files: {e}"),
         }
     }
 
@@ -656,7 +662,7 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         borrowed: [None; MOST_PIECES],
         incoming: 0,
         replies: [(0, false); MOST_THREADS],
-        files: None, exchange: None, names: Doubtful { server: NAMES, reply: NAMES_REPLY, clock: OUR_CLOCK, is_lost: false }, stacks: [const { None }; MOST_STACKS], room_for_stacks: 0, has_disk: [false; 2],
+        files: None, exchange: None, names: Doubtful { server: NAMES, reply: NAMES_REPLY, clock: OUR_CLOCK, is_lost: false }, stacks: [const { None }; MOST_STACKS], room_for_stacks: 0, for_shell: [None; 2],
     };
     let launcher = unsafe { &mut *(&raw mut LAUNCHER) };
     let ours = Memory { slot: OUR_MEMORY, pages, first };

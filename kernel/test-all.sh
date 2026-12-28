@@ -51,5 +51,7 @@ wait
 # These need a lot of memory, or cores.
 MEMORY=4G ./type.sh | last '4 GB'
 CORES=20 ./type.sh tcg | last '20 cores'
+./fail.sh 2>/dev/null | last hvf
+./fail.sh tcg 2>/dev/null | last tcg
 ./check.sh 2>&1 | grep 'passed\|results\|^error\|FAILED'
 [ -z "$1" ] || ./stability.sh "$1" | sort

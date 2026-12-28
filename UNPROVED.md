@@ -41,8 +41,12 @@ For secrets, we have only pieces.
       turn is up to `enter` in `main.rs`, and is not proved. The launcher keeps some memory and
       threads for starting programs. And no request
       can clog a server, so that it could not answer others (`theorem_never_clogged`). Not proved: that our servers, which have higher priorities, always finish,
-      and that they never crash. (If `names.rs` does, then only the network is gone. If another one does, everything can stop.
-      The same if `names.rs` goes on, but never answers.)
+      and that they never fail. When one of a server's checks fails, it starts again by itself (`user/src/restart.rs`, 90 lines
+      with assembly, tested by `kernel/fail.sh`): if that is wrong, then the server could go on with something left of its old state.
+      Programs that had files open lose them then. What is proved: a server starting again gives nobody
+      a number that somebody else could still have, as long as `files.rs`, `exchange.rs` and `gate.rs` remember the last one.
+      This does not help if the launcher fails, if a stack is too small (the kernel stops the server for that), or before the
+      disk driver has checked the disk. Then everything can stop.
       One that does not would block everybody. One program can take the disk space of all
       others, but the last sixteenth is only for the user.
 

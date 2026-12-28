@@ -15,8 +15,11 @@ const CTRL_D: u8 = 4;
 
 #[no_mangle]
 extern "C" fn main() -> ! {
+    user::restart::is_possible("keyboard driver", 16, user::NOWHERE, user::restart::SIGNAL);
     serial_port::write(serial_port::CONTROL, 0x301); // on: send and receive
     serial_port::write(serial_port::INTERRUPTS, 0x10); // when there is a character
+    // Perhaps we had just been interrupted. Then this has to come first.
+    if user::restart::has_happened() { let _ = INTERRUPTS.acknowledge(); }
     loop {
         if INTERRUPTS.receive().is_err() {
             stop();

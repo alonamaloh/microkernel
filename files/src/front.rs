@@ -1192,6 +1192,9 @@ pub fn run<D: Device, P: Post>(front: &mut Front<D>, post: &mut P)
             log = before.push(round);
             assert forall|r: int| 0 < r < log.len() implies (#[trigger] log[r]).old == log[r - 1].new by { if r < before.len() { assert(before[r].old == before[r - 1].new); } }
         }
+        // After an error of the disk, we would refuse everything from now on. It is better to look at the disk again, from
+        // the beginning: whoever has called us does that, and tells the client.
+        if front.server.has_failed() { return; }
         next = post.answer(value, gift);
     }
 }

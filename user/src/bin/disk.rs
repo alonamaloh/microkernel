@@ -16,7 +16,7 @@ use core::sync::atomic::Ordering::SeqCst;
 use files::driver::{Driver, Wires, ANSWERS_AT, AVAILABLE, INPUT_AT, OUTPUT_AT, READING, REQUESTS_AT, STATUS_AT};
 use files::driver::{FAILED, MOST_BYTES};
 use user::disk_request::{INPUT_BUFFER, OUTPUT_BUFFER};
-use user::{println, stop, Error, LiveView, Memory, Receiver, Registers, Sender, Slots};
+use user::{println, restart, stop, Error, LiveView, Memory, Receiver, Registers, Sender, Slots};
 use user::{Thread, Threads, DISK_BUFFER_PAGES, PAGE_SIZE, SLOTS};
 
 /// The library wants one for other parts of it. We allocate nothing, and this one has nothing.
@@ -173,6 +173,19 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
     let r = REGISTERS.registers(64).unwrap();
     let sectors = r.read32(device) as u64 | (r.read32(device + 4) as u64) << 32;
     let disk = DISK.get(0);
+    if restart::has_happened() {
+        // The disk still has its address space, and in there nothing but what the client may see, and the queue. We have
+        // checked that before: see below. So only the queue has to begin again. First the disk has to forget the old one.
+        r.write8(common + 20, 0);
+        while r.read8(common + 20) != 0 {}
+        REQUESTS.take_back(true).unwrap();
+        ANSWERS.take_back(true).unwrap();
+        lend_queue(disk);
+        // Perhaps it had just interrupted us. It cannot do that again before we say so.
+        r.read8(reason);
+        let _ = INTERRUPT.acknowledge();
+        serve(&mut Driver { made: 0 }, &mut Queue::new(&r, common, notify, notify_step, reason, sectors));
+    }
     let memory = Memory { slot: MEMORY, pages: 64, first };
     let (tables, rest) = memory.split(16, DATA).unwrap();
     let (data, rest) = rest.split(1, SECRET).unwrap();
@@ -244,6 +257,8 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
 
     lend(disk, INPUT, 2, INPUT_AT, true, true);
     lend(disk, OUTPUT, 3, OUTPUT_AT, false, true);
+    // If one of the checks above fails, then we must not try again.
+    restart::is_possible("disk driver", LAST as usize + 1, CLIENT, FAILED);
     serve(driver, &mut queue)
 }
 

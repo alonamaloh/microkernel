@@ -7,7 +7,7 @@
 #![no_main]
 
 use random::Random;
-use user::{give_up, stop, Receiver, Sender};
+use user::{give_up, restart, stop, Receiver, Sender};
 
 const REQUESTS: Receiver = Receiver(0);
 const CLIENT: Sender = Sender(1); // whoever sent the latest request
@@ -17,6 +17,12 @@ extern "C" fn main(a: u64, b: u64, c: u64, d: u64, is_there: u64) -> ! {
     let mut random = (is_there == 1).then(|| {
         Random::new(core::array::from_fn(|i| ([a, b, c, d][i / 2] >> (32 * (i % 2))) as u32))
     });
+    // If we have to start again, then with another seed, so that nobody gets the same numbers twice. And the first one is
+    // gone.
+    if let Some(random) = &mut random {
+        restart::set_arguments(0, &core::array::from_fn::<u64, 4, _>(|_| random.next() as u64 | (random.next() as u64) << 32));
+    }
+    restart::is_possible("server for random numbers", 16, CLIENT, restart::SIGNAL);
     let mut next = REQUESTS.receive_into(CLIENT);
     loop {
         let Ok(request) = next else { stop() };

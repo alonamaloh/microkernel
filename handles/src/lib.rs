@@ -256,11 +256,12 @@ impl Handle {
 }
 
 impl Table {
-    /// A table with one handle, for everything. Its number is `ROOT`.
-    pub fn new(handles: &'static mut [Handle]) -> (t: Table)
+    /// A table with one handle, for everything. Its number is `ROOT`. All others will have a `serial` of at least
+    /// `first`. So if there was a table before, and nobody has got such a number from that, then none is ever used twice.
+    pub fn new(handles: &'static mut [Handle], first: u64) -> (t: Table)
         requires old(handles)@.len() == SIZE,
         ensures
-            inv(t@), t.is_at(ROOT as u64, ROOT as int),
+            inv(t@), t@.next >= first, t@.next >= 1, t.is_at(ROOT as u64, ROOT as int),
             t@.handles[ROOT as int].place() == Seq::<u8>::empty(),
             t@.handles[ROOT as int].changes(), t@.handles[ROOT as int].shares(),
             forall|i: int| 0 <= i < SIZE && i != ROOT ==> !(#[trigger] t@.handles[i]).live(),
@@ -278,7 +279,14 @@ impl Table {
         handles[ROOT] = Handle {
             is_live: true, badge: ROOT as u64, parent: ROOT, path: Path::empty(), may_change: true, may_share: true,
         };
-        Table { handles, next: 1 }
+        Table { handles, next: if first > 1 { first } else { 1 } }
+    }
+
+    /// The `serial` of whatever comes after this number, for `new`.
+    pub fn after(badge: u64) -> (n: u64)
+        ensures n == badge as int / SIZE as int + 1,
+    {
+        badge / SIZE as u64 + 1
     }
 
     /// The place of the handle with this number, if it has not been withdrawn.

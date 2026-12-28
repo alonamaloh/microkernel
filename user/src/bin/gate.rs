@@ -10,8 +10,8 @@
 use core::sync::atomic::Ordering::{Acquire, Release, SeqCst};
 use gate::neighbours::{Neighbours, LENGTH};
 use gate::{Gate, Reply, Rule, CLIENTS, HARDWARE, LAUNCHER, REFUSED};
-use user::gate::{copy_from, copy_to, IN_PAGES, LARGEST, OUT_PAGES, PLACE, PLACES};
-use user::{give_up, stop, Gift, LiveView, Memory, Receiver, Registers, Sender, Slots};
+use user::gate::{copy_from, copy_to, FORGOTTEN, IN_PAGES, LARGEST, OUT_PAGES, PLACE, PLACES};
+use user::{give_up, restart, stop, Gift, LiveView, Memory, Receiver, Registers, Sender, Slots};
 use user::{Thread, Threads, GRANT, NEWS, SEND, SLOTS};
 
 // Our slots:
@@ -154,20 +154,25 @@ fn lend(card: Thread, memory: Memory, slot: u64, at: u64, write: bool) {
 impl Card {
     /// Switch the card on. Returns its address too.
     fn new(tables: Memory, common: u64, notify: u64, notify_step: u64, device: u64) -> (Card, [u8; 6]) {
+        let r = REGISTERS.registers(0).unwrap();
+        // Whatever it is doing, it stops now.
+        r.write8(common + 20, 0);
+        while r.read8(common + 20) != 0 {}
+        for memory in [REQUESTS, ANSWERS, FROM_CARD, TO_CARD] { memory.take_back(true).unwrap(); }
         for page in [REQUESTS, ANSWERS] {
-            page.live(0, true).unwrap().iter().for_each(|word| word.store(0, SeqCst));
+            page.live(8, true).unwrap().iter().for_each(|word| word.store(0, SeqCst));
         }
         let card = CARD.get(0);
-        card.equip(FOR_CARD).unwrap();
-        card.furnish(tables).unwrap();
+        // It keeps its address space, also after a restart.
+        if !restart::has_happened() {
+            card.equip(FOR_CARD).unwrap();
+            card.furnish(tables).unwrap();
+        }
         lend(card, REQUESTS, 0, REQUESTS_AT, false);
         lend(card, ANSWERS, 1, ANSWERS_AT, true);
         lend(card, FROM_CARD, 2, FROM_CARD_AT, true);
         lend(card, TO_CARD, 3, TO_CARD_AT, false);
 
-        let r = REGISTERS.registers(0).unwrap();
-        r.write8(common + 20, 0);
-        while r.read8(common + 20) != 0 {}
         r.write8(common + 20, 1 | 2); // we have seen it, and can drive it
         r.write32(common + 8, 0);
         r.write32(common + 12, 1 << 5); // feature 5: it knows its address
@@ -384,12 +389,19 @@ impl Network {
         let value = match self.gate.serve(badge, message) {
             Reply::Number(n) => n,
             Reply::New(badge) => {
+                // Nobody may ever get this number again, also after a restart.
+                restart::keep(0, badge);
                 if let Some(i) = self.gate.find(badge) {
                     self.shared[i].clear();
                 }
                 return (badge, Some(Gift { slot: EVENTS.0, rights: SEND | GRANT }), Some(badge));
             }
-            Reply::In(i) => return (0, Some(self.shared[i].incoming.lend_to_read()), None),
+            Reply::In(i) => {
+                // It meets us, perhaps again: one of us could have started again. (Only `names` can go on after that, as it
+                // has the first number.)
+                self.shared[i].clear();
+                return (0, Some(self.shared[i].incoming.lend_to_read()), None);
+            }
             Reply::Out(i) => return (0, Some(self.shared[i].outgoing.lend_to_write()), None),
             Reply::Wake(i) => {
                 // It stays there, so the next one needs another slot.
@@ -446,7 +458,7 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
         if rest.pages == pages {
             return rest;
         }
-        let (piece, others) = rest.split(pages, slot).unwrap();
+        let (piece, others) = rest.split_once(pages, slot).unwrap();
         rest = others;
         piece
     };
@@ -458,6 +470,19 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
             wake: FIRST_WAKE + i as u64, can_wake: false, has_news: false,
         }
     });
+    if restart::has_happened() {
+        // Everybody has to know that we have forgotten them.
+        shared.iter().for_each(|s: &Shared| s.to_client[0].store(FORGOTTEN, SeqCst));
+        for slot in FIRST_WAKE - 1..FIRST_WAKE + CLIENTS as u64 {
+            let _ = Sender(slot).signal();
+            let _ = give_up(slot);
+        }
+    }
+    // Perhaps the card had just interrupted us. It cannot do that again before we say so.
+    if restart::has_happened() {
+        card.pages.registers.read8(reason);
+        let _ = EVENTS.acknowledge();
+    }
     // This is too large for our stack.
     static mut GATE: Gate = Gate::new();
     static mut NETWORK: Option<Network> = None;
@@ -469,6 +494,7 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
     };
     // The boot table gives this number to the one who asks for names.
     assert!(net.gate.add(Rule::Names) == Some(1) && LAUNCHER == 0);
+    net.gate.skip(restart::kept(0));
     let mut incoming = FIRST_WAKE - 1;
     loop {
         net.empty_card();
@@ -484,6 +510,7 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
         if !message.gift {
             continue;
         }
+        restart::is_possible("gate", (FIRST_WAKE as usize) + CLIENTS, Sender(incoming), REFUSED);
         let is_wake = message.value >> 56 == gate::WAKE;
         let (value, gift, badge) = net.serve(message.badge, message.value, &mut incoming);
         if is_wake {

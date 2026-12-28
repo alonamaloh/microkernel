@@ -13,8 +13,8 @@ use user::launcher::{Launcher, RunError};
 use user::session::{END_OF_INPUT, FAILED, KEY, LAST_PART, LINE, OUTPUT, READ, WRITE};
 use user::line::{Completion, Editor, History, Line, Next};
 use user::text::Text;
-use user::{exit, give_up, print, println, share_lines_with, stop, FileError, Files};
-use user::{Message, Receiver, Sender, NEWS, PAGE_SIZE};
+use user::{exit, give_up, print, println, restart, share_lines_with, stop, FileError, Files};
+use user::{Message, Receiver, Sender, NEWS, NOWHERE, PAGE_SIZE};
 
 // Our slots:
 const EVENTS: Receiver = Receiver(1);
@@ -686,7 +686,7 @@ fn help() {
 }
 
 #[no_mangle]
-extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo: u64) -> ! {
+extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, slots: usize, _: u64, demo: u64) -> ! {
     static mut SHELL: Shell = Shell {
         launcher: LAUNCHER,
         programs: [None; MOST_PROGRAMS],
@@ -697,7 +697,12 @@ extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo:
     };
     let shell = unsafe { &mut *(&raw mut SHELL) };
     shell.replies = core::array::from_fn(|t| FIRST_SPARE + 1 + t as u64);
-    if demo != 0 {
+    restart::is_possible("shell", slots, NOWHERE, restart::SIGNAL);
+    if restart::has_happened() {
+        // We do not know any more which programs there are, and nobody else could stop them.
+        for t in 0..MOST_PROGRAMS { shell.launcher.stop(t); }
+        share_lines_with(0);
+    } else if demo != 0 {
         // The busy program sends us a 0 when it is done, so that its output comes first.
         while EVENTS.receive().unwrap().badge != FROM_BUSY {}
     } else {
@@ -717,6 +722,8 @@ extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo:
                 Err(e) => println!("the square server did not answer: {e:?}"),
             }
         } else if let Err(e) = shell.command(text) {
+            // Next time, ask the launcher for a new right.
+            if e == RunError::File(FileError::Restarted) { (shell.files, shell.exchange) = (None, None); }
             println!("{e}");
         }
     }

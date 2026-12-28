@@ -15,7 +15,7 @@
 use fat::{Entry, Error, NewFile, Sectors, Volume};
 use handles::{Path, Table};
 use user::file_request::*;
-use user::{println, stop, table_in, Disk, FileError, Gift, Memory, Receiver, Sender};
+use user::{println, restart, stop, table_in, Disk, FileError, Gift, Memory, Receiver, Sender};
 use user::{FILE_BUFFER_PAGES, GRANT, SEND, TABLE_PAGES};
 
 // Our slots:
@@ -268,8 +268,8 @@ extern "C" fn main(pages: usize, first: usize) -> ! {
     // How much there is for buffers: see kernel/src/programs.rs.
     let count = ((pages - TABLE_PAGES) / FILE_BUFFER_PAGES).min(MOST_CLIENTS);
     let memory = Memory { slot: MEMORY, pages, first };
-    let (table, mut memory) = memory.split(TABLE_PAGES, FIRST_BUFFER + MOST_CLIENTS as u64).unwrap();
-    let table = Table::new(table_in(table, table.good_place(TABLE_AT), handles::SIZE, handles::Handle::nothing()).unwrap());
+    let (table, mut memory) = memory.split_once(TABLE_PAGES, FIRST_BUFFER + MOST_CLIENTS as u64).unwrap();
+    let table = Table::new(table_in(table, table.good_place(TABLE_AT), handles::SIZE, handles::Handle::nothing()).unwrap(), restart::kept(0));
     // All of this together would be too much for our stack.
     static mut KNOWN: [Client; MOST_CLIENTS] = [const {
         Client { handle: None, buffer: Memory::page(0), last: None, new: None, made: None }
@@ -277,8 +277,11 @@ extern "C" fn main(pages: usize, first: usize) -> ! {
     let clients = &mut unsafe { &mut *(&raw mut KNOWN) }[..count];
     for (i, client) in clients.iter_mut().enumerate() {
         // The last piece needs no cut.
-        (client.buffer, memory) = if memory.pages == FILE_BUFFER_PAGES { (memory, memory) } else { memory.split(FILE_BUFFER_PAGES, FIRST_BUFFER + i as u64).unwrap() };
+        (client.buffer, memory) = if memory.pages == FILE_BUFFER_PAGES { (memory, memory) } else { memory.split_once(FILE_BUFFER_PAGES, FIRST_BUFFER + i as u64).unwrap() };
     }
+    // This disk comes from other computers, so anything can be on it.
+    restart::is_possible("file server for the second disk", FIRST_BUFFER as usize + MOST_CLIENTS + 1, CLIENT, FAILED + FileError::Restarted as u64);
+    if restart::is_hopeless() { refuse_all(); }
     let volume = match Disk::connect(DRIVER, DRIVER_REPLY, DISK_BUFFERS, 0) {
         Ok(disk) => Volume::open(TheDisk(disk)),
         Err(_) => Err(Error::Disk),
@@ -290,9 +293,12 @@ extern "C" fn main(pages: usize, first: usize) -> ! {
     let server = unsafe { &mut *(&raw mut SERVER) }
         .insert(Server { table, clients, volume });
 
+    let mut answered = false;
     let mut next = CLIENTS.receive_into(CLIENT);
     loop {
         let Ok(request) = next else { stop() };
+        if answered { restart::there_is_hope(); }
+        answered = true;
         if !request.gift {
             next = CLIENTS.receive_into(CLIENT);
             continue;
@@ -320,6 +326,8 @@ extern "C" fn main(pages: usize, first: usize) -> ! {
             next = match server.clients[c].made.take() {
                 // Whoever gets this may pass it on.
                 Some(badge) => {
+                    // Nobody may ever get this number again, also after a restart.
+                    restart::keep(0, Table::after(badge));
                     let gift = Gift { slot: CLIENTS.0, rights: SEND | GRANT };
                     CLIENTS.answer_with_badge(CLIENT, 0, Some(gift), Some(badge), CLIENT)
                 }
@@ -334,5 +342,19 @@ extern "C" fn main(pages: usize, first: usize) -> ! {
             server.handle(c, handle, &mut view).unwrap_or_else(number)
         };
         next = CLIENTS.answer_with(CLIENT, answer, Some(ours.lend_to_write()), CLIENT);
+    }
+}
+
+/// We cannot even start with what is on this disk. Whoever comes to meet us makes us try again, and we know nobody else.
+fn refuse_all() -> ! {
+    let mut next = CLIENTS.receive_into(CLIENT);
+    loop {
+        let Ok(request) = next else { stop() };
+        if request.gift && request.value == CONNECT {
+            let _ = CLIENT.try_send(FAILED + FileError::Disk as u64);
+            restart::there_is_hope();
+            restart::now();
+        }
+        next = if request.gift { CLIENTS.answer(CLIENT, FAILED + FileError::BadRequest as u64, CLIENT) } else { CLIENTS.receive_into(CLIENT) };
     }
 }

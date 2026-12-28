@@ -12,7 +12,18 @@ SECTIONS
     . = ALIGN(4096);
     __rodata_end = .;
     .data   : {
-        *(.data .data.*) *(.bss .bss.*) *(COMMON)
+        . = ALIGN(16);          /* these four are for restart.rs */
+        __init_start = .;
+        *(.data .data.*)
+        . = ALIGN(16);
+        __init_end = .;
+        *(.bss .bss.*) *(COMMON)
+        . = ALIGN(16);
+        __zero_end = .;
+        KEEP(*(.keep))
+        . = ALIGN(16);
+        __init_copy = .;
+        . += __init_end - __init_start;
         . = ALIGN(4096);
         __data_end = .;
         . += 0x1000;            /* never mapped: overflowing the stack faults */

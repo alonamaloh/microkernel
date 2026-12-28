@@ -354,6 +354,16 @@ impl Gate {
         self.names = names;
     }
 
+    /// Numbers up to here may be in use somewhere, from before we started again: nobody gets one of them.
+    pub fn skip(&mut self, last: u64)
+        requires old(self).ok(),
+        ensures
+            final(self).ok(), final(self).clients == old(self).clients, final(self).address == old(self).address, final(self).names == old(self).names,
+            final(self).next >= old(self).next, last < u64::MAX ==> final(self).next > last,
+    {
+        if last < u64::MAX && self.next <= last { self.next = last + 1; }
+    }
+
     pub fn find(&self, badge: u64) -> (r: Option<usize>)
         ensures match r { Some(i) => self.is_at(badge, i as int), None => forall|i: int| !#[trigger] self.is_at(badge, i) },
     {

@@ -19,7 +19,7 @@ use files::server::Server;
 use files::store::Problem;
 use files::volume::Volume;
 use user::session::Heap;
-use user::{println, stop, Disk, Gift, Memory, Receiver, Sender, WriteView, NEWS};
+use user::{println, restart, Disk, Gift, Memory, Receiver, Sender, WriteView, NEWS};
 use user::{table_in, FILE_BUFFER_PAGES, GRANT, PAGE_SIZE, RECEIVE, SEND, TABLE_PAGES};
 use files::Ghost;
 
@@ -90,6 +90,10 @@ impl Calls for System {
 
     fn answer(&mut self, at: u64, to: u64, value: u64, gift: Option<calls::Gift>) -> Option<Got> {
         let with = gift.map(|g| Gift { slot: g.slot, rights: g.rights });
+        // Nobody may ever get this number again, also after a restart.
+        if let Some(badge) = gift.and_then(|g| g.badge) { restart::keep(0, Table::after(badge)); }
+        // The last request has gone well.
+        restart::there_is_hope();
         got(Receiver(at).answer_with_badge(Sender(to), value, with, gift.and_then(|g| g.badge), Sender(to)))
     }
 
@@ -119,19 +123,21 @@ extern "C" fn main(pages: usize, first: usize, _: u64, _: u64, _: u64, _: u64, _
     let pages = pages - TABLE_PAGES;
     let count = (pages / 2 / FILE_BUFFER_PAGES).min(mail::MOST);
     let for_heap = pages - count * FILE_BUFFER_PAGES;
-    let (table, memory) = memory.split(TABLE_PAGES, FIRST_BUFFER + count as u64).unwrap();
-    let table = Table::new(table_in(table, table.good_place(TABLE_AT), SIZE, Handle::nothing()).unwrap());
-    let (heap, mut memory) = memory.split(for_heap, FIRST_BUFFER).unwrap();
+    let (table, memory) = memory.split_once(TABLE_PAGES, FIRST_BUFFER + count as u64).unwrap();
+    let table = Table::new(table_in(table, table.good_place(TABLE_AT), SIZE, Handle::nothing()).unwrap(), restart::kept(0));
+    let (heap, mut memory) = memory.split_once(for_heap, FIRST_BUFFER).unwrap();
     heap_from(heap);
     let mut buffers = Vec::new();
     for i in 0..count {
         let buffer;
         // Buffer `i` stays in slot `FIRST_BUFFER + i`, and the rest goes to the next one. The last needs no cut.
-        (buffer, memory) = if i + 1 < count { memory.split(FILE_BUFFER_PAGES, FIRST_BUFFER + i as u64 + 1).unwrap() } else { (memory, memory) };
+        (buffer, memory) = if i + 1 < count { memory.split_once(FILE_BUFFER_PAGES, FIRST_BUFFER + i as u64 + 1).unwrap() } else { (memory, memory) };
         // `Mail::new` relies on this. Otherwise, clients would get the buffers of others.
         assert!(buffer.slot == FIRST_BUFFER + i as u64 && buffer.pages == FILE_BUFFER_PAGES);
         buffers.push(buffer);
     }
+    restart::is_possible("file server", FIRST_BUFFER as usize + count + 1, CLIENT, front::FAILED + user::FileError::Restarted as u64);
+    if restart::is_hopeless() { refuse_all(); }
     // For the proof, this says what is on the disk: something of ours, or nothing that looks like it.
     let promise = Ghost::assume_new_fallback(|| unreachable!());
     // Half of our memory is for blocks of the disk. The heap likes powers of 2.
@@ -141,6 +147,8 @@ extern "C" fn main(pages: usize, first: usize, _: u64, _: u64, _: u64, _: u64, _
         .and_then(|disk| Volume::open(disk, promise));
     let volume = match volume {
         Ok(volume) => volume,
+        // Perhaps only the driver has had to start again.
+        Err(Problem::Disk) if restart::tries() == 0 => restart::now(),
         Err(p) => {
             println!("{}", match p {
                 Problem::Format => "there is no file system of ours on the disk",
@@ -151,16 +159,24 @@ extern "C" fn main(pages: usize, first: usize, _: u64, _: u64, _: u64, _: u64, _
     };
     let mut front = Front::new(Server::new(table, volume, count), count);
     front::run(&mut front, &mut Mail::new(System { buffers, views: (0..count).map(|_| None).collect() }, count));
-    stop()
+    // The disk has reported an error, and `run` has not answered yet. Look at the disk again, from the beginning. What we
+    // have written since the last commit is lost, as if the power had failed.
+    println!("the disk has reported an error: looking at it again");
+    restart::now()
 }
 
 fn heap_from(memory: Memory) { HEAP.give(memory, HEAP_AT).unwrap(); }
 
-/// Without files, we still have to answer.
+/// Without files, we still have to answer. Whoever comes to meet us makes us try again, and we know nobody else.
 fn refuse_all() -> ! {
     let mut next = CLIENTS.receive_into(CLIENT);
     loop {
-        let Ok(request) = next else { stop() };
-        next = if request.gift { CLIENTS.answer(CLIENT, front::DISK, CLIENT) } else { CLIENTS.receive_into(CLIENT) };
+        let Ok(request) = next else { user::stop() };
+        if request.gift && request.value == front::CONNECT {
+            let _ = CLIENT.try_send(front::DISK);
+            restart::there_is_hope();
+            restart::now();
+        }
+        next = if request.gift { CLIENTS.answer(CLIENT, front::BAD_REQUEST, CLIENT) } else { CLIENTS.receive_into(CLIENT) };
     }
 }

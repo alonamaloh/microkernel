@@ -12,7 +12,7 @@
 
 use core::sync::atomic::Ordering::SeqCst;
 use user::screen::Filter;
-use user::{serial_port, stop, LiveView, Memory, Receiver, Sender, NEWS, PAGE_SIZE};
+use user::{restart, serial_port, stop, LiveView, Memory, Receiver, Sender, NEWS, PAGE_SIZE};
 
 const CLIENTS: Receiver = Receiver(0);
 const REPLY: Sender = Sender(1); // to whoever wants to use its page
@@ -110,6 +110,7 @@ fn print_kernel_log(screen: &mut Screen, log: &LiveView, printed: &mut u64) {
         let word = log[(first + *printed % words) as usize].load(SeqCst);
         screen.print(KERNEL, word.to_le_bytes().into_iter().filter(|&byte| byte != 0));
         *printed += 1;
+        restart::keep(0, *printed);
     }
 }
 
@@ -143,7 +144,9 @@ extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo:
     let filters = unsafe { &mut *(&raw mut FILTERS) };
     let mut screen = Screen { at_line_start: true, last_client: 0, front: SHELL, shows_clients: demo != 0, filters };
     let log = KERNEL_LOG.live(1, false).unwrap();
-    let mut printed = 0;
+    let mut printed = restart::kept(0);
+    if restart::has_happened() { screen.print(SHELL, b"\nthe console had to start again\n".iter().copied()); }
+    restart::is_possible("console", 16, REPLY, restart::SIGNAL);
     static mut TEXTS: [Text; MAX_BADGE + 1] = [Text { bytes: [0; 128], length: 0 }; MAX_BADGE + 1];
     let texts = unsafe { &mut *(&raw mut TEXTS) };
     loop {
