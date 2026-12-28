@@ -1112,6 +1112,12 @@ pub open spec fn has_alone(k: Abs, v: int, i: int, c: Cap) -> bool {
     &&& c.object matches Object::Memory { frame, live, .. } && !live && ram() <= frame
 }
 
+/// Thread `v` owns this memory: slot `i` is for all of it. Perhaps it has lent it.
+pub open spec fn has_own(k: Abs, v: int, i: int, c: Cap) -> bool {
+    &&& 0 <= v < threads() && 0 <= i < slots() && k.caps[v][i] == Some(c)
+    &&& c.own && !(c.mapped matches Some(At::Tables { .. })) && (c.object matches Object::Memory { live, .. } && !live)
+}
+
 /// Is it waiting for somebody to take a message, and what is in slot `i` with it?
 pub open spec fn is_sending(k: Abs, v: int, i: int) -> bool {
     k.states[v] matches State::BlockedSending { pass, .. } && (pass matches Some(p) && p.slot == i)
@@ -1160,7 +1166,7 @@ proof fn lemma_no_tables_there(k: Abs, v: int, i: int, c: Cap, pa: int)
 /// Others cannot take it away.
 proof fn lemma_stays_mine(s: Abs, core: int, v: int, i: int, c: Cap, luck: Luck)
     requires
-        s.inv(), 0 <= core < cores(), s.current[core] is Some, s.current[core] != Some(v as usize), has_alone(s, v, i, c), !is_sending(s, v, i),
+        s.inv(), 0 <= core < cores(), s.current[core] is Some, s.current[core] != Some(v as usize), has_own(s, v, i, c), !is_sending(s, v, i),
         !may_control(s.caps[s.current[core].unwrap() as int], v as usize),
     ensures syscall_spec(s, core, luck).caps[v][i] == Some(c),
 {
@@ -1188,9 +1194,75 @@ proof fn lemma_nothing_lost(s: Abs, core: int, v: int, luck: Luck)
 {
 }
 
+/// Whatever others do, the server keeps what it owns, also if they have it at the moment.
+pub proof fn theorem_owner_keeps(s: System, s2: System, step: Step, v: int, e: usize, i: int, c: Cap)
+    requires
+        inv(s), next(s, s2, step), serves(s.kernel, v, e), has_own(s.kernel, v, i, c), !is_sending(s.kernel, v, i), actor(s, step) != Some(v as usize),
+    ensures has_own(s2.kernel, v, i, c),
+{
+    let k = s.kernel;
+    if let Step::Kernel { core, event, luck } = step {
+        if is_call(k, core, event) {
+            let ran = user_ran(k, core, s.cpu[core]);
+            theorem_user_code_is_harmless(k, core, s.cpu[core]);
+            assert(!may_control(k.caps[k.current[core].unwrap() as int], v as usize));
+            lemma_stays_mine(ran, core, v, i, c, luck);
+        } else {
+            lemma_only_calls_give(k, core, s.cpu[core], event, luck);
+        }
+    }
+}
+
 /// PROMISE 3. WHILE THE SERVER HAS A BUFFER TO ITSELF, nobody else can read it, and nothing that
 /// others do changes it: neither programs, nor devices that work for them. Nor can they take it away.
-/// (`pa` is any address in it that the server can use.)
+/// (`pa` is any address in it, unless somebody has given the server memory of the kernel.)
+pub proof fn theorem_alone(s: System, s2: System, step: Step, v: int, e: usize, i: int, c: Cap, pa: int)
+    requires
+        inv(s), next(s, s2, step), serves(s.kernel, v, e), has_alone(s.kernel, v, i, c), !is_sending(s.kernel, v, i),
+        covers(c.object, page_of(pa)), !in_kernel(s, pa), 0 <= pa < 0x1_0000_0000_0000, actor(s, step) != Some(v as usize),
+    ensures
+        forall|t: int| 0 <= t < threads() && t != v ==> !#[trigger] can_read(s, t, pa) && !can_write(s, t, pa),
+        (s2.mem)(pa) == (s.mem)(pa), !in_kernel(s2, pa),
+        has_alone(s2.kernel, v, i, c),
+{
+    let k = s.kernel;
+    assert forall|t: int| 0 <= t < threads() && t != v implies !#[trigger] can_read(s, t, pa) && !can_write(s, t, pa) by {
+        assert(k.spaces[t] != v);
+        lemma_only_mine(s, v, i, c, t, pa);
+    }
+    if in_tables(k, pa) { lemma_no_tables_there(k, v, i, c, pa); }
+    assert(!(s.devices)(pa)) by {
+        assert(k.caps[v][i] is Some);
+        if (s.devices)(pa) { assert(is_owned(k, page_of(pa))); }
+    }
+    lemma_step_inv(s, s2, step);
+    lemma_fixed_stays(s, s2, step);
+    theorem_owner_keeps(s, s2, step, v, e, i, c);
+    match step {
+        Step::User { core } => {
+            let a = k.current[core].unwrap() as int;
+            assert(!can_read(s, a, pa));
+        }
+        Step::Dma { by } => { assert(!can_read(s, by as int, pa)); }
+        Step::Device => {}
+        Step::Kernel { .. } => { if in_tables(s2.kernel, pa) { lemma_no_tables_there(s2.kernel, v, i, c, pa); } }
+    }
+}
+
+/// The kernel does not write there either, whatever it does, and whoever asked for it: not even the server itself.
+pub proof fn theorem_kernel_stays_out(s: System, s2: System, step: Step, v: int, i: int, c: Cap, now: Cap, pa: int)
+    requires
+        inv(s), next(s, s2, step), step is Kernel, has_alone(s.kernel, v, i, c), has_alone(s2.kernel, v, i, now), now.object == c.object,
+        covers(c.object, page_of(pa)), !in_kernel(s, pa), 0 <= pa < 0x1_0000_0000_0000,
+    ensures (s2.mem)(pa) == (s.mem)(pa), !in_kernel(s2, pa),
+{
+    lemma_step_inv(s, s2, step);
+    lemma_fixed_stays(s, s2, step);
+    if in_tables(s.kernel, pa) { lemma_no_tables_there(s.kernel, v, i, c, pa); }
+    if in_tables(s2.kernel, pa) { lemma_no_tables_there(s2.kernel, v, i, now, pa); }
+}
+
+/// The same for memory that it sees. That is never the kernel's.
 pub proof fn theorem_buffer(s: System, s2: System, step: Step, v: int, e: usize, i: int, c: Cap, pa: int)
     requires
         inv(s), next(s, s2, step), serves(s.kernel, v, e), has_alone(s.kernel, v, i, c), !is_sending(s.kernel, v, i),
@@ -1200,39 +1272,8 @@ pub proof fn theorem_buffer(s: System, s2: System, step: Step, v: int, e: usize,
         (s2.mem)(pa) == (s.mem)(pa),
         has_alone(s2.kernel, v, i, c),
 {
-    let k = s.kernel;
-    assert forall|t: int| 0 <= t < threads() && t != v implies !#[trigger] can_read(s, t, pa) && !can_write(s, t, pa) by {
-        assert(k.spaces[t] != v);
-        lemma_only_mine(s, v, i, c, t, pa);
-    }
     lemma_user_cannot_access(s, v, pa);
-    assert(!(s.devices)(pa)) by {
-        assert(k.caps[v][i] is Some);
-        if (s.devices)(pa) { assert(is_owned(k, page_of(pa))); }
-    }
-    lemma_step_inv(s, s2, step);
-    match step {
-        Step::User { core } => {
-            let a = k.current[core].unwrap() as int;
-            assert(!can_read(s, a, pa));
-        }
-        Step::Dma { by } => { assert(!can_read(s, by as int, pa)); }
-        Step::Device => {}
-        Step::Kernel { core, event, luck } => {
-            if is_call(k, core, event) {
-                let ran = user_ran(k, core, s.cpu[core]);
-                theorem_user_code_is_harmless(k, core, s.cpu[core]);
-                assert(!may_control(k.caps[k.current[core].unwrap() as int], v as usize));
-                lemma_stays_mine(ran, core, v, i, c, luck);
-            } else {
-                lemma_only_calls_give(k, core, s.cpu[core], event, luck);
-            }
-            if in_tables(s2.kernel, pa) {
-                lemma_no_tables_there(s2.kernel, v, i, c, pa);
-                lemma_fixed_stays(s, s2, step);
-            }
-        }
-    }
+    theorem_alone(s, s2, step, v, e, i, c, pa);
 }
 
 proof fn lemma_fixed_stays(s: System, s2: System, step: Step)

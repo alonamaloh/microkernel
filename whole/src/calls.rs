@@ -1,9 +1,8 @@
 //! Does the kernel do what `files/src/calls.rs` says? The file server is verified with that text, so this matters.
 //!
 //! Done, for each call that the server makes: taking memory back, mapping and unmapping it, answering with or without
-//! a buffer, and receiving; for the slots, and who has the memory. NOT DONE: what others do in between, what is in the
-//! memory (`theorem_buffer` in `promises.rs` says that others cannot change it), that the answer's number arrives
-//! as it was sent, and all of this over many steps. And nobody checks that the few instructions around `svc` in `user/src/lib.rs` put the
+//! a buffer, and receiving; for the slots, and who has the memory. What is in the memory, and what others do in between, is
+//! in `between.rs`. NOT DONE: that the answer's number arrives as it was sent, and one proof over many calls. And nobody checks that the few instructions around `svc` in `user/src/lib.rs` put the
 //! right numbers into the registers.
 
 use files::calls::{Held, PAGE};

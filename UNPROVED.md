@@ -85,9 +85,10 @@ The kernel keeps them apart, whatever they do. But each can damage what it has b
 - [ ] **The shell** (583): it speaks for the user, so it can change all files, or run another command than the one
       typed. But the kernel keeps it from giving rights to programs, whatever it does.
 - [ ] **The file server** (120): how it uses system calls is proved (`files/src/mail.rs`): each answer goes to whoever
-      has asked last, and a buffer is only lent while the server does not see it. Left are the start, a few lines
-      for each system call, and that between two of its calls, others change nothing that `files/src/calls.rs`
-      relies on, such as what is in memory. (What its own calls do is proved: `whole/src/calls.rs`.) If one of them is wrong, a
+      has asked last, and a buffer is only lent while the server does not see it. What its own calls do is proved too
+      (`whole/src/calls.rs`), and that between two of them, others change nothing that it relies on: not what is in its slots, and
+      not a single byte of its memory (`whole/src/between.rs`). Left are the start, a few lines for each system call, and
+      one proof over its whole life from all of these pieces. If one of them is wrong, a
       program could get the buffer of another. (This has happened: the first version lent the wrong buffers,
       because of a mistake in the start. The tests found it, not the proofs.)
 - [ ] **The disk driver** (194): what it tells the disk for each request is proved, and what the file server
