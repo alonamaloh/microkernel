@@ -107,7 +107,7 @@ struct Call {
 fn system_call(call: Call) -> Result<Message, Error> {
     // For these two, 0 means none, and slots count from 1.
     let (pass, rights) = call.gift.map_or((0, 0), |g| (g.slot + 1, g.rights));
-    let into = call.into.map_or(0, |slot| slot + 1);
+    let into = call.into.map_or(0, |slot| slot.wrapping_add(1));
     let (result, value, badge, gift): (u64, u64, u64, u64);
     // The kernel preserves every register except x0, x1, x2 and x4.
     unsafe {
@@ -235,7 +235,7 @@ impl Receiver {
             asm!("svc #0", inout("x7") 25u64 => done, inout("x0") client.0 => result,
                  inout("x1") value => received, inout("x2") new_badge.unwrap_or(0) => badge,
                  in("x3") self.0,
-                 inout("x4") pass => gift, in("x5") rights, in("x6") into.0 + 1,
+                 inout("x4") pass => gift, in("x5") rights, in("x6") into.0.wrapping_add(1),
                  options(nostack));
         }
         if done != 3 {
@@ -1531,6 +1531,49 @@ impl Clock {
     pub fn alarm(self, endpoint: Receiver, time: u64) -> Result<(), Error> {
         let gift = Gift { slot: endpoint.0, rights: SEND };
         self.server.send_with(time.min(CLOCK_NOW - 1), gift)
+    }
+}
+
+/// As the slot for what comes with a message: we take nothing.
+const NOWHERE: Sender = Sender(u64::MAX);
+
+/// A server that we cannot rely on: perhaps it has crashed, and will never answer. The kernel tells us so, and until then
+/// we ask again if no answer comes, however long that takes: the machine may be very busy. It has to do the same when it gets a question twice, and to answer with the
+/// question itself, so that we know which one it means, or with `u64::MAX`.
+pub struct Doubtful {
+    pub server: Sender,
+    /// An endpoint only for this: its answers come there, and alarms, and a signal with the badge `END` when it ends.
+    pub reply: Receiver,
+    pub clock: Clock,
+    pub is_lost: bool,
+}
+
+impl Doubtful {
+    const AGAIN: u64 = 5_000_000;
+    /// As in kernel/src/programs.rs.
+    const END: u64 = 5;
+
+    /// Has it done that?
+    pub fn ask(&mut self, question: u64) -> bool {
+        if self.is_lost { return false; }
+        loop {
+            // This has to be there before, as the answer can come at once.
+            let _ = self.clock.alarm(self.reply, Self::AGAIN);
+            // Ask, if it waits for questions, and wait for the answer: in one step, or the answer could come in between,
+            // and get lost. (It sometimes does, if something more important happens then.)
+            let gift = Gift { slot: self.reply.0, rights: SEND };
+            let answer = self.reply.answer_with(self.server, question, Some(gift), NOWHERE);
+            match answer {
+                Ok(m) if m.badge != NEWS && m.value == question => return true,
+                Ok(m) if m.badge != NEWS && m.value == u64::MAX => return false,
+                Ok(m) if m.badge == NEWS && m.value & 1 << Self::END != 0 => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        self.is_lost = true;
+        println!("the server for names has crashed: programs can no longer connect to others");
+        false
     }
 }
 

@@ -12,7 +12,7 @@ use smoltcp::socket::{dhcpv4, dns};
 use smoltcp::time::Instant;
 use smoltcp::wire::{DnsQueryType, EthernetAddress, IpAddress, IpCidr, Ipv4Address};
 use user::gate::{Wire, FOUND, HARDWARE, LARGEST, OUR_ADDRESS, PLACE, ROUTER, SERVER};
-use user::names::{BIND, FAILED, FIND, FORGET, HOST, LAUNCHER, TEXT};
+use user::names::{BIND, FAILED, FIND, FORGET, HOST, LAUNCHER, TEXT, PART};
 use user::{give_up, println, stop, Clock, Randomness, Receiver, Sender, NEWS};
 
 // Our slots:
@@ -143,16 +143,18 @@ impl Names {
     /// A request from the launcher.
     fn serve_launcher(&mut self, dns: &mut dns::Socket, kind: u64, about: u64) -> u64 {
         match kind {
+            // The first byte says which part this is. (It can come twice.)
             TEXT => {
-                for b in about.to_le_bytes().into_iter().take_while(|b| *b != 0) {
-                    if self.length < LONGEST {
-                        self.text[self.length] = b;
-                        self.length += 1;
-                    }
-                }
+                let bytes = about.to_le_bytes();
+                let from = bytes[0] as usize * PART;
+                let part = bytes[1..=PART].split(|b| *b == 0).next().unwrap_or(&[]);
+                let Some(place) = self.text.get_mut(from..from + part.len()) else { return FAILED };
+                place.copy_from_slice(part);
+                self.length = from + part.len();
                 0
             }
             BIND => {
+                if about != 0 && self.find(about).is_some() { return 0; }
                 let (text, length) = (self.text, core::mem::take(&mut self.length));
                 let Some(s) = self.find(0).filter(|_| about != 0) else { return FAILED };
                 (s.number, s.host, s.length) = (about, text, length);
@@ -267,7 +269,8 @@ extern "C" fn main() -> ! {
         let (kind, about) = (message.value >> 56, message.value & 0xff_ffff_ffff_ffff);
         let dns = sockets.get_mut::<dns::Socket>(dns);
         let answer = if message.badge == LAUNCHER {
-            names.serve_launcher(dns, kind, about)
+            // It asks again if it gets no answer: see `Doubtful` in the library.
+            if names.serve_launcher(dns, kind, about) == 0 { message.value } else { FAILED }
         } else {
             match (kind, names.find(message.badge)) {
                 (HOST, Some(s)) => user::text::part(&s.host[..s.length], about as usize),

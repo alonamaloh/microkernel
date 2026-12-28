@@ -40,7 +40,9 @@ For secrets, we have only pieces.
       is an argument in words.) That all these turns together are no longer than one whole
       turn is up to `enter` in `main.rs`, and is not proved. The launcher keeps some memory and
       threads for starting programs. And no request
-      can clog a server, so that it could not answer others (`theorem_never_clogged`). Not proved: that our servers, which have higher priorities, always finish.
+      can clog a server, so that it could not answer others (`theorem_never_clogged`). Not proved: that our servers, which have higher priorities, always finish,
+      and that they never crash. (If `names.rs` does, then only the network is gone. If another one does, everything can stop.
+      The same if `names.rs` goes on, but never answers.)
       One that does not would block everybody. One program can take the disk space of all
       others, but the last sixteenth is only for the user.
 

@@ -5,7 +5,9 @@
 pub const HOST: u64 = 1;
 /// Find its address, and tell the gate. The answer comes when that is done: 0, or `FAILED`.
 pub const FIND: u64 = 2;
-/// From the launcher: up to 7 more characters of a name.
+/// So many characters of a name are in one message, after a byte that says which part it is.
+pub const PART: usize = 6;
+/// From the launcher: a part of a name.
 pub const TEXT: u64 = 3;
 /// This name is for the stack with this number at the gate.
 pub const BIND: u64 = 4;

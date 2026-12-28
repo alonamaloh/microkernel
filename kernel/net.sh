@@ -99,4 +99,4 @@ grep -q 'its certificate is not valid yet' "$work/2020" || bad="a certificate fr
 grep -q 'no encrypted connection: failed to get random bytes' "$work/seedless" || bad="no random numbers"
 grep -q 'of a longer text' "$work/2040" "$work/2020" "$work/seedless" && bad="a page that nobody should get"
 if [ -z "$bad" ]; then echo "network test: passed"
-else tail -20 "$log" | cut -c1-150; echo "network test: FAILED ($bad)"; exit 1; fi
+else grep -hv "^line [0-9]* of" "$log" "$work/seedless" | cut -c1-150; echo "network test: FAILED ($bad)"; exit 1; fi

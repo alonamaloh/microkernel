@@ -340,9 +340,16 @@ fn enter(ctx: &mut Context, mut event: Event) {
         // they can be given back while it is still busy with something else.
         machine::set_low_tables(None);
         let argument = ctx.x[1];
+        // Whether an alarm can still come has to be asked before and after: before, for one that another core has just
+        // got, and after, for one that the clock server has just set.
+        let was_alarm_set = is_alarm_set();
+        let is_alarm = matches!(event, Event::Interrupt { endpoint: TO_CLOCK });
         let next = lock
             .enter(&machine::Hardware, core, ctx, event)
             .expect("event without a thread");
+        if is_alarm {
+            machine::ALARMS_ON_THEIR_WAY.fetch_sub(1, Ordering::SeqCst);
+        }
         if let Some(lines) = news.take() {
             log::told(lines);
         }
@@ -362,7 +369,7 @@ fn enter(ctx: &mut Context, mut event: Event) {
             // When the clock server wants to hear from us. The last time, it may have run on another core. Nobody
             // else does this at the same time: the clock server goes on here, and only then can it move.
             for i in (0..CORES.load(Ordering::Relaxed)).filter(|i| *i != core) {
-                cores::core(i).alarm.store(u64::MAX, Ordering::Relaxed);
+                cores::core(i).alarm.store(u64::MAX, Ordering::SeqCst);
             }
             machine::set_alarm(argument);
         }
@@ -405,7 +412,7 @@ fn enter(ctx: &mut Context, mut event: Event) {
         this.thread.store(usize::MAX, Ordering::Relaxed);
         // A thread can also wait for an alarm. And the console server may have something to print that
         // another core is about to tell it.
-        if next.finished && !is_alarm_set() && log::lines() == told {
+        if next.finished && !was_alarm_set && !is_alarm_set() && log::lines() == told {
             finish("no thread can run; powering off");
         }
         machine::wait_for_interrupt();
@@ -419,7 +426,8 @@ static LEFT: AtomicPtr<AtomicU64> = AtomicPtr::new(core::ptr::null_mut());
 
 fn is_alarm_set() -> bool {
     (0..CORES.load(Ordering::Relaxed))
-        .any(|i| cores::core(i).alarm.load(Ordering::Relaxed) != u64::MAX)
+        .any(|i| cores::core(i).alarm.load(Ordering::SeqCst) != u64::MAX)
+        || machine::ALARMS_ON_THEIR_WAY.load(Ordering::SeqCst) != 0
 }
 
 struct Entries;

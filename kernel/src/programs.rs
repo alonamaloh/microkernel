@@ -49,7 +49,9 @@ const TO_EXCHANGE: usize = 26;
 const TO_LAUNCHER: usize = 27;
 const TO_NAMES: usize = 28;
 /// The others are spare.
-pub const USED_ENDPOINTS: usize = 29;
+/// The launcher hears answers from `names` here, and when that has crashed.
+const NAMES_TO_LAUNCHER: usize = 29;
+pub const USED_ENDPOINTS: usize = 30;
 
 // ------------------------------------------------------------- Capabilities
 
@@ -338,6 +340,9 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
             Some(Cap { grant: true, receive: true, ..send(TO_NAMES, 1).unwrap() }),
             send(TO_CLOCK, 2),
             send(TO_RANDOMNESS, 2),
+            None, None, None, None, None, None, None, None, None,
+            // If it ends, for whatever reason, then the kernel signals there: see `LAST_WORDS`.
+            send(NAMES_TO_LAUNCHER, 5),
         ]));
     }
 
@@ -373,6 +378,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
         // The same for the second disk.
         Some(Cap { grant: true, ..send(TO_EXCHANGE, 1).unwrap() }),
         own_to_send(TO_RANDOMNESS, 1),
+        own(NAMES_TO_LAUNCHER),
     ]);
     l.add(image!("launcher"), 2, own_slots, caps);
 

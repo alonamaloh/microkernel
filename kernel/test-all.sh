@@ -10,17 +10,19 @@ mkdir -p "$copy" &&
     rsync -a --delete --exclude=.git --exclude=kernel/target --exclude=user/target ./ "$copy/" || exit 1
 cd "$copy/kernel" || exit 1
 mkdir -p target
-./run.sh </dev/null >target/run.log 2>&1 &
+# (QEMU's own messages go elsewhere: they can come in the middle of a line that we look for.)
+./run.sh </dev/null >target/run.log 2>target/run.err &
 pid=$!
 # Nobody types anything, so the system has to be stopped once the shell is there.
 for ((i = 0; i < 900; i++)); do
-    grep -aq 'Ctrl-D ends\|^error\|could not compile' target/run.log && break
+    grep -aq 'Ctrl-D ends' target/run.log && break
+    grep -aq '^error\|could not compile' target/run.log target/run.err && break
     kill -0 $pid 2>/dev/null || break
     sleep 1
 done
 sleep 1; pkill -P $pid; kill $pid 2>/dev/null; wait $pid 2>/dev/null
 grep -aq 'Ctrl-D ends' target/run.log ||
-    { grep -a -A6 '^error' target/run.log | head -40; echo "FAILED: build or boot"; exit 1; }
+    { cat target/run.log target/run.err | grep -a -A6 '^error' | head -40; echo "FAILED: build or boot"; exit 1; }
 echo 'built and booted'
 last() { # the last line, with this before it
     line=$(tail -1)

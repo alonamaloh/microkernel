@@ -5,7 +5,7 @@ use crate::iommu;
 use crate::cores::{self, this_core, Core};
 use core::arch::{asm, global_asm};
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::ids;
 use kernel::ipc::{Machine, MmuChange};
 
@@ -363,10 +363,13 @@ pub fn stop_time_slice() {
     set_timer();
 }
 
+/// Alarms that have interrupted, but the kernel has not been told yet.
+pub static ALARMS_ON_THEIR_WAY: AtomicU64 = AtomicU64::new(0);
+
 /// Tell the clock server at this time, once. This is only about our own core. If another one has lost its alarm, then
 /// its timer may still interrupt it once, which does no harm.
 pub fn set_alarm(at: u64) {
-    this_core().alarm.store(at, Ordering::Relaxed);
+    this_core().alarm.store(at, Ordering::SeqCst);
     set_timer();
 }
 
@@ -416,6 +419,8 @@ pub fn acknowledge_interrupt() -> Interrupt {
         1020.. => return Interrupt::None, // it went away before we looked
         // Setting the timer again withdraws the current request.
         TIMER if this_core().alarm.load(Ordering::Relaxed) <= clock() => {
+            // From here on, until the kernel knows, only this number says so: see `is_alarm_set` in main.rs.
+            ALARMS_ON_THEIR_WAY.fetch_add(1, Ordering::SeqCst);
             set_alarm(u64::MAX);
             Interrupt::Alarm
         }

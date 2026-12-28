@@ -23,7 +23,7 @@ use user::launcher::{RunError, FAILED};
 use user::network::{BUFFER_PAGES, MOST_CONNECTIONS, ROOM_PAGES, STACK_BUFFER, STACK_ROOMS, STACK_EVENTS, STACK_GATE, STACK_LEAVE, STACK_NAMES};
 use user::{gate, names};
 use user::session::{self, network_argument, Heap, ALL_SLOTS, GIVEN, INPUT_SLOT, LAST_PART, MOST_GIVEN};
-use user::{give_up, println, revoke, stop, Endpoints, FileError, Files, Gift};
+use user::{give_up, println, Clock, Doubtful, revoke, stop, Endpoints, FileError, Files, Gift};
 use user::{Loaded, Memory, Receiver, Sender, Slots, Thread, Threads};
 use user::{CLOCK_FORGET, GRANT, LAST_WORDS, NEWS, PAGE_SIZE, RECEIVE, SEND};
 
@@ -43,12 +43,14 @@ const FILE_BUFFER: u64 = 11;
 /// Whoever has the network card, and whoever finds addresses: see gate/DESIGN.md.
 const GATE: Sender = Sender(12);
 const NAMES: Sender = Sender(7);
-/// We only ask one server at a time, so the answers can all come to the same place.
+/// We only ask one of the others at a time, so the answers can all come to the same place.
 const NETWORK_REPLY: Receiver = FILE_REPLY;
+const OUR_CLOCK: Clock = Clock { server: Sender(CLOCK), reply: FILE_REPLY };
 /// The second disk, for exchanging files with other computers.
 const EXCHANGE_SERVER: Sender = Sender(13);
 const RANDOMNESS: u64 = 14;
-// (Slot 15 is special: see `LAST_WORDS`.)
+/// For answers from `names`. (Slot 15 is special: see `LAST_WORDS`. So when we end, we signal ourselves, which does no harm.)
+const NAMES_REPLY: Receiver = Receiver(15);
 /// A right from the gate, on its way to a stack.
 const NEW_RIGHT: u64 = 16;
 const EXCHANGE_BUFFER: u64 = 17;
@@ -223,6 +225,8 @@ struct Launcher {
     files: Option<Files>,
     exchange: Option<Files>,
     stacks: [Option<Stack>; MOST_STACKS],
+    /// This one reads what strangers send us. If it crashes, then only the network is gone.
+    names: Doubtful,
     /// How many of these there can be.
     room_for_stacks: usize,
     /// Which of `FOR_SHELL` are there?
@@ -310,18 +314,19 @@ impl Launcher {
     }
 
     fn end_right(&mut self, number: u64) {
-        let _ = NAMES.call(names::FORGET << 56 | number, NETWORK_REPLY);
+        self.names.ask(names::FORGET << 56 | number);
         let _ = GATE.call(gate::REMOVE << 56 | number, NETWORK_REPLY);
     }
 
     fn start_stack(&mut self, place: usize, number: u64, host: &str, port: u16) -> Option<()> {
         if host != "" {
-            for part in host.as_bytes().chunks(7) {
+            for (i, part) in host.as_bytes().chunks(names::PART).enumerate() {
                 let mut word = [0; 8];
-                word[..part.len()].copy_from_slice(part);
-                NAMES.call(names::TEXT << 56 | u64::from_le_bytes(word), NETWORK_REPLY).ok()?;
+                word[0] = i as u8;
+                word[1..][..part.len()].copy_from_slice(part);
+                if !self.names.ask(names::TEXT << 56 | u64::from_le_bytes(word)) { return None; }
             }
-            NAMES.call(names::BIND << 56 | number, NETWORK_REPLY).ok().filter(|r| *r == 0)?;
+            if !self.names.ask(names::BIND << 56 | number) { return None; }
         }
         // Whoever listens needs more connections, but not most of the memory.
         let places = if host != "" { 16 } else { (self.free.pages() / 16 / ROOM_PAGES).clamp(16, MOST_CONNECTIONS) };
@@ -651,7 +656,7 @@ extern "C" fn main(pages: usize, first: usize, threads: usize, endpoints: usize,
         borrowed: [None; MOST_PIECES],
         incoming: 0,
         replies: [(0, false); MOST_THREADS],
-        files: None, exchange: None, stacks: [const { None }; MOST_STACKS], room_for_stacks: 0, has_disk: [false; 2],
+        files: None, exchange: None, names: Doubtful { server: NAMES, reply: NAMES_REPLY, clock: OUR_CLOCK, is_lost: false }, stacks: [const { None }; MOST_STACKS], room_for_stacks: 0, has_disk: [false; 2],
     };
     let launcher = unsafe { &mut *(&raw mut LAUNCHER) };
     let ours = Memory { slot: OUR_MEMORY, pages, first };
