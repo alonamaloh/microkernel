@@ -130,18 +130,24 @@ impl Stack {
         if let Some(i) = self.uses.iter().position(|u| *u == Use::Free) {
             return Ok(i);
         }
-        // Both sides have closed these. They only wait in case that something old still arrives.
         let i = (0..CONNECTIONS).find(|i| self.uses[*i] == Use::Closing && self.tcp(*i).state() == tcp::State::TimeWait);
-        let i = i.ok_or(NetError::TooMany)?;
+        let i = i.or_else(|| (0..CONNECTIONS).find(|i| self.uses[*i] == Use::Closing && self.is_over(*i))).ok_or(NetError::TooMany)?;
         self.tcp(i).abort();
         self.uses[i] = Use::Free;
         Ok(i)
     }
 
-    /// Has everything been sent that the program wanted to send?
-    fn is_done(&mut self) -> bool {
-        (0..CONNECTIONS).all(|i| self.uses[i] == Use::Free || self.tcp(i).state() == tcp::State::TimeWait)
+    /// Have both sides closed it, and has everything arrived? Then it only waits in case that something old still
+    /// comes. In the state `Closing`, we do not know yet whether the other side has noticed that we have closed it.
+    /// We may never learn that: if both sides close it at the same time, and the other side tells us so together with
+    /// its own end, once more, then smoltcp 0.12 ignores that.
+    fn is_over(&mut self, i: usize) -> bool {
+        let socket = self.tcp(i);
+        socket.state() == tcp::State::TimeWait || socket.state() == tcp::State::Closing && socket.send_queue() == 0
     }
+
+    /// Has everything been sent that the program wanted to send?
+    fn is_done(&mut self) -> bool { (0..CONNECTIONS).all(|i| self.uses[i] == Use::Free || self.is_over(i)) }
 
     fn check(&self, i: usize) -> Result<usize, NetError> {
         if self.uses.get(i) == Some(&Use::Connection) { Ok(i) } else { Err(NetError::BadRequest) }

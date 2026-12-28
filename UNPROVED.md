@@ -39,9 +39,6 @@ For secrets, we have only pieces.
       threads for starting programs. Not proved: that our servers, which have higher priorities, always finish.
       One that does not would block everybody. And a program that makes many calls gets slow next to others
       that only compute: after each call, it waits for a turn. Nothing limits how much of the disk a program fills.
-      And a program that listens loses connections when very many come quickly: of 400 short ones, 4 at a time,
-      only 168 and 254 worked in two runs (301 with the network server that we had before). 100 in a row work on
-      the slower simulated machine. We have not found out yet why.
 
 ## 2. What the theorems about the kernel rely on
 

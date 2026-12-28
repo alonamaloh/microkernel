@@ -53,7 +53,7 @@ wait_for() { # until this has been printed, but not for ever
     printf '\003serve programs :80 &\r'
     sleep 1
     printf 'stop\r\004'
-} | PORT=$port tests/limit 90 ./boot.sh "${1:-hvf}" "$kernel" >"$log" 2>&1 &
+} | PORT=$port tests/limit 120 ./boot.sh "${1:-hvf}" "$kernel" >"$log" 2>&1 &
 system=$!
 
 wait_for 'waiting for browsers'
@@ -64,8 +64,10 @@ get welcome.txt | cmp -s - ../disk/welcome.txt || bad="a text"
 get nothing | grep -q 'there is no such file' || bad="a missing file"
 # Several at the same time, and enough of them to use every connection more than once.
 export port images; export -f get
-same=$(seq 1 100 | xargs -P 4 -I{} bash -c 'get programs/check | cmp -s - "$images/check" && echo same' | wc -l)
-[ "$same" -eq 100 ] || bad="a program: $same of 100 were right"
+# (Once, connections stopped working after 200 or more, when both sides had closed them at the same time.)
+many=400; [ "${1:-hvf}" = tcg ] && many=100
+same=$(seq 1 $many | xargs -P 4 -I{} bash -c 'get programs/check | cmp -s - "$images/check" && echo same' | wc -l)
+[ "$same" -eq $many ] || bad="a program: $same of $many were right"
 touch "$work/done"
 wait $system
 fetched=$(grep -c '^line [0-9]* of a longer text' "$log")
