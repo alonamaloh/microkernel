@@ -17,7 +17,7 @@ SECTIONS
         __data_end = .;
         . += 0x1000;            /* never mapped: overflowing the stack faults */
         __stack_bottom = .;
-        . += 0x10000 - 8;       /* hostile.s knows this size too */
+        . += 0x40000 - 8;       /* hostile.s knows this size too */
         KEEP(*(.stack_end))     /* 8 bytes */
         __stack_top = .;
         __file_end = .;

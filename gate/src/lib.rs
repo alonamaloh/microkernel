@@ -72,10 +72,10 @@ pub enum Rule {
 }
 
 /// So many clients at a time.
-pub const CLIENTS: usize = 64;
+pub const CLIENTS: usize = 256;
 /// Each has so many ports of its own, from here on. Nobody can listen at these.
 pub const FIRST_PORT: u16 = 49152;
-pub const PORTS: u16 = 256;
+pub const PORTS: u16 = 64;
 /// Whoever listens can answer so many other computers: those that have sent something last.
 pub const PEERS: usize = 64;
 
@@ -247,7 +247,7 @@ fn is_my_port(i: usize, port: u16) -> (b: bool)
     requires i < CLIENTS,
     ensures b == is_port_of(i as int, port),
 {
-    assert(PORTS * i <= 256 * 63) by (nonlinear_arith) requires i <= 63, PORTS == 256;
+    assert(PORTS * i <= 64 * 255) by (nonlinear_arith) requires i <= 255, PORTS == 64;
     let first = FIRST_PORT as u32 + PORTS as u32 * i as u32;
     first <= port as u32 && (port as u32) < first + PORTS as u32
 }
@@ -339,7 +339,7 @@ impl Client {
 }
 
 impl Gate {
-    pub fn new() -> (g: Gate)
+    pub const fn new() -> (g: Gate)
         ensures g.ok(), g.address == 0, g.names == 0, forall|i: int| 0 <= i < CLIENTS ==> (#[trigger] g.clients@[i]) is None,
     {
         Gate { clients: [None; CLIENTS], address: 0, names: 0, next: 1 }
@@ -637,7 +637,7 @@ impl Gate {
         if kind == SEND { return if about <= 0xffff { Reply::Packet(i, about as usize) } else { Reply::Number(REFUSED) }; }
         if kind == ADDRESS { return Reply::Number(self.address as u64); }
         if kind == FIRST {
-            assert(PORTS * i <= 256 * 63) by (nonlinear_arith) requires i <= 63, PORTS == 256;
+            assert(PORTS * i <= 64 * 255) by (nonlinear_arith) requires i <= 255, PORTS == 64;
             return Reply::Number(FIRST_PORT as u64 + PORTS as u64 * i as u64);
         }
         if kind == RULE {

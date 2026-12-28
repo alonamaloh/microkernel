@@ -17,27 +17,24 @@ Sizes of work: S is hours, M is days, L is weeks or more.
 
 ## 2. No small limits
 
-| What | Now | Where |
+Raised on 2026-12-28, by constants that can go up further. What still costs too much, or needs another design:
+
+| What | Now | What it needs |
 |---|---|---|
-| [ ] Clients of the file server | 64 | `files.rs`, `mail.rs` (proved up to 1024) |
-| [ ] Handles for files and folders | 512 | `handles/` |
-| [ ] Clients of the server for the second disk | 64 | `exchange.rs` |
-| [ ] Threads of all programs that the shell has started | 256 | `launcher.rs` |
-| [ ] Rights to connect, of all programs | 64 | `launcher.rs`, `gate/`, `names.rs` |
-| [ ] Files and places that one command can name | 4 | `launch.rs` |
-| [ ] Connections of one program | 48 | `stack.rs` |
-| [ ] Calls that can wait until a program accepts them | 4 | `stack.rs` |
-| [ ] Computers that a listening program remembers | 64 | `gate/` |
-| [ ] Bytes in a path | 512 | `handles/`, `files/` |
-| [ ] Programs that print | 500 | `console.rs` |
-| [ ] Cores | 32 | `lock.rs` |
-| [ ] One kernel lock for all cores: this limits how much more many cores can do | | kernel (L) |
+| [ ] Clients of the file server | 1 for 2 MB of memory, up to 1024 | Each has a buffer of 64 KB all the time. Clients could bring their own. |
+| [ ] Handles for files and folders | 2048 | The table is searched from the beginning. |
+| [ ] Clients of the server for the second disk | 128 | the same |
+| [ ] Threads of all programs that the shell has started | 1024, or about 900 with 512 MB | Every thread has 80 slots, whether or not it needs them. |
+| [ ] Rights to connect, of all programs | 255 | The gate compares each packet with all of them. |
+| [ ] Files and places that one command can name | 16 | |
+| [ ] Connections of one program | 16, or 256 if it listens | smoltcp looks at all of them for each packet. |
+| [ ] Computers that a listening program remembers | 64 | |
+| [ ] Bytes in a path | 1024 | |
+| [ ] One kernel lock for all cores: this limits how much more many cores can do | | another kernel design (L) |
 
 ## 3. Usable: what people expect
 
 - [ ] Moving and renaming files. When a file was changed, and how large it is. (M)
-- [ ] The output of one program as the input of another, and into files. (M)
-- [ ] A text editor. (M)
 - [ ] A way to see what each program uses, and what it may do. (S)
 - [ ] Building programs on the system itself, or running those of others: a C library, or the standard library of Rust. (L)
 - [ ] IPv6, and UDP for programs. (M)

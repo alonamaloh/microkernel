@@ -1161,7 +1161,7 @@ proof fn lemma_number(v: State, i: int)
 {
     let h = v.handles[i];
     assert(h.number() == h.serial() * SIZE + i);
-    assert((h.serial() * SIZE + i) / (SIZE as int) == h.serial()) by (nonlinear_arith) requires 0 <= i < SIZE, SIZE == 512, h.serial() >= 0;
+    assert((h.serial() * SIZE + i) / (SIZE as int) == h.serial()) by (nonlinear_arith) requires 0 <= i < SIZE, SIZE == 2048, h.serial() >= 0;
 }
 
 /// The file server: answer one message after the other. This only ends if nobody can send us

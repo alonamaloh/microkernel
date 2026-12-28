@@ -20,7 +20,7 @@ const PAGE_CLIENTS: usize = 5;
 /// Up to here, badges are for servers. They all look like client 5, but each has its own lines.
 const SERVERS: usize = 99;
 /// The shell chooses all others, for the programs that it starts. See `session` in the library.
-const MAX_BADGE: usize = 500;
+const MAX_BADGE: usize = 1400;
 const SHELL: usize = 3;
 
 /// The kernel's messages: see kernel/src/log.rs. We print them as client 0.

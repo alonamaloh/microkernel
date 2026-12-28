@@ -4,7 +4,7 @@ The goal of this project is a whole system without security holes, and a formal 
 This list says what is missing. Whoever adds something without a proof adds it here, with what
 could go wrong because of it. Whoever proves something removes it.
 
-Sizes are lines without blank lines and comments, counted on 2026-12-27.
+Sizes are lines without blank lines and comments, counted on 2026-12-28.
 
 ## The statement that we want in the end
 
@@ -69,28 +69,28 @@ If something here is wrong, then they may not be true for the real machine.
 
 The kernel keeps them apart, whatever they do. But each can damage what it has been trusted with.
 
-- [ ] **The launcher** (577): what it gives to which program is proved, and that threads are empty in between. Only its
+- [ ] **The launcher** (517): what it gives to which program is proved, and that threads are empty in between. Only its
       system calls are left. If they are wrong, a program could get what is meant for another, or see what
       another has left in memory.
-- [ ] **The shell** (419): it speaks for the user, so it can change all files, or run another command than the one
+- [ ] **The shell** (583): it speaks for the user, so it can change all files, or run another command than the one
       typed. But the kernel keeps it from giving rights to programs, whatever it does.
-- [ ] **The file server** (119): how it uses system calls is proved (`files/src/mail.rs`): each answer goes to whoever
+- [ ] **The file server** (120): how it uses system calls is proved (`files/src/mail.rs`): each answer goes to whoever
       has asked last, and a buffer is only lent while the server does not see it. Left are the start, a few lines
       for each system call, and that the kernel does what `files/src/calls.rs` says about messages and about what
       is in memory. (For who has the memory, this is proved: `whole/src/calls.rs`.) If one of them is wrong, a
       program could get the buffer of another. (This has happened: the first version lent the wrong buffers,
       because of a mistake in the start. The tests found it, not the proofs.)
-- [ ] **The disk driver** (221): what it tells the disk for each request is proved, and what the file server
+- [ ] **The disk driver** (194): what it tells the disk for each request is proved, and what the file server
       tells the driver. Setting up the disk, its registers, and the shared memory are left. The disk itself
       can only use memory that the driver lends to it.
 - [ ] **The server for the second disk** (276) **and `fat/`** (700): they could lose or mix up the files
       there. Tested against macOS, and with simulated power failures.
 - [ ] **`tools/disk`** (130), the program for the Mac: it uses the verified library too.
-- [ ] **The library for all programs**, `user/src/lib.rs` (1,625). Some of it is `unsafe`.
-- [ ] **The gate** (446) has the network card. Which packet may leave, and whom one is for, is proved: see
+- [ ] **The library for all programs**, `user/src/lib.rs` (1,670). Some of it is `unsafe`.
+- [ ] **The gate** (411) has the network card. Which packet may leave, and whom one is for, is proved: see
       `gate/DESIGN.md`. The card and copying packets are left. If they are wrong, a program could reach other
       computers, or get packets of others.
-- [ ] **Stacks** (406) **and `names.rs`** (276) **with smoltcp** (about 41,000): each program has a stack of its own,
+- [ ] **Stacks** (382) **and `names.rs`** (252) **with smoltcp** (about 41,000): each program has a stack of its own,
       which can only talk to where the program may connect anyway. If somebody takes over a stack, they have that
       connection. If somebody takes over `names.rs`, then names lead to the wrong computers. The network could
       always do that: only `https` notices.

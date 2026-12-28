@@ -12,8 +12,8 @@ SECTIONS
     . = HIGH + 0x40200000;
     /* Not kernel memory: the user programs' images. */
     .user   : AT(ADDR(.user) - HIGH) ALIGN(4096) { KEEP(*(.user)) . = ALIGN(4096); }
-    ASSERT(. <= HIGH + 0x40800000, "the programs' images are too large")
-    . = HIGH + 0x40800000;
+    ASSERT(. <= HIGH + 0x41200000, "the programs' images are too large")
+    . = HIGH + 0x41200000;
     __kernel_start = .;
     .text   : AT(ADDR(.text) - HIGH) { KEEP(*(.text.boot)) *(.text .text.*) }
     . = ALIGN(4096);

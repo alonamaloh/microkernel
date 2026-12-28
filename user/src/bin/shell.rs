@@ -10,7 +10,7 @@
 #![no_main]
 
 use user::launcher::{Launcher, RunError};
-use user::session::{END_OF_INPUT, KEY, LAST_PART, LINE};
+use user::session::{END_OF_INPUT, FAILED, KEY, LAST_PART, LINE, OUTPUT, READ, WRITE};
 use user::line::{Completion, Editor, History, Line, Next};
 use user::text::Text;
 use user::{exit, give_up, print, println, share_lines_with, stop, FileError, Files};
@@ -35,7 +35,7 @@ const FROM_BUSY: u64 = 2;
 const FROM_PROGRAMS: u64 = 100;
 
 /// As many as the launcher can have.
-const MOST_PROGRAMS: usize = 256;
+const MOST_PROGRAMS: usize = 1024;
 
 // Where we map things, as page numbers.
 const FILE_BUFFER_AT: usize = 0;
@@ -62,9 +62,12 @@ impl core::fmt::Write for Screen {
     }
 }
 
+/// So many keys can wait: enough for pasting a text.
+const KEYS: usize = 1 << 16;
+
 /// Keys that nobody has read yet.
 struct Typed {
-    keys: [u8; 256],
+    keys: [u8; KEYS],
     first: usize,
     count: usize,
     /// There was a Ctrl-D: nothing more will come.
@@ -102,10 +105,74 @@ impl Typed {
 struct Program {
     name: Text,
     wants: Want,
-    /// The line that it is reading, and how much of it the program has.
+    /// The pipe where its text goes, and the one that it reads from instead of the keyboard.
+    to: Option<usize>,
+    from: Option<usize>,
+}
+
+/// What one program has written, and another has not read yet.
+#[derive(Clone, Copy)]
+struct Pipe {
+    bytes: [u8; Pipe::SIZE],
+    first: usize,
+    count: usize,
+    /// These programs still run.
+    writer: Option<usize>,
+    reader: Option<usize>,
+    /// The reader has the beginning of a line.
+    in_line: bool,
+}
+
+impl Pipe {
+    const SIZE: usize = 1 << 14;
+    const EMPTY: Pipe = Pipe { bytes: [0; Self::SIZE], first: 0, count: 0, writer: None, reader: None, in_line: false };
+
+    fn put(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > Self::SIZE - self.count { return false; }
+        for b in bytes {
+            self.bytes[(self.first + self.count) % Self::SIZE] = *b;
+            self.count += 1;
+        }
+        true
+    }
+
+    /// Up to 7 bytes, or only up to the end of the line. `None` if there is nothing yet.
+    fn part(&mut self, most: u64, is_line: bool) -> Option<u64> {
+        let (mut answer, mut n) = (0, 0);
+        while n < most && self.count > 0 {
+            let b = self.bytes[self.first];
+            self.first = (self.first + 1) % Self::SIZE;
+            self.count -= 1;
+            if is_line && b == b'\n' {
+                self.in_line = false;
+                return Some(answer | n << 56 | LAST_PART);
+            }
+            answer |= (b as u64) << (8 * n);
+            n += 1;
+        }
+        if n > 0 {
+            self.in_line = is_line;
+            return Some(answer | n << 56);
+        }
+        if self.writer.is_some() { return None; }
+        // The last line may have no line end.
+        Some(if core::mem::take(&mut self.in_line) { LAST_PART } else { END_OF_INPUT })
+    }
+}
+
+/// As many at a time.
+const PIPES: usize = 64;
+
+/// The line that the program in front is reading, and how much of it the program has.
+struct Reading {
+    program: usize,
     line: Editor,
-    line_is_complete: bool,
+    is_complete: bool,
     sent: usize,
+}
+
+impl Reading {
+    const fn by(program: usize) -> Reading { Reading { program, line: Editor::EMPTY, is_complete: false, sent: 0 } }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -113,6 +180,9 @@ enum Want {
     Nothing,
     Line,
     Key,
+    Read,
+    /// To write this: there was no room.
+    Write(u64),
 }
 
 struct Shell {
@@ -124,7 +194,10 @@ struct Shell {
     /// Where the next capability that comes with a message goes.
     incoming: u64,
     typed: Typed,
-    /// The program that gets the keys. If there is none, then we do.
+    reading: Reading,
+    pipes: [Pipe; PIPES],
+    /// The program that gets the keys, unless it reads from others: then the first of these does. If there is
+    /// none, then we do.
     front: Option<usize>,
     history: History,
     files: Option<Files>,
@@ -139,8 +212,19 @@ impl Shell {
 
     /// This program is gone.
     fn forget(&mut self, t: usize) {
-        if self.programs[t].take().is_some_and(|p| p.wants != Want::Nothing) {
+        if self.reading.program == t { self.reading = Reading::by(0); }
+        let Some(p) = self.programs[t].take() else { return };
+        if p.wants != Want::Nothing {
             let _ = give_up(self.replies[t]);
+        }
+        // Whoever reads what it has written comes to an end, and whoever writes for it can stop.
+        if let Some(i) = p.to {
+            self.pipes[i].writer = None;
+            self.move_on(i);
+        }
+        if let Some(i) = p.from {
+            self.pipes[i].reader = None;
+            self.move_on(i);
         }
         if self.front == Some(t) {
             self.set_front(None);
@@ -150,7 +234,7 @@ impl Shell {
     fn look_for_ends(&mut self) {
         while let Some(t) = self.launcher.ended() {
             if let Some(p) = self.programs.get(t).copied().flatten() {
-                if self.front != Some(t) {
+                if self.front != Some(t) && p.to.is_none() {
                     println!("[{t}] {} has ended", p.name.as_str());
                 }
                 self.forget(t);
@@ -175,40 +259,106 @@ impl Shell {
         if !message.gift || p.wants != Want::Nothing {
             return;
         }
-        p.wants = match message.value >> 56 {
+        let kind = message.value >> 56;
+        p.wants = match kind {
             LINE => Want::Line,
             KEY => Want::Key,
+            READ => Want::Read,
+            OUTPUT => {
+                let _ = Sender(self.incoming).try_send(p.to.is_some() as u64);
+                let _ = give_up(self.incoming);
+                return;
+            }
+            _ if kind > WRITE && kind < READ => Want::Write(message.value),
             _ => return,
         };
+        let pipe = if let Want::Write(_) = p.wants { p.to } else { p.from };
         // It stays there until we answer, so the next one needs another slot.
         core::mem::swap(&mut self.replies[t], &mut self.incoming);
-        self.serve_keys();
+        match (pipe, kind >= READ || kind <= KEY) {
+            (Some(i), _) => self.move_on(i),
+            (None, true) => self.serve_keys(),
+            // Its text goes to the console.
+            (None, false) => self.answer(t, FAILED),
+        }
+    }
+
+    fn wants(&self, t: Option<usize>) -> Want { t.and_then(|t| self.programs[t].as_ref()).map_or(Want::Nothing, |p| p.wants) }
+
+    /// Something has changed at this pipe: who can go on?
+    fn move_on(&mut self, i: usize) {
+        loop {
+            let (writer, reader) = (self.pipes[i].writer, self.pipes[i].reader);
+            let mut is_done = true;
+            if let (Some(t), Want::Write(value)) = (writer, self.wants(writer)) {
+                let n = ((value >> 56) - WRITE) as usize;
+                if reader.is_none() {
+                    self.answer(t, FAILED);
+                } else if self.pipes[i].put(&value.to_le_bytes()[..n]) {
+                    self.answer(t, 0);
+                }
+            }
+            let (most, is_line) = match self.wants(reader) {
+                Want::Line => (7, true),
+                Want::Key => (1, false),
+                Want::Read => (7, false),
+                _ => return,
+            };
+            if let (Some(t), Some(mut part)) = (reader, self.pipes[i].part(most, is_line)) {
+                if most == 1 && part & END_OF_INPUT == 0 { part &= 0xff; }
+                self.answer(t, part);
+                // Now there may be room.
+                is_done = !matches!(self.wants(writer), Want::Write(_));
+            }
+            if is_done { return; }
+        }
+    }
+
+    /// Who reads the keys: the first of those that work for the one in front.
+    fn reader(&self) -> Option<usize> {
+        let mut t = self.front?;
+        while let Some(i) = self.programs[t].as_ref()?.from { t = self.pipes[i].writer?; }
+        Some(t)
+    }
+
+    /// Stop this one, and all that work for it.
+    fn stop_all(&mut self, t: usize) {
+        let mut next = Some(t);
+        while let Some(t) = next {
+            next = self.programs[t].as_ref().and_then(|p| p.from).and_then(|i| self.pipes[i].writer);
+            self.launcher.stop(t);
+            self.forget(t);
+        }
     }
 
     // -------------------------------------------------------------- Keys
 
     /// If the program in front waits for keys, and there are some, give them to it.
     fn serve_keys(&mut self) {
-        let Some(t) = self.front else { return };
+        let Some(t) = self.reader() else { return };
+        // If another one has begun a line, then that is lost.
+        if self.reading.program != t { self.reading = Reading::by(t); }
+        let r = &mut self.reading;
         loop {
             let Some(p) = &mut self.programs[t] else { return };
             let answer = match p.wants {
-                Want::Key => match self.typed.take() {
+                Want::Key | Want::Read => match self.typed.take() {
+                    Some(key) if p.wants == Want::Read => key as u64 | 1 << 56,
                     Some(key) => key as u64,
                     None if self.typed.is_at_end() => END_OF_INPUT,
                     None => return,
                 },
-                Want::Line if p.line_is_complete => {
-                    let part = p.line.line.part(p.sent);
-                    p.sent += 7;
+                Want::Line if r.is_complete => {
+                    let part = r.line.line.part(r.sent);
+                    r.sent += 7;
                     if part & LAST_PART != 0 {
-                        (p.line, p.line_is_complete, p.sent) = (Editor::EMPTY, false, 0);
+                        *r = Reading::by(t);
                     }
                     part
                 }
                 Want::Line => match self.typed.take() {
                     Some(key) => {
-                        p.line_is_complete = p.line.key(key, &mut Screen) == Next::Done;
+                        r.is_complete = r.line.key(key, &mut Screen) == Next::Done;
                         continue;
                     }
                     None if self.typed.is_at_end() => END_OF_INPUT,
@@ -226,8 +376,7 @@ impl Shell {
         match (message.badge, message.value as u8, self.front) {
             (NEWS, _, _) => self.look_for_ends(),
             (FROM_KEYBOARD, CTRL_C, Some(t)) => {
-                self.launcher.stop(t);
-                self.forget(t);
+                self.stop_all(t);
                 println!("\nstopped");
             }
             (FROM_KEYBOARD, CTRL_Z, Some(t)) => {
@@ -325,10 +474,7 @@ impl Shell {
             ("help", _) => Ok(help()),
             ("programs", _) => Ok(self.show_programs()),
             ("stop", n) => Ok(match self.program(n) {
-                Some(t) => {
-                    self.launcher.stop(t);
-                    self.forget(t);
-                }
+                Some(t) => self.stop_all(t),
                 None => println!("there is no such program: see `programs`"),
             }),
             ("front", n) => {
@@ -379,26 +525,40 @@ impl Shell {
             Some(rest) => (rest.trim_end(), false),
             None => (line, true),
         };
-        // It may print something at once, so the console has to know before.
-        if in_front {
-            self.set_front(self.launcher.next());
-        }
-        match self.launcher.run(line) {
-            Ok(t) if t < MOST_PROGRAMS => {
-                let name = line.split(' ').next().unwrap_or("").rsplit('/').next().unwrap_or("");
-                self.programs[t] = Some(Program {
-                    name: Text::new(name), wants: Want::Nothing, line: Editor::EMPTY, line_is_complete: false, sent: 0,
-                });
-                if in_front && self.front != Some(t) {
-                    self.set_front(Some(t));
+        // `> FILE` at the end means `| save +FILE`.
+        let (line, file) = match line.split_once(" > ") {
+            Some((line, file)) => (line, Some(file.trim())),
+            None => (line, None),
+        };
+        let mut save = Line::new("save +");
+        save.add(file.unwrap_or(""));
+        let count = line.split(" | ").count() + file.is_some() as usize;
+        let parts = line.split(" | ").chain(file.map(|_| save.as_str()));
+        // The pipe from the one before.
+        let (mut from, mut before) = (None, None);
+        for (n, part) in parts.enumerate() {
+            let is_last = n + 1 == count;
+            let to = if is_last { None } else { self.pipes.iter().position(|p| p.writer.is_none() && p.reader.is_none()) };
+            // It may print something at once, so the console has to know before.
+            if in_front && is_last { self.set_front(self.launcher.next()); }
+            let result = if !is_last && to.is_none() { Err(RunError::TooMany) } else { self.launcher.run(part.trim()) };
+            let t = match result {
+                Ok(t) if t < MOST_PROGRAMS => t,
+                other => {
+                    self.set_front(None);
+                    if let Some(t) = before { self.stop_all(t); }
+                    return other.map(|_| ());
                 }
-                Ok(())
-            }
-            other => {
-                self.set_front(None);
-                other.map(|_| ())
-            }
+            };
+            let name = part.trim().split(' ').next().unwrap_or("").rsplit('/').next().unwrap_or("");
+            // They can already have asked us for something: we hear about that later.
+            self.programs[t] = Some(Program { name: Text::new(name), wants: Want::Nothing, to, from });
+            if let Some(i) = from { self.pipes[i].reader = Some(t); }
+            if let Some(i) = to { self.pipes[i] = Pipe { writer: Some(t), ..Pipe::EMPTY }; }
+            (from, before) = (to, Some(t));
+            if in_front && is_last && self.front != Some(t) { self.set_front(Some(t)); }
         }
+        Ok(())
     }
 
     /// Which file server knows this file, and by what name?
@@ -486,6 +646,8 @@ fn help() {
     println!("                a name, it may change that. Its own folder is data/NAME");
     println!("                HOST:PORT or http://HOST/ lets it connect to there, and");
     println!("                :PORT lets others connect to it");
+    println!("A | B           gives what A prints to B, as in `primes 100 | find 7`");
+    println!("A > FILE        saves it");
     println!("programs        shows which programs are running");
     println!("front [NUMBER]  brings one of them to the front, so that it gets the keys");
     println!("stop [NUMBER]   stops one of them");
@@ -507,8 +669,8 @@ extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo:
         programs: [None; MOST_PROGRAMS],
         replies: [0; MOST_PROGRAMS],
         incoming: FIRST_SPARE,
-        typed: Typed { keys: [0; 256], first: 0, count: 0, has_ended: false },
-        front: None, history: History::EMPTY, files: None, exchange: None,
+        typed: Typed { keys: [0; KEYS], first: 0, count: 0, has_ended: false },
+        reading: Reading::by(0), pipes: [Pipe::EMPTY; PIPES], front: None, history: History::EMPTY, files: None, exchange: None,
     };
     let shell = unsafe { &mut *(&raw mut SHELL) };
     shell.replies = core::array::from_fn(|t| FIRST_SPARE + 1 + t as u64);

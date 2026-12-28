@@ -8,6 +8,9 @@ Some things to try:
     password                make a password that nobody can guess
     primes 3000000 4        count prime numbers with 4 threads
     primes &                the same without end, in the background
+    primes 1000 > x         save what a program prints
+    find disk welcome.txt   show the lines with this word
+    edit +notes.txt         write a text
     programs                see what is running
     stop                    stop it
     date                    what day is it?

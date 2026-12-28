@@ -7,7 +7,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use files::cache::{Cached, Slot};
 use files::disk::BLOCK;
@@ -21,7 +20,7 @@ use files::store::Problem;
 use files::volume::Volume;
 use user::session::Heap;
 use user::{println, stop, Disk, Gift, Memory, Receiver, Sender, WriteView, NEWS};
-use user::{FILE_BUFFER_PAGES, GRANT, PAGE_SIZE, RECEIVE, SEND};
+use user::{table_in, FILE_BUFFER_PAGES, GRANT, PAGE_SIZE, RECEIVE, SEND, TABLE_PAGES};
 use files::Ghost;
 
 // Our slots:
@@ -33,10 +32,10 @@ const DRIVER_REPLY: Receiver = Receiver(4);
 const DISK_BUFFERS: [u64; 2] = [5, 6];
 const CLIENT: Sender = Sender(7);
 // From `FIRST_BUFFER` on, the buffers. (Slot 15 is special: see `LAST_WORDS`.)
-const MOST_CLIENTS: usize = 64;
 
 /// Where we map the heap, as a page number. The buffers are at `mail::BUFFER_AT`.
 const HEAP_AT: usize = 1 << 20;
+const TABLE_AT: usize = 1 << 19;
 
 /// We have a part of our memory for this, as we cannot borrow any.
 #[global_allocator]
@@ -109,16 +108,19 @@ impl Calls for System {
 
 const _: () = {
     assert!(mail::CLIENTS == CLIENTS.0 && mail::CLIENT == CLIENT.0 && mail::BUFFER_PAGES == FILE_BUFFER_PAGES);
-    assert!(MOST_CLIENTS <= mail::MOST && mail::BUFFER_AT + MOST_CLIENTS * FILE_BUFFER_PAGES <= HEAP_AT);
+    assert!(mail::BUFFER_AT + mail::MOST * FILE_BUFFER_PAGES <= TABLE_AT);
     assert!(calls::SEND == SEND && calls::RECEIVE == RECEIVE && calls::GRANT == GRANT && calls::NEWS == NEWS && calls::PAGE == PAGE_SIZE);
 };
 
 #[no_mangle]
-extern "C" fn main(pages: usize, first: usize, _: u64, _: u64, _: u64, _: u64, _: u64, demo: u64) -> ! {
-    // With the demo, there is less memory left for us: see kernel/src/programs.rs.
-    let count = if demo != 0 { 8 } else { MOST_CLIENTS };
-    let for_heap = pages - count * FILE_BUFFER_PAGES;
+extern "C" fn main(pages: usize, first: usize, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> ! {
+    // One half is for the buffers of clients: see kernel/src/programs.rs.
     let memory = Memory { slot: MEMORY, pages, first };
+    let pages = pages - TABLE_PAGES;
+    let count = (pages / 2 / FILE_BUFFER_PAGES).min(mail::MOST);
+    let for_heap = pages - count * FILE_BUFFER_PAGES;
+    let (table, memory) = memory.split(TABLE_PAGES, FIRST_BUFFER + count as u64).unwrap();
+    let table = Table::new(table_in(table, table.good_place(TABLE_AT), SIZE, Handle::nothing()).unwrap());
     let (heap, mut memory) = memory.split(for_heap, FIRST_BUFFER).unwrap();
     heap_from(heap);
     let mut buffers = Vec::new();
@@ -147,7 +149,6 @@ extern "C" fn main(pages: usize, first: usize, _: u64, _: u64, _: u64, _: u64, _
             refuse_all()
         }
     };
-    let table = Table::new(Box::leak((0..SIZE).map(|_| Handle::nothing()).collect::<Vec<_>>().into_boxed_slice()));
     let mut front = Front::new(Server::new(table, volume, count), count);
     front::run(&mut front, &mut Mail::new(System { buffers, views: (0..count).map(|_| None).collect() }, count));
     stop()

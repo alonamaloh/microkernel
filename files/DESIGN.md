@@ -44,7 +44,7 @@ start if it is not true.
 
 These steps from the theorems to the running system are not proved:
 
-- **`user/src/bin/files.rs`** (119 lines) starts the server, and has a few lines for each system call. What the
+- **`user/src/bin/files.rs`** (120 lines) starts the server, and has a few lines for each system call. What the
   library needs (`Post`) is proved from what single system calls do, in `src/mail.rs`: every answer goes to
   whoever has asked last, a buffer is only lent when we do not see it, and nothing else ever leaves the server
   but the right to send with a new badge. Left are:
@@ -53,10 +53,10 @@ These steps from the theorems to the running system are not proved:
   - what `Mail::new` requires at the start, such as buffer `c` being in slot `16 + c`. We had this wrong once, and
     clients would have got the buffers of others. Now the server checks it when it starts.
   - that `is_careful` and `fits` follow from what `src/mail.rs` proves.
-- **`user/src/bin/launcher.rs`** (about 577 lines) makes the system calls for starting and ending programs. It
+- **`user/src/bin/launcher.rs`** (about 517 lines) makes the system calls for starting and ending programs. It
   has to do what the library says at `Hands`, in `src/launch.rs`. For example, `give_file` must give exactly
   this right, to exactly this thread, without `GRANT`.
-- **`user/src/bin/disk.rs`** (about 221 lines), the disk driver, sets up the disk, and has to do what the library says at
+- **`user/src/bin/disk.rs`** (about 194 lines), the disk driver, sets up the disk, and has to do what the library says at
   `Wires`, in `src/driver.rs`. The disk itself has to be as in our model.
 - **`Volume::open`** relies on this: if a disk looks like one of ours, then only our code has written to it.
 

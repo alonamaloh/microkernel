@@ -31,7 +31,8 @@ need OpenSSL (`brew install openssl`).
 
 After booting, there is a small shell, and `help` shows what it knows. It runs programs from
 the disk: try `guess`, or `primes 3000000 4`. With `&` at the end, they run in the
-background. Ctrl-C stops the one in front. `fetch https://www.debian.org/` shows a web page, and
+background. `A | B` gives what A prints to B, and `A > FILE` saves it. `edit +FILE` is a text editor.
+Tab completes names, and the arrow keys bring back earlier lines. Ctrl-C stops the one in front. `fetch https://www.debian.org/` shows a web page, and
 after `PORT=8080 ./boot.sh`, `serve / :80` lets a browser on the Mac see the disk at
 http://localhost:8080. The disk is made from the folder `disk/`, so you can put files there.
 Changes are lost at the end, except with `KEEP=1 ./boot.sh`. (Then they last until something

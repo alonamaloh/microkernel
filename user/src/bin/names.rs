@@ -26,7 +26,7 @@ const SHARED: u64 = 6;
 /// From here on, one for each stack, for answering it, and one more.
 const FIRST_REPLY: u64 = 16;
 
-const STACKS: usize = 64;
+const STACKS: usize = 256;
 const LONGEST: usize = 255;
 
 /// The library wants Ethernet for DHCP, but the gate only takes what is inside. So we add the headers here, and

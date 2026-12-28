@@ -275,9 +275,10 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
     l.add(image!("disk"), 2, few, caps).is = Role::DiskDriver;
 
     // The file server has a buffer of 64 KB for each client, and uses the rest for what it has to
-    // know about the disk. The endpoint is its own, so it decides which badges there are: one
+    // know about the disk: 640 pages for the table of handles, and half
+    // of the others for the buffers. The endpoint is its own, so it decides which badges there are: one
     // for each handle.
-    let for_files = if demo { 1152 } else { l.supplies.pages() / 32 + 65 * 16 };
+    let for_files = 640 + if demo { 2048 } else { l.supplies.pages() / 32 + (l.supplies.pages() / 512).min(1024) * 16 };
     let caps = slots([
         send(TO_CONSOLE, 11),
         own(TO_FILES),
@@ -285,7 +286,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
         l.supplies.memory(for_files, false),
         own(REPLY_TO_FILES),
     ]);
-    l.add(image!("files"), 2, 8 * BOOT_SLOTS, caps).is = Role::Files;
+    l.add(image!("files"), 2, 2 * BOOT_SLOTS + for_files as usize / 32, caps).is = Role::Files;
 
     // The same for the second disk, which has another file system. It has a table of handles.
     let caps = driver(&mut l, 12, exchange_space, pci::Kind::Exchange, EXCHANGE_INTERRUPT, TO_EXCHANGE_DISK);
@@ -294,10 +295,10 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
         send(TO_CONSOLE, 13),
         own(TO_EXCHANGE),
         send(TO_EXCHANGE_DISK, 1),
+        l.supplies.memory(640 + if demo { 8 } else { 128 } * 16, false),
         own(REPLY_TO_EXCHANGE),
-        l.supplies.memory(80 + if demo { 8 } else { 65 } * 16, false),
     ]);
-    l.add(image!("exchange"), 2, 8 * BOOT_SLOTS, caps);
+    l.add(image!("exchange"), 2, 10 * BOOT_SLOTS, caps);
 
     // It needs a slot for everybody who sleeps.
     let clock_slots = l.supplies.slots.len() / 32;
@@ -320,16 +321,16 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
             registers(pci::Kind::Network),
             // It decides which badges there are, as the file server does.
             own(TO_NETWORK),
-            // For each of 64 clients, what it shares with that.
-            l.supplies.memory(64 * 17, true),
+            // For each of 256 clients, what it shares with that.
+            l.supplies.memory(256 * 17, true),
             None,
             l.supplies.memory(64, true),
             l.supplies.memory(64, true),
         ]);
-        l.add(image!("gate"), 2, 16 * BOOT_SLOTS, caps).is = Role::NetworkDriver;
+        l.add(image!("gate"), 2, 50 * BOOT_SLOTS, caps).is = Role::NetworkDriver;
 
         // This one finds the addresses of other computers. It is the gate's first client.
-        l.add(image!("names"), 2, 6 * BOOT_SLOTS, slots([
+        l.add(image!("names"), 2, 18 * BOOT_SLOTS, slots([
             send(TO_CONSOLE, 16),
             send(TO_NETWORK, 1),
             own(REPLY_TO_NAMES),
@@ -347,7 +348,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
     let pages = l.supplies.pages() / part as u64;
     let (own_slots, for_others) = {
         let n = l.supplies.slots.len() / part;
-        (n / 2, n / 4)
+        (n / 3, n / 2)
     };
     let caps = slots([
         own_to_send(TO_CONSOLE, 15),
@@ -377,7 +378,7 @@ pub fn all(supplies: Supplies, disk_space: usize, network_space: usize, exchange
 
     // The shell cannot give programs anything: it controls no threads, and may pass on nothing but the
     // right to answer it. Even for files, it has to ask the launcher.
-    l.add(image!("shell"), 2, 18 * BOOT_SLOTS, slots([
+    l.add(image!("shell"), 2, 66 * BOOT_SLOTS, slots([
         send(TO_CONSOLE, 3),
         receive(INPUT),
         send(TO_LAUNCHER, 1),

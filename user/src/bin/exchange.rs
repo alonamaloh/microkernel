@@ -15,24 +15,24 @@
 use fat::{Entry, Error, NewFile, Sectors, Volume};
 use handles::{Path, Table};
 use user::file_request::*;
-use user::{println, stop, table_of_handles, Disk, FileError, Gift, Memory, Receiver, Sender};
+use user::{println, stop, table_in, Disk, FileError, Gift, Memory, Receiver, Sender};
 use user::{FILE_BUFFER_PAGES, GRANT, SEND, TABLE_PAGES};
 
 // Our slots:
 /// We own this endpoint.
 const CLIENTS: Receiver = Receiver(1);
 const DRIVER: Sender = Sender(2);
-const DRIVER_REPLY: Receiver = Receiver(3);
-const MEMORY: u64 = 4;
+const MEMORY: u64 = 3;
+const DRIVER_REPLY: Receiver = Receiver(4);
 const DISK_BUFFERS: [u64; 2] = [5, 6];
 const CLIENT: Sender = Sender(7);
 /// From here on, the buffers. (Slot 15 is special: see `LAST_WORDS`.)
 const FIRST_BUFFER: u64 = 16;
-const MOST_CLIENTS: usize = 64;
+const MOST_CLIENTS: usize = 128;
 
 // Where we map things, as page numbers.
 const BUFFER_AT: usize = 1000;
-const TABLE_AT: usize = 2000;
+const TABLE_AT: usize = 2048;
 
 struct TheDisk(Disk);
 
@@ -264,20 +264,20 @@ impl Server {
 }
 
 #[no_mangle]
-extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo: u64) -> ! {
-    // With the demo, there is less memory left for us: see kernel/src/programs.rs.
-    let count = if demo != 0 { 7 } else { MOST_CLIENTS };
-    let pages = TABLE_PAGES + (count + 1) * FILE_BUFFER_PAGES;
-    let memory = Memory { slot: MEMORY, pages, first: 0 };
+extern "C" fn main(pages: usize, first: usize) -> ! {
+    // How much there is for buffers: see kernel/src/programs.rs.
+    let count = ((pages - TABLE_PAGES) / FILE_BUFFER_PAGES).min(MOST_CLIENTS);
+    let memory = Memory { slot: MEMORY, pages, first };
     let (table, mut memory) = memory.split(TABLE_PAGES, FIRST_BUFFER + MOST_CLIENTS as u64).unwrap();
-    let table = table_of_handles(table, TABLE_AT).unwrap();
+    let table = Table::new(table_in(table, table.good_place(TABLE_AT), handles::SIZE, handles::Handle::nothing()).unwrap());
     // All of this together would be too much for our stack.
     static mut KNOWN: [Client; MOST_CLIENTS] = [const {
         Client { handle: None, buffer: Memory::page(0), last: None, new: None, made: None }
     }; MOST_CLIENTS];
     let clients = &mut unsafe { &mut *(&raw mut KNOWN) }[..count];
     for (i, client) in clients.iter_mut().enumerate() {
-        (client.buffer, memory) = memory.split(FILE_BUFFER_PAGES, FIRST_BUFFER + i as u64).unwrap();
+        // The last piece needs no cut.
+        (client.buffer, memory) = if memory.pages == FILE_BUFFER_PAGES { (memory, memory) } else { memory.split(FILE_BUFFER_PAGES, FIRST_BUFFER + i as u64).unwrap() };
     }
     let volume = match Disk::connect(DRIVER, DRIVER_REPLY, DISK_BUFFERS, 0) {
         Ok(disk) => Volume::open(TheDisk(disk)),

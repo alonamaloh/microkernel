@@ -20,7 +20,7 @@ pub const SPACE: u8 = 0x20;
 pub const PLUS: u8 = 0x2b;
 
 /// How many words after the program's name can give it rights.
-pub const MOST_NAMED: usize = 4;
+pub const MOST_NAMED: usize = 16;
 
 /// What comes after the last space.
 pub open spec fn last_word(s: Seq<u8>) -> Seq<u8>

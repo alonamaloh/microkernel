@@ -16,10 +16,10 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 use user::gate::{Wire, ADDRESS as OUR_ADDRESS, FIRST, LARGEST, PLACE, RULE};
 use user::names::{FIND, HOST};
 use user::network::{NetError, ACCEPT, ADDRESS, BUFFER_PAGES, CLOSE, CONNECT, DATA_AT, FAILED, LISTEN};
-use user::network::{MEET, RECEIVE_DATA, REQUEST, SEND_DATA, STACK_BUFFER, STACK_EVENTS, STACK_GATE, STACK_LEAVE, STACK_NAMES};
+use user::network::{MEET, RECEIVE_DATA, REQUEST, SEND_DATA, MOST_CONNECTIONS, ROOM_PAGES, STACK_BUFFER, STACK_ROOMS, STACK_EVENTS, STACK_GATE, STACK_LEAVE, STACK_NAMES};
 use user::session::{CLOCK, LAST_PART, OWN, RANDOMNESS};
 use user::text::Text;
-use user::{exit, give_up, stop, Memory, Sender, NEWS};
+use user::{exit, give_up, stop, table_in, Memory, Sender, NEWS, PAGE_SIZE};
 
 /// For what we share with the gate: two slots.
 const SHARED: u64 = 16;
@@ -30,10 +30,11 @@ const BUFFER: Memory = Memory { slot: STACK_BUFFER, pages: BUFFER_PAGES, first: 
 // Where we map things, as page numbers.
 const SHARED_AT: usize = 1 << 20;
 const BUFFER_AT: usize = SHARED_AT + 64;
+const ROOMS_AT: usize = SHARED_AT + (1 << 18);
 
-const CONNECTIONS: usize = 48;
-/// So many connections can be waiting until the program accepts them.
-const WAITING: usize = 4;
+/// So many of our own ports are ours: see `gate`.
+const PORTS: u16 = gate::PORTS;
+const CONNECTIONS: usize = MOST_CONNECTIONS;
 /// For each connection. Whoever listens mostly sends, and whoever connects mostly receives.
 const LARGE: usize = 64 * 1024;
 const SMALL: usize = 16 * 1024;
@@ -79,6 +80,8 @@ impl phy::Device for Device {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Use {
+    /// We have no memory for so many.
+    Absent,
     Free,
     Connection,
     /// The program listens, but does not know this connection yet.
@@ -108,6 +111,8 @@ struct Stack {
     /// When it began to listen, by how many had before.
     since: [u64; CONNECTIONS],
     count: u64,
+    /// So many connections can be waiting until the program accepts them.
+    waiting: usize,
     /// Do we listen? And at which port, or where do we connect to?
     listens: bool,
     port: u16,
@@ -147,7 +152,7 @@ impl Stack {
     }
 
     /// Has everything been sent that the program wanted to send?
-    fn is_done(&mut self) -> bool { (0..CONNECTIONS).all(|i| self.uses[i] == Use::Free || self.is_over(i)) }
+    fn is_done(&mut self) -> bool { (0..CONNECTIONS).all(|i| matches!(self.uses[i], Use::Absent | Use::Free) || self.is_over(i)) }
 
     fn check(&self, i: usize) -> Result<usize, NetError> {
         if self.uses.get(i) == Some(&Use::Connection) { Ok(i) } else { Err(NetError::BadRequest) }
@@ -186,7 +191,7 @@ impl Stack {
         self.configure()?;
         let to = self.target()?;
         let i = self.free_socket()?;
-        self.next_port = (self.next_port + 1) % 256;
+        self.next_port = (self.next_port + 1) % PORTS;
         let ours = self.first_port + self.next_port;
         let port = self.port;
         let socket = self.sockets.get_mut::<tcp::Socket>(self.handles[i]);
@@ -337,7 +342,7 @@ impl Stack {
             }
         }
         if self.is_open && !self.leaving {
-            while (0..CONNECTIONS).filter(|i| self.uses[*i] == Use::Listening && self.is_listening(*i)).count() < WAITING && self.listen_once().is_ok() {}
+            while (0..CONNECTIONS).filter(|i| self.uses[*i] == Use::Listening && self.is_listening(*i)).count() < self.waiting && self.listen_once().is_ok() {}
         }
     }
 }
@@ -364,7 +369,9 @@ fn find_host(rule: u64) -> Text {
 }
 
 #[no_mangle]
-extern "C" fn main() -> ! {
+extern "C" fn main(places: usize) -> ! {
+    // Where our memory really is: only to see where large pages fit.
+    let (places, first) = (places & 0xffff, places >> 16);
     let Ok(wire) = Wire::connect(Sender(STACK_GATE), OWN, STACK_EVENTS, SHARED, SHARED_AT) else { stop() };
     let Some(rule) = wire.ask(RULE, 0) else { stop() };
     let listens = rule >> 48 == 1;
@@ -372,9 +379,12 @@ extern "C" fn main() -> ! {
     let first_port = wire.ask(FIRST, 0).unwrap_or(0) as u16;
     let mut device = Device(wire);
 
-    static mut ROOMS: [[u8; LARGE + SMALL]; CONNECTIONS] = [[0; LARGE + SMALL]; CONNECTIONS];
+    const _: () = assert!(ROOM_PAGES * PAGE_SIZE == LARGE + SMALL);
+    let places = places.clamp(1, CONNECTIONS);
+    let rooms = Memory { slot: STACK_ROOMS, pages: places * ROOM_PAGES, first };
+    let rooms = table_in(rooms, rooms.good_place(ROOMS_AT), places, [0u8; LARGE + SMALL]).unwrap();
     static mut STORAGE: [SocketStorage; CONNECTIONS] = [SocketStorage::EMPTY; CONNECTIONS];
-    let mut rooms = unsafe { &mut *(&raw mut ROOMS) }.iter_mut();
+    let mut rooms = rooms.iter_mut();
     let time = || Instant::from_micros(CLOCK.now().unwrap_or(0) as i64 / 1000);
     // Others should not be able to guess the numbers of our connections. That makes it harder
     // to interfere, but it does not replace encryption.
@@ -383,17 +393,19 @@ extern "C" fn main() -> ! {
     config.random_seed = random();
     let iface = Interface::new(config, &mut device, time());
     let mut sockets = SocketSet::new(unsafe { &mut *(&raw mut STORAGE) }.as_mut_slice());
-    let handles = core::array::from_fn(|_| {
+    let mut handle = None;
+    let handles = core::array::from_fn(|i| {
+        if i >= places { return handle.unwrap(); }
         let (receiving, sending) = rooms.next().unwrap().split_at_mut(if listens { SMALL } else { LARGE });
         let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(receiving), tcp::SocketBuffer::new(sending));
         // Notice when the other side has disappeared.
         socket.set_timeout(Some(Duration::from_secs(30)));
         socket.set_keep_alive(Some(Duration::from_secs(10)));
-        sockets.add(socket)
+        *handle.insert(sockets.add(socket))
     });
     let mut s = Stack {
-        iface, device, sockets, handles, uses: [Use::Free; CONNECTIONS], since: [0; CONNECTIONS], count: 0, listens, port: rule as u16, host, first_port,
-        next_port: random() as u8 as u16, wants: None, reply: REPLIES[0], leaving: false, is_open: false,
+        iface, device, sockets, handles, uses: core::array::from_fn(|i| if i < places { Use::Free } else { Use::Absent }), since: [0; CONNECTIONS], count: 0, waiting: (places / 8).max(4), listens, port: rule as u16, host, first_port,
+        next_port: random() as u16 % PORTS, wants: None, reply: REPLIES[0], leaving: false, is_open: false,
     };
     let _ = s.configure();
     let mut incoming = REPLIES[1];

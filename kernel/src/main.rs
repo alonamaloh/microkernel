@@ -78,7 +78,7 @@ impl Free {
 
 /// This part of the memory is for the kernel's tables. It decides how many threads there
 /// can be, and as many endpoints.
-const FOR_TABLES: u64 = 64;
+const FOR_TABLES: u64 = 32;
 
 /// On average. How many a thread really has is up to whoever starts a program there.
 const SLOTS_PER_THREAD: usize = 32;

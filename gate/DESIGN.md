@@ -40,7 +40,7 @@ one computer that it may talk to. The rules are about *who*, not about *what*.
 
 ## What stays unproved
 
-- **`user/src/bin/gate.rs`** (about 446 lines): the network card, and copying packets. It has to ask the library about each
+- **`user/src/bin/gate.rs`** (about 411 lines): the network card, and copying packets. It has to ask the library about each
   packet, after it has copied it, and then send exactly that one.
 - **The launcher** asks the gate for the right that the user has named: it reads `HOST:PORT`, and gives the
   program the right to ask the stack that is for that. `src/launch.rs` in `files/` only proves that it was a word

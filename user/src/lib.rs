@@ -1003,6 +1003,10 @@ pub const CONSOLE: Sender = Sender(0);
 
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        if session::is_piped() {
+            // If nobody reads what we write, then there is no reason to go on.
+            return if session::write(s.as_bytes()) { Ok(()) } else { exit() };
+        }
         for part in s.as_bytes().chunks(8) {
             let mut bytes = [0; 8];
             bytes[..part.len()].copy_from_slice(part);
@@ -1014,6 +1018,7 @@ impl fmt::Write for Console {
 
 pub fn print_text(text: fmt::Arguments) {
     let _ = fmt::Write::write_fmt(&mut Console, text);
+    if session::is_piped() { return; }
     // The server receives nothing else while it prints, so sending twice means
     // that our text is out when we continue.
     let _ = CONSOLE.send(0);
@@ -1128,20 +1133,18 @@ pub mod disk_request {
 }
 
 /// How much memory a table of handles needs.
-pub const TABLE_PAGES: usize = 80;
+pub const TABLE_PAGES: usize = 640;
 
-/// A table of handles, for a server, with one for everything: see the library `handles`. The
-/// memory stays mapped at `place` for ever.
-pub fn table_of_handles(memory: Memory, place: usize) -> Result<handles::Table, Error> {
-    const { assert!(size_of::<handles::Handle>() * handles::SIZE <= TABLE_PAGES * PAGE_SIZE) };
-    assert!(memory.pages >= TABLE_PAGES);
+/// Room for a table with `count` of these, all like this one. The memory stays mapped at `place` for ever.
+pub fn table_in<T: Copy>(memory: Memory, place: usize, count: usize, like: T) -> Result<&'static mut [T], Error> {
+    assert!(count.checked_mul(size_of::<T>()).is_some_and(|n| n <= memory.pages * PAGE_SIZE) && align_of::<T>() <= PAGE_SIZE);
     let mut view = memory.write(place)?;
-    let place = view.as_mut_ptr().cast::<handles::Handle>();
+    let place = view.as_mut_ptr().cast::<T>();
     core::mem::forget(view);
-    Ok(handles::Table::new(unsafe {
-        (0..handles::SIZE).for_each(|i| place.add(i).write(handles::Handle::nothing()));
-        core::slice::from_raw_parts_mut(place, handles::SIZE)
-    }))
+    Ok(unsafe {
+        (0..count).for_each(|i| place.add(i).write(like));
+        core::slice::from_raw_parts_mut(place, count)
+    })
 }
 
 /// How large each of the two buffers is.
@@ -1275,7 +1278,7 @@ pub mod file_request {
     /// Larger answers are errors: this and the numbers in `FileError`.
     pub const FAILED: u64 = 1 << 63;
     pub const PATH_AT: usize = 32;
-    pub const LONGEST_PATH: usize = 512;
+    pub const LONGEST_PATH: usize = 1024;
 }
 
 pub const FILE_BUFFER_PAGES: usize = 16;
@@ -1766,11 +1769,11 @@ pub mod session {
     pub const INPUT_SLOT: u64 = 10;
     pub const SHELL: Sender = Sender(INPUT_SLOT);
     /// How many slots it has.
-    pub const ALL_SLOTS: u64 = 48;
+    pub const ALL_SLOTS: u64 = 80;
     /// If one of the first arguments names a file, a folder, or something in the network, then
     /// the program may use that: the capabilities are here. The slots after these are for the buffers.
-    pub const GIVEN: u64 = 40;
-    pub const MOST_GIVEN: u64 = 4;
+    pub const GIVEN: u64 = 48;
+    pub const MOST_GIVEN: u64 = 16;
 
     // Requests have their kind in the upper 8 bits.
     /// More of a line that the user types. The answer has up to 7 characters, and in the
@@ -1789,13 +1792,21 @@ pub mod session {
     pub const WAIT: u64 = 6;
     /// More of what comes after the program's name, from this character on.
     pub const ARGUMENTS: u64 = 7;
+    /// To the shell: where does our text go? The answer is 1 if another program gets it, as in `A | B`.
+    /// Otherwise, it goes to the console.
+    pub const OUTPUT: u64 = 8;
+    /// `WRITE + n`: these n bytes, at most 7. The answer comes when there is room for them, or `FAILED` when
+    /// nobody wants them any more.
+    pub const WRITE: u64 = 8;
+    /// Up to 7 bytes, as soon as there are any. For keys or another program's output.
+    pub const READ: u64 = 16;
 
     pub const FAILED: u64 = u64::MAX;
     pub const LAST_PART: u64 = 0x80 << 56;
     pub const END_OF_INPUT: u64 = 0x40 << 56;
 
     fn ask(kind: u64, value: u64) -> Result<u64, Error> {
-        let server = if kind == LINE || kind == KEY { SHELL } else { LAUNCHER };
+        let server = if kind == LINE || kind == KEY || kind >= OUTPUT { SHELL } else { LAUNCHER };
         match server.call(kind << 56 | value, OWN)? {
             FAILED => Err(Error::InUse),
             answer => Ok(answer),
@@ -1822,6 +1833,42 @@ pub mod session {
                 return Some(core::str::from_utf8(&buffer[..length]).unwrap_or(""));
             }
         }
+    }
+
+    /// Does our text go to another program?
+    pub fn is_piped() -> bool {
+        use core::sync::atomic::AtomicU8;
+        static ANSWER: AtomicU8 = AtomicU8::new(0);
+        // Programs that are there from the start are at lower addresses, and have no shell.
+        if (is_piped as *const () as usize) < WINDOW { return false; }
+        if ANSWER.load(Ordering::Relaxed) == 0 {
+            ANSWER.store(if ask(OUTPUT, 0) == Ok(1) { 2 } else { 1 }, Ordering::Relaxed);
+        }
+        ANSWER.load(Ordering::Relaxed) == 2
+    }
+
+    /// Any bytes, to where our text goes. Returns whether somebody still wants them.
+    pub fn write(bytes: &[u8]) -> bool {
+        if !is_piped() { return false; }
+        bytes.chunks(7).all(|part| {
+            let mut word = [0; 8];
+            word[..part.len()].copy_from_slice(part);
+            ask(WRITE + part.len() as u64, u64::from_le_bytes(word)).is_ok()
+        })
+    }
+
+    /// Any bytes, from the keyboard or another program. Returns how many: at least one, or 0 at the end.
+    pub fn read(buffer: &mut [u8]) -> usize {
+        let mut length = 0;
+        while buffer.len() - length >= 7 {
+            let Ok(answer) = ask(READ, 0) else { break };
+            if answer & END_OF_INPUT != 0 { break; }
+            let before = length;
+            length = add_part(buffer, length, answer);
+            // There was no more at the moment.
+            if length - before < 7 { break; }
+        }
+        length
     }
 
     /// The next key, without waiting for Enter, and without showing it.
@@ -2124,6 +2171,10 @@ pub mod network {
     pub const STACK_GATE: u64 = 5;
     pub const STACK_NAMES: u64 = 7;
     /// Its own memory, to lend to the program.
+    /// Memory for its connections: so many pages for each. Its argument says for how many, and where it is.
+    pub const STACK_ROOMS: u64 = 20;
+    pub const ROOM_PAGES: usize = 20;
+    pub const MOST_CONNECTIONS: usize = 256;
     pub const STACK_BUFFER: u64 = 8;
 
     // What a request asks for. Then come two numbers, with 8 bytes each.

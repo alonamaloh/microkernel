@@ -20,7 +20,7 @@ use core::net::Ipv4Addr;
 use core::str::from_utf8;
 use files::launch::{self, Event, Hands};
 use user::launcher::{RunError, FAILED};
-use user::network::{BUFFER_PAGES, STACK_BUFFER, STACK_EVENTS, STACK_GATE, STACK_LEAVE, STACK_NAMES};
+use user::network::{BUFFER_PAGES, MOST_CONNECTIONS, ROOM_PAGES, STACK_BUFFER, STACK_ROOMS, STACK_EVENTS, STACK_GATE, STACK_LEAVE, STACK_NAMES};
 use user::{gate, names};
 use user::session::{self, network_argument, Heap, ALL_SLOTS, GIVEN, INPUT_SLOT, LAST_PART, MOST_GIVEN};
 use user::{give_up, println, revoke, stop, Endpoints, FileError, Files, Gift};
@@ -75,13 +75,13 @@ const FROM_PROGRAMS: u64 = 100;
 const DATA: &str = "data";
 
 // These are the sizes of our tables. What we really have depends on the machine.
-const MOST_THREADS: usize = 256;
+const MOST_THREADS: usize = 1024;
 /// Threads for TCP/IP, one for each right to connect. Their numbers come after those of programs.
-const MOST_STACKS: usize = 64;
-const MOST_PIECES: usize = 512;
+const MOST_STACKS: usize = 255; // the gate has 256 places, and one is for `names`
+const MOST_PIECES: usize = 4096;
 /// What nobody has can lie between all others.
 const MOST_FREE: usize = MOST_PIECES + 2 * (MOST_THREADS + MOST_STACKS) + 2;
-const MOST_SPARE: usize = 1024;
+const MOST_SPARE: usize = MOST_FREE + 64;
 
 // Where we map things, as page numbers.
 const FILE_BUFFER_AT: usize = 0;
@@ -93,7 +93,7 @@ const HEAP_AT: usize = 0x40_0000;
 /// From a small part of our memory. We need it only for a moment now and then.
 #[global_allocator]
 static HEAP: Heap = Heap::new(0, 0);
-const HEAP_PAGES: usize = 64;
+const HEAP_PAGES: usize = 1024;
 
 // The library, and those who ask us, have to mean the same with these numbers.
 const _: () = {
@@ -189,6 +189,8 @@ struct Stack {
     loaded: Loaded,
     /// For its program and itself.
     buffer: Memory,
+    /// For its connections.
+    rooms: Memory,
     /// Its program has ended. It still sends what it has.
     is_leaving: bool,
 }
@@ -321,12 +323,17 @@ impl Launcher {
             }
             NAMES.call(names::BIND << 56 | number, NETWORK_REPLY).ok().filter(|r| *r == 0)?;
         }
-        let memory = self.free.take(user::pages_for(STACK)?, &mut self.spare)?;
-        let Some(buffer) = self.free.take(BUFFER_PAGES, &mut self.spare) else {
-            self.free.put_back(memory, &mut self.spare);
+        // Whoever listens needs more connections, but not most of the memory.
+        let places = if host != "" { 16 } else { (self.free.pages() / 16 / ROOM_PAGES).clamp(16, MOST_CONNECTIONS) };
+        let sizes = [user::pages_for(STACK)?, BUFFER_PAGES, places * ROOM_PAGES];
+        let [memory, buffer, rooms] = sizes.map(|n| self.free.take(n, &mut self.spare));
+        let (Some(memory), Some(buffer), Some(rooms)) = (memory, buffer, rooms) else {
+            for piece in [memory, buffer, rooms].into_iter().flatten() { self.free.put_back(piece, &mut self.spare); }
             return None;
         };
-        buffer.write(buffer.good_place(IMAGE_AT)).unwrap().fill(0);
+        // (What others have left there, it could only send to where it may connect,
+        // but it should not have that either.)
+        for piece in [buffer, rooms] { piece.write(piece.good_place(IMAGE_AT)).unwrap().fill(0); }
         let t = self.programs + place;
         self.equip(t);
         let (thread, badge) = (self.thread(t), FROM_PROGRAMS + t as u64);
@@ -341,11 +348,12 @@ impl Launcher {
         thread.give_with_badge(to_send(RANDOMNESS), badge, 6).unwrap();
         thread.give_with_badge(to_send(NAMES.0), number, STACK_NAMES).unwrap();
         thread.give(buffer.move_away(), STACK_BUFFER).unwrap();
+        thread.give(rooms.lend_to_write(), STACK_ROOMS).unwrap();
         let _ = give_up(NEW_RIGHT);
         let pieces: [u64; 9] = core::array::from_fn(|i| slot_of(t, ITS_PIECES + i as u64));
-        let loaded = thread.load(STACK, memory, &pieces, LOADING_AT, 0, 1).expect("cannot load a stack");
+        let loaded = thread.load(STACK, memory, &pieces, LOADING_AT, (places | rooms.first << 16) as u64, 1).expect("cannot load a stack");
         let listens = if host == "" { Some(port) } else { None };
-        self.stacks[place] = Some(Stack { number, listens, loaded, buffer, is_leaving: false });
+        self.stacks[place] = Some(Stack { number, listens, loaded, buffer, rooms, is_leaving: false });
         Some(())
     }
 
@@ -359,6 +367,8 @@ impl Launcher {
         thread.take(STACK_BUFFER, stack.buffer.slot).unwrap();
         stack.buffer.take_back(true).unwrap();
         self.free.put_back(stack.buffer, &mut self.spare);
+        stack.rooms.take_back(true).unwrap();
+        self.free.put_back(stack.rooms, &mut self.spare);
         for slot in user::SLOTS..ALL_SLOTS {
             let _ = thread.drop_slot(slot);
         }

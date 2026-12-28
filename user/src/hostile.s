@@ -118,7 +118,7 @@ menu:
 // --- Attacks
 
 read_kernel:
-    ldr  x0, =0xffff000040800000
+    ldr  x0, =0xffff000041200000
     ldr  x0, [x0]
     b    failed
 write_code:
@@ -130,7 +130,7 @@ use_serial_port:
     str  w0, [x0]
     b    failed
 jump_into_kernel:
-    ldr  x0, =0xffff000040800000
+    ldr  x0, =0xffff000041200000
     br   x0
 change_vectors:
     msr  vbar_el1, x0
@@ -169,7 +169,7 @@ write_constants:
     str  x1, [x0]
     b    failed
 overflow_stack:                 // the page below it must not be ours
-    ldr  x1, =0x10800           // the whole stack (see user.ld), and half a page more
+    ldr  x1, =0x40800           // the whole stack (see user.ld), and half a page more
 1:  str  xzr, [sp, #-16]!
     subs x1, x1, #16
     b.ne 1b
@@ -396,7 +396,7 @@ map_pages:
     expect x0, 5
     map_page 4, 0x800000000000, 1 // after it
     expect x0, 5
-    map_page 4, 0xffff000040800000, 1
+    map_page 4, 0xffff000041200000, 1
     expect x0, 5
     ldr  x9, =0x40000000          // probe it before it is mapped, so that the MMU
     prfm pldl1keep, [x9]        // might remember that nothing was there

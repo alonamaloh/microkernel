@@ -294,7 +294,7 @@ struct Waiting {
 }
 
 struct Network {
-    gate: Gate,
+    gate: &'static mut Gate,
     neighbours: Neighbours,
     card: Card,
     shared: [Shared; CLIENTS],
@@ -458,10 +458,12 @@ extern "C" fn main(is_there: u64, common: u64, notify: u64, notify_step: u64, de
             wake: FIRST_WAKE + i as u64, can_wake: false, has_news: false,
         }
     });
+    // This is too large for our stack.
+    static mut GATE: Gate = Gate::new();
     static mut NETWORK: Option<Network> = None;
     let net = unsafe {
         (*(&raw mut NETWORK)).insert(Network {
-            gate: Gate::new(), neighbours: Neighbours::new(hardware), card, shared,
+            gate: &mut *(&raw mut GATE), neighbours: Neighbours::new(hardware), card, shared,
             waiting: Waiting { stop: 0, packet: [0; LARGEST], length: 0 },
         })
     };

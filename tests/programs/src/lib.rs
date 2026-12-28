@@ -2,6 +2,9 @@
 //! kernel/check.sh.
 #![allow(dead_code)]
 
+extern crate alloc;
+#[path = "../../../user/src/document.rs"]
+mod document;
 #[path = "../../../user/src/line.rs"]
 mod line;
 #[path = "../../../user/src/text.rs"]
@@ -114,5 +117,96 @@ mod tests {
         let mut c = Completion::new();
         for name in ["ñandú", "ñame", "ñ"] { c.add(name, false); }
         assert_eq!((c.common.as_str(), c.count), ("ñ", 3));
+    }
+
+    // ---------------------------------------------------------------- The editor
+
+    use crate::document::*;
+
+    /// A terminal that knows what the editor needs, and complains about everything else.
+    struct Grid { cells: Vec<Vec<char>>, row: usize, column: usize }
+
+    impl Grid {
+        fn new(rows: usize, columns: usize) -> Grid { Grid { cells: vec![vec![' '; columns]; rows], row: 0, column: 0 } }
+        fn lines(&self) -> Vec<String> { self.cells.iter().map(|l| l.iter().collect::<String>().trim_end().to_string()).collect() }
+    }
+
+    impl Write for Grid {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let mut c = s.chars();
+            while let Some(x) = c.next() {
+                if x != '\x1b' {
+                    assert!(!x.is_control());
+                    let last = self.cells[0].len() - 1;
+                    self.cells[self.row][self.column.min(last)] = x;
+                    self.column += 1;
+                    assert!(self.column <= self.cells[0].len());
+                    continue;
+                }
+                assert_eq!(c.next(), Some('['));
+                let mut numbers = String::new();
+                let last = loop { match c.next().unwrap() { d @ ('0'..='9' | ';') => numbers.push(d), l => break l } };
+                match (last, &*numbers) {
+                    ('H', at) => {
+                        let (r, k) = at.split_once(';').unwrap();
+                        (self.row, self.column) = (r.parse::<usize>().unwrap() - 1, k.parse::<usize>().unwrap() - 1);
+                        assert!(self.row < self.cells.len() && self.column < self.cells[0].len());
+                    }
+                    ('J', "2") => for l in &mut self.cells { l.fill(' ') },
+                    ('K', "") => for k in self.column..self.cells[0].len() { self.cells[self.row][k] = ' ' },
+                    other => panic!("{other:?}"),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// All at once: it comes in parts, which can end anywhere.
+    fn draw(d: &mut Document, g: &mut Grid) {
+        let mut s = String::new();
+        d.draw("name", &mut s);
+        g.write_str(&s).unwrap();
+    }
+
+    fn press(d: &mut Document, keys: &str) -> Wish { keys.bytes().map(|k| d.key(k)).last().unwrap() }
+
+    #[test]
+    fn editing() {
+        let mut d = Document::new("one\ntwo\nthree\n", 5, 20);
+        press(&mut d, "\x1b[B\x1b[FX\rnew ñ\x1b[A\x1b[H\x7f");
+        assert_eq!(d.text(), "onetwoX\nnew ñ\nthree\n");
+        press(&mut d, "\x0b\x0b\x16\x16");
+        assert_eq!(d.text(), "onetwoX\nnew ñ\nonetwoX\nnew ñ\nthree\n");
+        press(&mut d, "\x06thr\r!");
+        assert_eq!(d.text(), "onetwoX\nnew ñ\nonetwoX\nnew ñ\n!three\n");
+        assert_eq!(press(&mut d, "\x13"), Wish::Save);
+        assert_eq!(press(&mut d, "\x11"), Wish::Nothing);
+        assert_eq!(press(&mut d, "\x11"), Wish::Quit);
+        // What we do not change stays as it is, whatever is at the end.
+        for text in ["", "a", "a\n", "a\n\n", "\n", "\n\n"] { assert_eq!(Document::new(text, 5, 20).text(), text); }
+    }
+
+    #[test]
+    fn any_keys_in_the_editor() {
+        let mut seed = 7u64;
+        let mut random = |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        let some = ["\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b[H", "\x1b[F", "\x1b[5~", "\x1b[6~", "\x1b[3~", "\r", "\t", "\x7f", "\x0b", "\x16", "\x06a\r", "\x07", "ñ", "本", "a", "word ", "\x1b", "\x0c"];
+        for round in 0..200 {
+            let (rows, columns) = (3 + random(10) as usize, 10 + random(30) as usize);
+            let mut d = Document::new(&"some text\twith\ttabs and a long line\nñandú\n\n".repeat(round % 7), rows, columns);
+            let mut g = Grid::new(rows, columns);
+            for _ in 0..300 {
+                if random(20) == 0 { d.key(random(256) as u8); } else { press(&mut d, some[random(some.len() as u64) as usize]); }
+                draw(&mut d, &mut g);
+            }
+            // Drawing only what has changed gives the same as drawing all of it.
+            let (at, before) = ((g.row, g.column), g.lines());
+            press(&mut d, "\x0c\x0c"); // (The first can belong to an unfinished key.)
+            d.message.clear();
+            let mut all = Grid::new(rows, columns);
+            draw(&mut d, &mut all);
+            assert_eq!(before[..rows - 1], all.lines()[..rows - 1]);
+            assert!(at == (all.row, all.column) || at.0 == rows - 1);
+        }
     }
 }

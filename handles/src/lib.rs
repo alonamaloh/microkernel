@@ -23,7 +23,7 @@ verus! {
 // --------------------------------------------------------------- 1. Paths
 
 /// How long the path of a handle, or a complete path, can be.
-pub const LONGEST: usize = 512;
+pub const LONGEST: usize = 1024;
 
 pub const SLASH: u8 = 0x2f;
 pub const DOT: u8 = 0x2e;
@@ -68,7 +68,7 @@ impl Path {
 // ------------------------------------------------------------- 2. Handles
 
 /// How many handles there can be at a time.
-pub const SIZE: usize = 512;
+pub const SIZE: usize = 2048;
 /// The first handle: everything.
 pub const ROOT: usize = 1;
 

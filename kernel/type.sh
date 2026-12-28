@@ -69,6 +69,10 @@ cp target/disk.img "$disk" && cp target/exchange.img "$exchange"
     printf 'write typed.txt completed by Tab\rsho\ttyp\t\rwrite typed.txt b\033[Dan old line\r\033[A\033[A\r'
     printf 'copy programs/hello new/A long name.program\rremove new\rremove new/note.txt\rlist new\r'
     wait_for 'A long name.program$'
+    # What one program prints, another reads. The editor waits for the size of the screen, which looks like keys.
+    printf 'primes 3000 > new/count.txt\rshow new/count.txt\rfind Welcome welcome.txt | find text > new/one.txt\rshow new/one.txt\r'
+    printf 'write new/edit.txt it has changed\redit +new/edit.txt\r\033[24;80Redited: \023\021show new/edit.txt\r'
+    wait_for '^\[3\] edited: it has changed'
     # From one disk to the other, and back.
     printf 'folder fat:new\rcopy programs/hello fat:new/A long name.program\rcopy programs/hello fat:new/short\rshow fat:readme.txt\r'
     printf 'copy fat:new/short back\rback\rremove fat:new\rlist fat:\r'
@@ -130,7 +134,7 @@ for line in 'Welcome! This text is a file on the disk.' 'there is no such file' 
     ${greedy:+'I took [0-9]* MB, and [1-9][0-9]* helpers'} 'I can borrow memory' 'I can get random numbers' '4 helpers worked in my memory' '4 threads shared a heap' 'everything works' \
     '9592 prime numbers below 100000, found by 3 threads in [0-9]* ms' \
     '\[1\] primes  *[0-9]* KB  *1 threads' '\[1\] primes continues in the background' \
-    '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' 'completed by Tab' 'an old lineb' \
+    '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' 'completed by Tab' 'an old lineb' 'edited: it has changed' '430 prime numbers below 3000, .*' \
     'this is not the right kind of file' ' *[0-9]*  A long name.program' \
     ' *[0-9]*  hello' 'This file is on the second disk, .*' '            new/'; do
     grep -q "^\[3\] $line\$" <<<"$output" || missing="$missing no line: $line."

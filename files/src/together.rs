@@ -110,7 +110,7 @@ proof fn lemma_one_handle(v: State, i: int, j: int)
     let (g, h) = (v.handles[i], v.handles[j]);
     assert(g.number() == g.serial() * SIZE + i && h.number() == h.serial() * SIZE + j);
     assert(i == j) by (nonlinear_arith)
-        requires g.serial() * SIZE + i == h.serial() * SIZE + j, 0 <= i < SIZE, 0 <= j < SIZE, SIZE == 512;
+        requires g.serial() * SIZE + i == h.serial() * SIZE + j, 0 <= i < SIZE, 0 <= j < SIZE, SIZE == 2048;
 }
 
 // ------------------------------------------------------ 2. What follows
@@ -266,7 +266,7 @@ proof fn lemma_number_of(v: State, i: int)
 {
     let h = v.handles[i];
     assert(h.number() == h.serial() * SIZE + i);
-    assert((h.serial() * SIZE + i) / (SIZE as int) == h.serial()) by (nonlinear_arith) requires 0 <= i < SIZE, SIZE == 512, h.serial() >= 0;
+    assert((h.serial() * SIZE + i) / (SIZE as int) == h.serial()) by (nonlinear_arith) requires 0 <= i < SIZE, SIZE == 2048, h.serial() >= 0;
 }
 
 /// What `made_ok` says, for two handles.
