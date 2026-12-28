@@ -65,6 +65,8 @@ cp target/disk.img "$disk" && cp target/exchange.img "$exchange"
     sleep 0.3
     printf 'folder new\rwrite new/note.txt this is a note\rshow new/note.txt\r'
     printf 'write new/note.txt it has changed\rshow new/note.txt\r'
+    # Completing names with Tab, an earlier line with the arrow key, and moving in the line.
+    printf 'write typed.txt completed by Tab\rsho\ttyp\t\rwrite typed.txt b\033[Dan old line\r\033[A\033[A\r'
     printf 'copy programs/hello new/A long name.program\rremove new\rremove new/note.txt\rlist new\r'
     wait_for 'A long name.program$'
     # From one disk to the other, and back.
@@ -128,7 +130,7 @@ for line in 'Welcome! This text is a file on the disk.' 'there is no such file' 
     ${greedy:+'I took [0-9]* MB, and [1-9][0-9]* helpers'} 'I can borrow memory' 'I can get random numbers' '4 helpers worked in my memory' '4 threads shared a heap' 'everything works' \
     '9592 prime numbers below 100000, found by 3 threads in [0-9]* ms' \
     '\[1\] primes  *[0-9]* KB  *1 threads' '\[1\] primes continues in the background' \
-    '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' \
+    '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' 'completed by Tab' 'an old lineb' \
     'this is not the right kind of file' ' *[0-9]*  A long name.program' \
     ' *[0-9]*  hello' 'This file is on the second disk, .*' '            new/'; do
     grep -q "^\[3\] $line\$" <<<"$output" || missing="$missing no line: $line."

@@ -54,6 +54,10 @@ pids+=($!)
     && echo "FAT32 test with a disk from macOS: passed" \
     || { cat target/fat_test.log; exit 1; }; } &
 pids+=($!)
+{ (cd ../tests/programs && cargo test -q --release) >target/programs_test.log 2>&1 \
+    && echo "typing in a line, on a simulated screen: passed" \
+    || { cat target/programs_test.log; exit 1; }; } &
+pids+=($!)
 status=0
 for p in "${pids[@]}"; do wait "$p" || status=1; done
 exit $status

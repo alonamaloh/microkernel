@@ -1739,6 +1739,7 @@ pub mod launcher;
 pub mod gate;
 pub mod names;
 pub mod text;
+pub mod line;
 
 /// What programs from the disk can ask of the launcher, which starts them, and of the shell. It gives them slots
 /// with some capabilities, and lends them more memory and threads on request. When a program

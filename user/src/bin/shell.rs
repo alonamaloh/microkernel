@@ -11,6 +11,7 @@
 
 use user::launcher::{Launcher, RunError};
 use user::session::{END_OF_INPUT, KEY, LAST_PART, LINE};
+use user::line::{Completion, Editor, History, Line, Next};
 use user::text::Text;
 use user::{exit, give_up, print, println, share_lines_with, stop, FileError, Files};
 use user::{Message, Receiver, Sender, NEWS, PAGE_SIZE};
@@ -46,33 +47,19 @@ const EXCHANGE: &str = "fat:";
 const CTRL_C: u8 = 3;
 const CTRL_D: u8 = 4;
 const CTRL_Z: u8 = 26;
-const BACKSPACE: u8 = 8;
-const DELETE: u8 = 127; // what a Mac sends for backspace
 
 const MAX_DIGITS: usize = 9; // so that the square fits in 64 bits
 
 // ------------------------------------------------------------ Lines and keys
 
-/// Change the line that the user types, and what is on the screen. Returns whether it is
-/// complete. Keys that mean nothing are ignored.
-fn edit(line: &mut Text, key: u8) -> bool {
-    match key {
-        b'\r' => {
-            println!();
-            return true;
-        }
-        BACKSPACE | DELETE if line.length > 0 => {
-            line.length -= 1;
-            print!("\x08 \x08"); // back, overwrite, back
-        }
-        b' '..=b'~' if line.length < line.bytes.len() => {
-            line.bytes[line.length] = key;
-            line.length += 1;
-            print!("{}", key as char);
-        }
-        _ => {}
+/// The screen, for the editor.
+struct Screen;
+
+impl core::fmt::Write for Screen {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        print!("{s}");
+        Ok(())
     }
-    false
 }
 
 /// Keys that nobody has read yet.
@@ -116,7 +103,7 @@ struct Program {
     name: Text,
     wants: Want,
     /// The line that it is reading, and how much of it the program has.
-    line: Text,
+    line: Editor,
     line_is_complete: bool,
     sent: usize,
 }
@@ -139,6 +126,7 @@ struct Shell {
     typed: Typed,
     /// The program that gets the keys. If there is none, then we do.
     front: Option<usize>,
+    history: History,
     files: Option<Files>,
     exchange: Option<Files>,
 }
@@ -211,16 +199,16 @@ impl Shell {
                     None => return,
                 },
                 Want::Line if p.line_is_complete => {
-                    let part = p.line.part(p.sent);
+                    let part = p.line.line.part(p.sent);
                     p.sent += 7;
                     if part & LAST_PART != 0 {
-                        (p.line, p.line_is_complete, p.sent) = (Text::EMPTY, false, 0);
+                        (p.line, p.line_is_complete, p.sent) = (Editor::EMPTY, false, 0);
                     }
                     part
                 }
                 Want::Line => match self.typed.take() {
                     Some(key) => {
-                        p.line_is_complete = edit(&mut p.line, key);
+                        p.line_is_complete = p.line.key(key, &mut Screen) == Next::Done;
                         continue;
                     }
                     None if self.typed.is_at_end() => END_OF_INPUT,
@@ -258,24 +246,72 @@ impl Shell {
     }
 
     /// Wait for a line for ourselves. `None` at the end of the input.
-    fn read_line(&mut self) -> Option<Text> {
-        let mut line = Text::EMPTY;
+    fn read_line(&mut self) -> Option<Line> {
+        let mut e = Editor::EMPTY;
         loop {
-            match self.typed.take() {
+            let next = match self.typed.take() {
                 Some(CTRL_C) => {
                     println!();
-                    return Some(Text::EMPTY);
+                    return Some(Line::EMPTY);
                 }
                 // Numbers have to stay small enough.
-                Some(b'0'..=b'9') if line.is_number() && line.length == MAX_DIGITS => {}
-                Some(key) => {
-                    if edit(&mut line, key) {
-                        return Some(line);
-                    }
-                }
+                Some(b'0'..=b'9') if e.line.is_number() && e.line.length == MAX_DIGITS => Next::More,
+                Some(key) => e.key(key, &mut Screen),
                 None if self.typed.is_at_end() => return None,
-                None => self.next_event(),
+                None => {
+                    self.next_event();
+                    Next::More
+                }
+            };
+            match next {
+                Next::More => {}
+                Next::Done => {
+                    self.history.add(e.line.as_str());
+                    return Some(e.line);
+                }
+                Next::Earlier => if let Some(line) = self.history.earlier() { e.replace(line, &mut Screen) },
+                Next::Later => if let Some(line) = self.history.later() { e.replace(line, &mut Screen) },
+                Next::Complete => self.complete(&mut e),
             }
+        }
+    }
+
+    /// Complete the name before the cursor. If there are several, show them.
+    fn complete(&mut self, e: &mut Editor) {
+        let before = Line::new(core::str::from_utf8(&e.line.bytes[..e.at]).unwrap_or(""));
+        let before = before.as_str();
+        let word = before.rsplit(' ').next().unwrap_or("");
+        let is_first = word.len() == before.len();
+        let path = word.strip_prefix('+').unwrap_or(word);
+        // In `fat:name`, the name begins after the colon.
+        let start = path.rfind(['/', ':']).map_or(0, |i| i + 1);
+        let (folder, begin) = path.split_at(start);
+        let is_program = is_first && folder == "";
+        let mut found = Completion::new();
+        for shows in [false, true] {
+            let mut add = |name: &str, is_folder: bool| if name.starts_with(begin) && (begin != "" || !name.starts_with('.')) {
+                if shows { print!("{name}{}  ", if is_folder { "/" } else { "" }) } else { found.add(name, is_folder) }
+            };
+            if is_program {
+                for command in COMMANDS { add(command, false); }
+            }
+            let from = if is_program { "programs" } else { folder.strip_suffix('/').unwrap_or(folder) };
+            // If there is no such folder, then there is nothing to complete.
+            let _ = self.at(from).and_then(|(files, path)| files.list(path, |name, size| add(name, size.is_none())));
+            if shows {
+                print!("\n> {}", e.line.as_str());
+                let rest = core::str::from_utf8(&e.line.bytes[e.at..e.line.length]).unwrap_or("").chars().count();
+                for _ in 0..rest { print!("\x08"); }
+            }
+            let more = found.common.as_str().get(begin.len()..).unwrap_or("");
+            if shows || found.count == 0 { return; }
+            if found.count == 1 {
+                let more = more.len();
+                e.insert(&found.common.as_str()[begin.len()..][..more], &mut Screen);
+                return e.insert(if found.is_folder { "/" } else { " " }, &mut Screen);
+            }
+            if more != "" { return e.insert(more, &mut Screen); }
+            println!();
         }
     }
 
@@ -351,7 +387,7 @@ impl Shell {
             Ok(t) if t < MOST_PROGRAMS => {
                 let name = line.split(' ').next().unwrap_or("").rsplit('/').next().unwrap_or("");
                 self.programs[t] = Some(Program {
-                    name: Text::new(name), wants: Want::Nothing, line: Text::EMPTY, line_is_complete: false, sent: 0,
+                    name: Text::new(name), wants: Want::Nothing, line: Editor::EMPTY, line_is_complete: false, sent: 0,
                 });
                 if in_front && self.front != Some(t) {
                     self.set_front(Some(t));
@@ -440,6 +476,9 @@ fn show(files: &mut Files, path: &str) -> Result<(), FileError> {
     }
 }
 
+/// What the shell does itself.
+const COMMANDS: [&str; 11] = ["help", "programs", "stop", "front", "list", "show", "write", "copy", "folder", "remove", "run"];
+
 fn help() {
     println!("NAME ...        runs this program. With & at the end, in the background");
     println!("                Ctrl-C stops it, and Ctrl-Z puts it in the background");
@@ -458,6 +497,7 @@ fn help() {
     println!("remove FILE     deletes a file or an empty folder");
     println!("fat:FILE        is on the second disk, for exchanging files with other computers");
     println!("a number        shows its square");
+    println!("Tab completes names, and the arrow keys bring back earlier lines");
 }
 
 #[no_mangle]
@@ -468,7 +508,7 @@ extern "C" fn main(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, demo:
         replies: [0; MOST_PROGRAMS],
         incoming: FIRST_SPARE,
         typed: Typed { keys: [0; 256], first: 0, count: 0, has_ended: false },
-        front: None, files: None, exchange: None,
+        front: None, history: History::EMPTY, files: None, exchange: None,
     };
     let shell = unsafe { &mut *(&raw mut SHELL) };
     shell.replies = core::array::from_fn(|t| FIRST_SPARE + 1 + t as u64);

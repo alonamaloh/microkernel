@@ -35,7 +35,6 @@ Sizes of work: S is hours, M is days, L is weeks or more.
 
 ## 3. Usable: what people expect
 
-- [ ] The shell: earlier lines with the arrow keys, completing names with Tab, moving in the line. (S)
 - [ ] Moving and renaming files. When a file was changed, and how large it is. (M)
 - [ ] The output of one program as the input of another, and into files. (M)
 - [ ] A text editor. (M)

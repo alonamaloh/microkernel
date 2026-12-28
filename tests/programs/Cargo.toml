@@ -1,0 +1,6 @@
+[package]
+name = "tests-on-mac"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]

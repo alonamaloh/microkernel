@@ -4,22 +4,21 @@ use crate::session::LAST_PART;
 use core::str::from_utf8;
 
 #[derive(Clone, Copy)]
-pub struct Text {
-    pub bytes: [u8; 100],
+pub struct Text<const N: usize = 100> {
+    pub bytes: [u8; N],
     pub length: usize,
 }
 
-impl Text {
-    pub const EMPTY: Text = Text { bytes: [0; 100], length: 0 };
+impl<const N: usize> Text<N> {
+    pub const EMPTY: Self = Text { bytes: [0; N], length: 0 };
 
-    pub fn new(s: &str) -> Text {
+    pub fn new(s: &str) -> Self {
         let mut t = Self::EMPTY;
-        t.length = s.len().min(t.bytes.len());
-        t.bytes[..t.length].copy_from_slice(&s.as_bytes()[..t.length]);
+        t.add(s);
         t
     }
 
-    pub fn number(n: u16) -> Text {
+    pub fn number(n: u16) -> Self {
         let mut t = Self::EMPTY;
         let _ = core::fmt::Write::write_fmt(&mut t, format_args!("{n}"));
         t
@@ -27,7 +26,8 @@ impl Text {
 
     /// What does not fit is lost.
     pub fn add(&mut self, s: &str) {
-        let n = s.len().min(self.bytes.len() - self.length);
+        let mut n = s.len().min(self.bytes.len() - self.length);
+        while !s.is_char_boundary(n) { n -= 1; }
         self.bytes[self.length..][..n].copy_from_slice(&s.as_bytes()[..n]);
         self.length += n;
     }
@@ -44,7 +44,7 @@ impl Text {
     pub fn part(&self, from: usize) -> u64 { part(&self.bytes[..self.length], from) }
 }
 
-impl core::fmt::Write for Text {
+impl<const N: usize> core::fmt::Write for Text<N> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         self.add(s);
         Ok(())
