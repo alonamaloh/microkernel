@@ -35,6 +35,8 @@ pub mod tree;
 pub mod volume;
 pub mod server;
 pub mod front;
+pub mod calls; // what we rely on
+pub mod mail;
 pub mod whole;
 pub mod launch;
 pub mod contract; // proofs only: what the kernel promises

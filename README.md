@@ -135,7 +135,8 @@ erases its own copy. Without a seed, that server refuses to answer. See `Randomn
   and what is in its own folder (`theorem_program_changes`), and only learns about what the user has
   named (`theorem_program_learns`).
 - Together with the kernel, this is true for every run of the whole machine, whatever other programs do
-  (`theorem_program` in `together.rs`, and `theorem_contract` in the kernel's `promises.rs`).
+  (`theorem_program` in `together.rs`, and `theorem_contract` in the kernel's `promises.rs`. `whole/` makes one
+  theorem of both.)
 - Every request does exactly what the specification says. If the power fails at any moment, then
   either the old files are there, or the new ones.
 - No space is lost.

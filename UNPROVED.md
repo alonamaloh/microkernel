@@ -74,8 +74,11 @@ The kernel keeps them apart, whatever they do. But each can damage what it has b
       another has left in memory.
 - [ ] **The shell** (419): it speaks for the user, so it can change all files, or run another command than the one
       typed. But the kernel keeps it from giving rights to programs, whatever it does.
-- [ ] **The file server** (135): only its system calls are left. If they are wrong, an answer could go to the
-      wrong program, or somebody could still change a request while the server looks at it.
+- [ ] **The file server** (119): how it uses system calls is proved (`files/src/mail.rs`): each answer goes to whoever
+      has asked last, and a buffer is only lent while the server does not see it. Left are the start, a few lines
+      for each system call, and that the kernel does what `files/src/calls.rs` says. If one of them is wrong, a
+      program could get the buffer of another. (This has happened: the first version lent the wrong buffers,
+      because of a mistake in the start. The tests found it, not the proofs.)
 - [ ] **The disk driver** (221): what it tells the disk for each request is proved, and what the file server
       tells the driver. Setting up the disk, its registers, and the shared memory are left. The disk itself
       can only use memory that the driver lends to it.

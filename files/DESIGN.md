@@ -44,17 +44,23 @@ start if it is not true.
 
 These steps from the theorems to the running system are not proved:
 
-- **`user/src/bin/files.rs`** (about 135 lines) makes the system calls for the library. It has to do what the
-  library says at `Post`, and what `is_careful` and `fits` say. For example, it must answer whoever has
-  sent the message, and must have taken back a buffer before the library looks at it.
+- **`user/src/bin/files.rs`** (119 lines) starts the server, and has a few lines for each system call. What the
+  library needs (`Post`) is proved from what single system calls do, in `src/mail.rs`: every answer goes to
+  whoever has asked last, a buffer is only lent when we do not see it, and nothing else ever leaves the server
+  but the right to send with a new badge. Left are:
+  - what `src/calls.rs` says about system calls. We have not proved that the kernel does that.
+  - what `Mail::new` requires at the start, such as buffer `c` being in slot `16 + c`. We had this wrong once, and
+    clients would have got the buffers of others. Now the server checks it when it starts.
+  - that `is_careful` and `fits` follow from what `src/mail.rs` proves.
 - **`user/src/bin/launcher.rs`** (about 577 lines) makes the system calls for starting and ending programs. It
   has to do what the library says at `Hands`, in `src/launch.rs`. For example, `give_file` must give exactly
   this right, to exactly this thread, without `GRANT`.
 - **`user/src/bin/disk.rs`** (about 221 lines), the disk driver, sets up the disk, and has to do what the library says at
   `Wires`, in `src/driver.rs`. The disk itself has to be as in our model.
 - **`Volume::open`** relies on this: if a disk looks like one of ours, then only our code has written to it.
-- **The two halves are two theorems.** They share the text of the contract, but no tool checks that the
-  `Moment`s of one are the `Moment`s of the other: that is for a reader to see.
+
+The theorems of the kernel and of the file server are one theorem now: `theorem_whole` in `whole/src/`.
+Verus checks there that both libraries mean the same by a `Moment`.
 
 After the disk has reported an error, the server only answers with errors, and the theorem says nothing
 about changes from then on.

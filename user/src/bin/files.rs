@@ -1,7 +1,7 @@
 //! The file server. It serves the files on our own disk, for all other programs: see `Files` in
 //! the library. The verified library `files` does all of it: for every message, it decides what the
-//! answer is, and what happens on the disk. Only the system calls are left for us: see `Mail`, and
-//! `ToDriver` for the disk.
+//! answer is, and what happens on the disk. Only the system calls are left for us: see `System`,
+//! and `ToDriver` for the disk.
 #![no_std]
 #![no_main]
 
@@ -12,14 +12,16 @@ use alloc::vec::Vec;
 use files::cache::{Cached, Slot};
 use files::disk::BLOCK;
 use files::driver::{Client, Line};
-use files::front::{self, Front, Message, Post, BUFFER};
+use files::calls::{self, Calls, Got};
+use files::front::{self, Front, BUFFER};
 use files::handles::{Handle, Table, SIZE};
+use files::mail::{self, Mail, FIRST_BUFFER};
 use files::server::Server;
 use files::store::Problem;
 use files::volume::Volume;
 use user::session::Heap;
 use user::{println, stop, Disk, Gift, Memory, Receiver, Sender, WriteView, NEWS};
-use user::{FILE_BUFFER_PAGES, GRANT, PAGE_SIZE, SEND};
+use user::{FILE_BUFFER_PAGES, GRANT, PAGE_SIZE, RECEIVE, SEND};
 use files::Ghost;
 
 // Our slots:
@@ -30,12 +32,10 @@ const MEMORY: u64 = 3;
 const DRIVER_REPLY: Receiver = Receiver(4);
 const DISK_BUFFERS: [u64; 2] = [5, 6];
 const CLIENT: Sender = Sender(7);
-/// From here on, the buffers. (Slot 15 is special: see `LAST_WORDS`.)
-const FIRST_BUFFER: u64 = 16;
+// From `FIRST_BUFFER` on, the buffers. (Slot 15 is special: see `LAST_WORDS`.)
 const MOST_CLIENTS: usize = 64;
 
-// Where we map things, as page numbers.
-const BUFFER_AT: usize = 1 << 12;
+/// Where we map the heap, as a page number. The buffers are at `mail::BUFFER_AT`.
 const HEAP_AT: usize = 1 << 20;
 
 /// We have a part of our memory for this, as we cannot borrow any.
@@ -66,65 +66,52 @@ const _: () = {
     assert!(r::FAILED + e::NotAllowed as u64 == front::NOT_ALLOWED && r::FAILED + e::TooMany as u64 == front::TOO_MANY);
 };
 
-/// Our connection to all clients: system calls, and nothing else. What each of these promises is in
-/// the library, at `Post`.
-struct Mail {
+/// The system calls for `Mail`, and nothing else. What each of these promises is in the library, at `Calls`.
+struct System {
+    /// Our buffers: the first is in slot `FIRST_BUFFER`.
     buffers: Vec<Memory>,
-    /// Those that we have taken back, and can see. Each has a place of its own.
-    ours: Vec<Option<WriteView>>,
+    /// Those that we see.
+    views: Vec<Option<WriteView>>,
 }
 
-impl Mail {
-    fn view(&self, c: usize) -> &[u8] { self.ours[c].as_ref().expect("this buffer is not ours") }
+fn index(slot: u64) -> usize { (slot - FIRST_BUFFER) as usize }
 
-    fn view_mut(&mut self, c: usize) -> &mut [u8] { self.ours[c].as_mut().expect("this buffer is not ours") }
-
-    fn message(&self, mut next: Result<user::Message, user::Error>) -> Option<Message> {
-        loop {
-            let m = next.ok()?;
-            // Without a capability, we cannot answer. And news are for nobody.
-            if m.gift && m.badge != NEWS { return Some(Message { value: m.value, badge: m.badge }); }
-            next = CLIENTS.receive_into(CLIENT);
-        }
-    }
+fn got(m: Result<user::Message, user::Error>) -> Option<Got> {
+    m.ok().map(|m| Got { value: m.value, badge: m.badge, gift: m.gift })
 }
 
-impl Post for Mail {
-    fn take(&mut self, c: usize) {
-        // We have it already if nobody has got it since then.
-        if self.ours[c].is_none() {
-            self.buffers[c].take_back(true).unwrap();
-            self.ours[c] = Some(self.buffers[c].write(BUFFER_AT + c * FILE_BUFFER_PAGES).unwrap());
-        }
-    }
+impl System {
+    fn view(&self, slot: u64) -> &[u8] { self.views[index(slot)].as_ref().expect("we do not see this buffer") }
 
-    fn read(&self, c: usize, from: usize, to: usize) -> Vec<u8> { self.view(c)[from..to].to_vec() }
-
-    fn write(&mut self, c: usize, data: &Vec<u8>) { self.view_mut(c)[..data.len()].copy_from_slice(data); }
-
-    fn clear(&mut self, c: usize) { self.view_mut(c).fill(0); }
-
-    fn receive(&mut self) -> Option<Message> {
-        let next = CLIENTS.receive_into(CLIENT);
-        self.message(next)
-    }
-
-    fn answer(&mut self, value: u64, gift: front::Gift) -> Option<Message> {
-        let next = match gift {
-            front::Gift::Nothing => CLIENTS.answer(CLIENT, value, CLIENT),
-            front::Gift::Buffer(c) => {
-                self.ours[c] = None; // to lend it, it must not be mapped
-                CLIENTS.answer_with(CLIENT, value, Some(self.buffers[c].lend_to_write()), CLIENT)
-            }
-            // Whoever gets this may pass it on.
-            front::Gift::Badge(badge) => {
-                let gift = Gift { slot: CLIENTS.0, rights: SEND | GRANT };
-                CLIENTS.answer_with_badge(CLIENT, value, Some(gift), Some(badge), CLIENT)
-            }
-        };
-        self.message(next)
-    }
+    fn view_mut(&mut self, slot: u64) -> &mut [u8] { self.views[index(slot)].as_mut().expect("we do not see this buffer") }
 }
+
+impl Calls for System {
+    fn receive(&mut self, at: u64, into: u64) -> Option<Got> { got(Receiver(at).receive_into(Sender(into))) }
+
+    fn answer(&mut self, at: u64, to: u64, value: u64, gift: Option<calls::Gift>) -> Option<Got> {
+        let with = gift.map(|g| Gift { slot: g.slot, rights: g.rights });
+        got(Receiver(at).answer_with_badge(Sender(to), value, with, gift.and_then(|g| g.badge), Sender(to)))
+    }
+
+    fn take_back(&mut self, slot: u64) { self.buffers[index(slot)].take_back(true).unwrap() }
+
+    fn map(&mut self, slot: u64, place: usize) { self.views[index(slot)] = Some(self.buffers[index(slot)].write(place).unwrap()); }
+
+    fn unmap(&mut self, slot: u64) { self.views[index(slot)] = None; }
+
+    fn read(&self, slot: u64, from: usize, to: usize) -> Vec<u8> { self.view(slot)[from..to].to_vec() }
+
+    fn write(&mut self, slot: u64, data: &Vec<u8>) { self.view_mut(slot)[..data.len()].copy_from_slice(data); }
+
+    fn clear(&mut self, slot: u64) { self.view_mut(slot).fill(0); }
+}
+
+const _: () = {
+    assert!(mail::CLIENTS == CLIENTS.0 && mail::CLIENT == CLIENT.0 && mail::BUFFER_PAGES == FILE_BUFFER_PAGES);
+    assert!(MOST_CLIENTS <= mail::MOST && mail::BUFFER_AT + MOST_CLIENTS * FILE_BUFFER_PAGES <= HEAP_AT);
+    assert!(calls::SEND == SEND && calls::RECEIVE == RECEIVE && calls::GRANT == GRANT && calls::NEWS == NEWS && calls::PAGE == PAGE_SIZE);
+};
 
 #[no_mangle]
 extern "C" fn main(pages: usize, first: usize, _: u64, _: u64, _: u64, _: u64, _: u64, demo: u64) -> ! {
@@ -132,13 +119,15 @@ extern "C" fn main(pages: usize, first: usize, _: u64, _: u64, _: u64, _: u64, _
     let count = if demo != 0 { 8 } else { MOST_CLIENTS };
     let for_heap = pages - count * FILE_BUFFER_PAGES;
     let memory = Memory { slot: MEMORY, pages, first };
-    let (heap, mut memory) = memory.split(for_heap, FIRST_BUFFER + MOST_CLIENTS as u64).unwrap();
+    let (heap, mut memory) = memory.split(for_heap, FIRST_BUFFER).unwrap();
     heap_from(heap);
     let mut buffers = Vec::new();
     for i in 0..count {
         let buffer;
-        // The last piece needs no cut.
-        (buffer, memory) = if i + 1 < count { memory.split(FILE_BUFFER_PAGES, FIRST_BUFFER + i as u64).unwrap() } else { (memory, memory) };
+        // Buffer `i` stays in slot `FIRST_BUFFER + i`, and the rest goes to the next one. The last needs no cut.
+        (buffer, memory) = if i + 1 < count { memory.split(FILE_BUFFER_PAGES, FIRST_BUFFER + i as u64 + 1).unwrap() } else { (memory, memory) };
+        // `Mail::new` relies on this. Otherwise, clients would get the buffers of others.
+        assert!(buffer.slot == FIRST_BUFFER + i as u64 && buffer.pages == FILE_BUFFER_PAGES);
         buffers.push(buffer);
     }
     // For the proof, this says what is on the disk: something of ours, or nothing that looks like it.
@@ -160,7 +149,7 @@ extern "C" fn main(pages: usize, first: usize, _: u64, _: u64, _: u64, _: u64, _
     };
     let table = Table::new(Box::leak((0..SIZE).map(|_| Handle::nothing()).collect::<Vec<_>>().into_boxed_slice()));
     let mut front = Front::new(Server::new(table, volume, count), count);
-    front::run(&mut front, &mut Mail { buffers, ours: (0..count).map(|_| None).collect() });
+    front::run(&mut front, &mut Mail::new(System { buffers, views: (0..count).map(|_| None).collect() }, count));
     stop()
 }
 

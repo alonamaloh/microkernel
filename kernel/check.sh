@@ -25,6 +25,8 @@ pids+=($!)
 pids+=($!)
 { $verus --crate-type=lib ../random/src/lib.rs --no-cheating $solver; } &
 pids+=($!)
+{ ./whole.sh "--no-cheating"; } &
+pids+=($!)
 { $verus --crate-type=lib ../gate/src/lib.rs --no-cheating --triggers-mode silent $solver; } &
 pids+=($!)
 { (cd ../gate && PATH="$(rustup run 1.100.1 rustc --print sysroot)/bin:$PATH" \
