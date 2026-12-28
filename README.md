@@ -1,8 +1,43 @@
 # A verified microkernel
 
-A small microkernel for 64-bit Arm, written in Rust and proved correct with
-[Verus](https://github.com/verus-lang/verus). It is an early prototype that
-runs in QEMU.
+An operating system for 64-bit Arm, built around a small kernel, and written in Rust. We prove mathematically that
+its most important parts do what they should, with [Verus](https://github.com/verus-lang/verus). The goal is a whole
+system without security holes, with a proof of that. We are not there yet.
+
+> **This is a prototype. Do not rely on it for security.** Important parts are not proved, nobody outside of the project
+> has reviewed it, and it only runs in the emulator QEMU, not on real computers.
+
+What it can do: run many programs on several cores, with a shell, a text editor, files that survive a power failure, and
+the network, including `https`. Programs have no rights by themselves. They can only use what you name when you start
+them: `edit +notes.txt` can change that one file, and `fetch https://www.debian.org/` can only connect to there.
+
+**Proved**, among other things:
+
+- The kernel keeps programs apart, in every possible run of the machine: any number of steps, on any number of cores.
+- A page of memory never has two writers, and whoever takes memory back really has it alone.
+- The file system does exactly what its specification says. If the power fails, the old files are there, or the new ones.
+- The file server and the kernel together: a program can only read or change the files that you have named, and those in
+  its own folder. This relies on some code and assumptions that are not proved.
+- The rules that decide which network packets may leave, and whom the others are for.
+
+**Not proved**, among other things: about 1,950 lines of the kernel that deal with the hardware, the start of the system,
+most of what drivers and servers do around their verified parts, and the libraries for encryption and TCP/IP. We also rely
+on the hardware, the Rust compiler, and Verus itself.
+
+[UNPROVED.md](UNPROVED.md) is the honest list of what is not proved, and of what could go wrong because of that.
+[ROADMAP.md](ROADMAP.md) says what the system cannot do yet.
+
+**To try it**, you need a Mac with Apple silicon, `rustup` and QEMU:
+
+    brew install rustup qemu
+    export PATH="$(brew --prefix rustup)/bin:$PATH"
+    git clone https://github.com/alonamaloh/microkernel.git
+    cd microkernel
+    tools/get-verus.sh && tools/get-z3.sh
+    cd kernel && ./run.sh
+
+This checks the proofs of the kernel, builds everything, and starts the system. The first time, that takes about 5 minutes.
+Then try `help`, `list`, `guess` or `edit +notes.txt`. Ctrl-D ends it.
 
 ## Getting started
 
@@ -12,8 +47,8 @@ need OpenSSL (`brew install openssl`).
     tools/get-verus.sh      # once: fetch the exact Verus version we use
     tools/get-z3.sh         # once: and a newer solver than the one it comes with
     cd kernel
-    ./check.sh              # check our proofs (about a minute)
-    ./run.sh                # verify everything, build and boot (about 2 minutes)
+    ./check.sh              # check all proofs, and run the tests that need no QEMU (some minutes)
+    ./run.sh                # check the kernel's proofs, build and boot (about 4 minutes the first time)
     ./boot.sh               # boot the last build; `./boot.sh tcg` emulates
     MEMORY=4G ./boot.sh     # with more memory
     CORES=8 ./boot.sh       # with more cores: normally there are 4
@@ -47,13 +82,14 @@ begin with `fat:`, as in `copy fat:readme.txt mine.txt`.
 
 ## What is verified
 
-`kernel/src/lib.rs` and the nine files it includes are verified:
+`kernel/src/lib.rs` and these files, which it includes, are verified:
 
 | File | Contents |
 |---|---|
 | `system.rs` | The main theorems, about every possible run of the whole machine |
 | `ipc.rs` | Threads, endpoints, capabilities, messages, scheduling |
 | `promises.rs` | What a server can rely on: genuine badges, and buffers that nobody else sees |
+| `contract.rs` | The same in few words, for the proofs of the file server |
 | `secrets.rs` | What a program can learn from the answers of the kernel: a short list |
 | `sides.rs` | If two groups of threads share nothing, neither learns anything about the other, ever |
 | `ids.rs` | What the MMUs of the cores may remember, and when they have to forget it |
