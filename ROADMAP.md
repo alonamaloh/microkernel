@@ -34,7 +34,7 @@ Raised on 2026-12-28, by constants that can go up further. What still costs too 
 
 ## 3. Usable: what people expect
 
-- [ ] Moving folders (`move` copies files, and then removes the old one). When a file was changed. (M)
+- [ ] When a file was changed. (M) Moving folders on the second disk (S): on our own, that works.
 - [ ] Building programs on the system itself, or running those of others: a C library, or the standard library of Rust. (L)
 - [ ] IPv6, and UDP for programs. (M)
 - [ ] A screen with windows, a mouse, and sound. (L)

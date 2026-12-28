@@ -363,6 +363,7 @@ proof fn lemma_round_changes<D: Device, P: Post>(r: Round<D, P>, program: Seq<u8
         else if what == READ { Some(Request::Read { from: a as nat, count: if b < BUFFER { b as nat } else { BUFFER as nat } }) }
         else if what == REMOVE { Some(Request::Remove) }
         else if what == MAKE_FOLDER { Some(Request::MakeFolder) }
+        else if what == MOVE && after_in(s) is Some { Some(Request::Move { to: after_in(s)->0 }) }
         else if what == COMMIT && old.news@[c as int] is Some { Some(Request::Write { data: old.news@[c as int]->0.data@ }) }
         else { None };
     if has_path(s) && q is Some {

@@ -8,7 +8,7 @@ use crate::node::copy_of;
 use crate::{Answer, Request};
 #[cfg(verus_keep_ghost)] // only for the proofs
 use crate::{hint, is_folder, is_in, is_plain, is_tree, names_of, part, same_at, serve, serve_by, top, Hint, Place, theorem_answers,
-    theorem_changes, theorem_never_wider, lemma_joined_names, lemma_names_within, lemma_serve_keeps_tree, lemma_same_part, lemma_part_at};
+    theorem_changes, theorem_never_wider, lemma_names_within, lemma_same_part, lemma_part_at};
 use crate::Tree as Files;
 use vstd::prelude::*;
 
@@ -330,21 +330,15 @@ proof fn lemma_step_same(v: State, mine: Set<int>, t: Files, u: Files, s: Step)
     let i = s.handle;
     let h = v.handles[i];
     let (t2, u2) = (do_step(v, t, s).0, do_step(v, u, s).0);
-    let p = names_of(join(h.place(), s.path));
     assert(hint(t, top(h), s.has_room) == hint(u, top(h), s.has_room)) by { assert(hint(t, top(h), true) == hint(u, top(h), true)); }
     theorem_answers(v, i, i, t, u, s.path, s.request, s.has_room);
     theorem_changes(v, i, i, t, s.path, s.request, s.has_room);
     theorem_changes(v, i, i, u, s.path, s.request, s.has_room);
-    // The only place where something can change is one that both have in the same way.
-    lemma_joined_names(h.place(), s.path);
-    assert(is_in(top(h), p)) by { assert(p.subrange(0, top(h).len() as int) =~= top(h)); }
-    lemma_serve_keeps_tree(t, p, s.request, s.has_room);
-    lemma_serve_keeps_tree(u, p, s.request, s.has_room);
-    lemma_part_at(t2, u2, top(h), p);
+    // Things can only change where both have the same.
     assert forall|q: Place| #![trigger same_at(t2, u2, q)] same_at(t, u, q) implies same_at(t2, u2, q) by {
-        if q != p {
-            assert(same_at(serve(t, p, s.request, s.has_room).0, t, q));
-            assert(same_at(serve(u, p, s.request, s.has_room).0, u, q));
+        if is_in(top(h), q) { lemma_part_at(t2, u2, top(h), q); } else {
+            assert(same_at(t2, t, q));
+            assert(same_at(u2, u, q));
         }
     }
     assert forall|j: int| #[trigger] mine.contains(j) implies part(t2, top(v.handles[j])) == part(u2, top(v.handles[j]))
@@ -357,9 +351,9 @@ proof fn lemma_step_same(v: State, mine: Set<int>, t: Files, u: Files, s: Step)
         if o.len() > 0 {
             let up = o.drop_last();
             assert(is_folder(t, up) == is_folder(u, up));
-            if up == p { assert(same_at(t2, u2, p)); } else {
-                assert(same_at(serve(t, p, s.request, s.has_room).0, t, up));
-                assert(same_at(serve(u, p, s.request, s.has_room).0, u, up));
+            if is_in(top(h), up) { lemma_part_at(t2, u2, top(h), up); } else {
+                assert(same_at(t2, t, up));
+                assert(same_at(u2, u, up));
             }
         }
     }

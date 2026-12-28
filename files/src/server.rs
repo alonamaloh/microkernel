@@ -31,6 +31,8 @@ pub enum Ask {
     Read { from: u64, count: usize },
     Remove,
     MakeFolder,
+    /// To this path, seen from the same handle.
+    Move { to: Vec<u8> },
 }
 
 impl Ask {
@@ -40,6 +42,7 @@ impl Ask {
             Ask::Read { from, count } => Request::Read { from: from as nat, count: count as nat },
             Ask::Remove => Request::Remove,
             Ask::MakeFolder => Request::MakeFolder,
+            Ask::Move { to } => Request::Move { to: to@ },
         }
     }
 }
@@ -145,7 +148,7 @@ impl<D: Device> Server<D> {
         let ghost s0 = *self;
         let Some(i) = self.table.find(badge) else { return Ok(Reply::NotAllowed) };
         proof { lemma_one_place(self.table, badge, i as int); }
-        let change = match ask { Ask::Remove | Ask::MakeFolder => true, _ => false };
+        let change = match ask { Ask::Remove | Ask::MakeFolder | Ask::Move { .. } => true, _ => false };
         let Some(full) = self.resolve(i, path, change, change) else { return Ok(Reply::NotAllowed) };
         let r = match ask {
             Ask::Look => self.volume.look_at(full.as_slice()),
@@ -154,6 +157,10 @@ impl<D: Device> Server<D> {
             Ask::MakeFolder => {
                 let is_guest = !self.table.is_for_all(i);
                 self.volume.make_folder(full.as_slice(), is_guest)
+            }
+            Ask::Move { to } => {
+                let Some(to) = self.resolve(i, to.as_slice(), true, false) else { return Ok(Reply::NotAllowed) };
+                self.volume.move_to(full.as_slice(), to.as_slice())
             }
         };
         proof {

@@ -54,7 +54,7 @@ fn change(v: &mut Volume<Cached<Disk>>, model: &mut Model, random: &mut Random, 
     let is_long = place.last().is_some_and(|n| n.len() > 255);
     let has_children = model.keys().any(|k| k.len() > place.len() && k.starts_with(&place));
     let mut new = model.clone();
-    let (expected, result) = match random.next(4) {
+    let (expected, result) = match random.next(5) {
         0 | 1 => {
             let data = data(random, most);
             let expected = if place.is_empty() { "kind" } else if !parent_is_folder { "missing" }
@@ -67,6 +67,21 @@ fn change(v: &mut Volume<Cached<Disk>>, model: &mut Model, random: &mut Random, 
                 else if model.contains_key(&place) { "kind" } else if is_long { "name" }
                 else { new.insert(place, None); "done" };
             (expected, v.make_folder(&path, false))
+        }
+        3 => {
+            let to = if random.next(4) == 0 { let mut p = place.clone(); p.push("in there".into()); p } else { some_place(random, model) };
+            let expected = if place.is_empty() { "kind" } else if !model.contains_key(&place) { "missing" }
+                else if to.is_empty() { "kind" } else if model.get(&to[..to.len() - 1]) != Some(&None) { "missing" }
+                else if model.contains_key(&to) || to.starts_with(&place) { "kind" }
+                else if to.last().unwrap().len() > 255 { "name" }
+                else {
+                    for (k, d) in model.iter().filter(|(k, _)| k.starts_with(&place)) {
+                        new.remove(k);
+                        new.insert([&to[..], &k[place.len()..]].concat(), d.clone());
+                    }
+                    "done"
+                };
+            (expected, v.move_to(&path, &path_of(&to)))
         }
         _ => {
             let expected = if place.is_empty() { "kind" } else if !model.contains_key(&place) { "missing" }

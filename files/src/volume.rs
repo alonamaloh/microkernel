@@ -21,7 +21,8 @@ use crate::store::*;
 use crate::tree::*;
 use crate::{Answer, Name, Node, Outside, Place, Request, LONGEST_NAME};
 #[cfg(verus_keep_ghost)] // only for the proofs
-use crate::{entries, is_change, is_empty, is_folder, is_in, is_tree, last_name, names_before, names_of, outside, part_of, serve};
+use crate::{entries, is_change, is_empty, is_folder, is_in, is_tree, place_after, place_before, relocated, lemma_in_folder, lemma_moved_names,
+    lemma_relocated, lemma_way_there, last_name, names_before, names_of, outside, part_of, serve};
 use crate::handles::SLASH;
 use crate::tree::Tree as Blocks;
 use crate::Tree as Files;
@@ -433,6 +434,213 @@ proof fn lemma_unnamed(t: Look, u: Look, ids: Items, next: u64, p: Place)
         if !ids[q].is_folder { assert(contents(u, ids[q].id, ids[q].size) =~= contents(t, ids[q].id, ids[q].size)); }
     }
     assert(a =~= b);
+}
+
+/// Which item is where, after something has been moved.
+pub open spec fn has_moved(new: Items, ids: Items, p: Place, to: Place) -> bool {
+    &&& forall|x: Place| #[trigger] ids.contains_key(x) ==> !is_in(to, x)
+    &&& forall|q: Place| #[trigger] new.contains_key(q) ==> ids.contains_key(place_before(p, to, q)) && new[q] == ids[place_before(p, to, q)]
+            && (is_in(to, q) || !is_in(p, q))
+    &&& forall|q: Place| #[trigger] ids.contains_key(q) ==> new.contains_key(place_after(p, to, q)) && new[place_after(p, to, q)] == ids[q]
+}
+
+proof fn lemma_has_moved(t: Look, ids: Items, next: u64, p: Place, to: Place)
+    requires good(t, ids, next), !ids.contains_key(to), !is_in(p, to),
+    ensures has_moved(relocated(ids, p, to), ids, p, to),
+{
+    lemma_files_are_tree(t, ids, next);
+    assert forall|x: Place| #[trigger] ids.contains_key(x) implies !is_in(to, x) by {
+        if is_in(to, x) { assert(files_of(t, ids).contains_key(x)); lemma_way_there(files_of(t, ids), to, x); }
+    }
+    let new = relocated(ids, p, to);
+    assert forall|q: Place| #[trigger] new.contains_key(q) implies ids.contains_key(place_before(p, to, q)) && new[q] == ids[place_before(p, to, q)]
+        && (is_in(to, q) || !is_in(p, q)) by { lemma_relocated(ids, p, to, q); }
+    assert forall|q: Place| #[trigger] ids.contains_key(q) implies new.contains_key(place_after(p, to, q)) && new[place_after(p, to, q)] == ids[q]
+        by { lemma_relocated(ids, p, to, q); lemma_relocated(ids, p, to, place_after(p, to, q)); }
+}
+
+/// Something gets another name, or into another folder. Its number stays, and so does everything in it.
+proof fn lemma_moved(t: Look, u: Look, ids: Items, next: u64, p: Place, to: Place)
+    requires
+        good(t, ids, next), p.len() > 0, to.len() > 0, ids.contains_key(p), !ids.contains_key(to), !is_in(p, to), good_name(to.last()),
+        ids.contains_key(to.drop_last()), ids[to.drop_last()].is_folder,
+        u(entry_key(ids[p.drop_last()].id, p.last())) is None,
+        u(entry_key(ids[to.drop_last()].id, to.last())) matches Some(v) && item_in(v) == Some(ids[p]),
+        forall|f: u64, n: Name| !(f == ids[p.drop_last()].id && n == p.last()) && !(f == ids[to.drop_last()].id && n == to.last())
+            ==> #[trigger] u(entry_key(f, n)) == t(entry_key(f, n)),
+        forall|f: u64, i: u64| #[trigger] u(piece_key(f, i)) == t(piece_key(f, i)),
+        forall|f: u64| #[trigger] u(note_key(f)) == t(note_key(f)),
+    ensures good(u, relocated(ids, p, to), next), files_of(u, relocated(ids, p, to)) == relocated(files_of(t, ids), p, to),
+{
+    let new = relocated(ids, p, to);
+    lemma_has_moved(t, ids, next, p, to);
+    assert forall|q: Place| #[trigger] new.contains_key(q) implies new[q].id < next && (q.len() > 0 ==> entry_ok(u, new, q))
+        && (!new[q].is_folder ==> has_pieces(u, new[q].id, new[q].size))
+    by {
+        if q.len() > 0 { lemma_moved_entry(t, u, ids, next, p, to, q); }
+        lemma_moved_contents(t, u, ids, next, p, to, q);
+    }
+    assert forall|a: Place, b: Place| #[trigger] new.contains_key(a) && #[trigger] new.contains_key(b) && new[a].id == new[b].id implies a == b by {
+        assert(place_before(p, to, a) == place_before(p, to, b));
+        lemma_moved_names(to, p, a);
+        lemma_moved_names(to, p, b);
+    }
+    assert(new.contains_key(seq![]) && new[seq![]] == ids[seq![]]) by { assert(place_after(p, to, seq![]) == Seq::<Name>::empty()); }
+    lemma_moved_unused(t, ids, next, p, to);
+    assert forall|id: u64| (#[trigger] u(note_key(id))) is Some implies id < next && is_unused(new, id) by {
+        assert(t(note_key(id)) is Some);
+        assert(is_unused(ids, id));
+    }
+    lemma_moved_nothing_lost(t, u, ids, next, p, to);
+    assert forall|f: u64, n: Name| (#[trigger] u(entry_key(f, n))) is Some implies
+        exists|q: Place| #[trigger] new.contains_key(q) && new[q].is_folder && new[q].id == f && new.contains_key(q.push(n))
+    by { lemma_moved_known(t, u, ids, next, p, to, f, n); }
+    let (f, g) = (files_of(t, ids), files_of(u, new));
+    let h = relocated(f, p, to);
+    assert forall|x: Place| #[trigger] f.contains_key(x) implies !is_in(to, x) by { assert(ids.contains_key(x)); }
+    assert forall|q: Place| (#[trigger] g.contains_key(q) <==> h.contains_key(q)) && (g.contains_key(q) ==> g[q] == h[q]) by {
+        lemma_relocated(ids, p, to, q);
+        lemma_relocated(f, p, to, q);
+        if new.contains_key(q) { lemma_moved_contents(t, u, ids, next, p, to, q); }
+    }
+    assert(g =~= h);
+}
+
+/// The contents of files stay the same.
+proof fn lemma_moved_contents(t: Look, u: Look, ids: Items, next: u64, p: Place, to: Place, q: Place)
+    requires
+        good(t, ids, next), has_moved(relocated(ids, p, to), ids, p, to), relocated(ids, p, to).contains_key(q),
+        forall|f: u64, i: u64| #[trigger] u(piece_key(f, i)) == t(piece_key(f, i)),
+    ensures ({
+        let item = relocated(ids, p, to)[q];
+        item.id < next && (!item.is_folder ==> has_pieces(u, item.id, item.size) && contents(u, item.id, item.size) == contents(t, item.id, item.size))
+    }),
+{
+    let item = relocated(ids, p, to)[q];
+    let old = place_before(p, to, q);
+    assert(ids.contains_key(old) && ids[old] == item);
+    if !item.is_folder {
+        assert(has_pieces(t, item.id, item.size));
+        assert(contents(u, item.id, item.size) =~= contents(t, item.id, item.size));
+    }
+}
+
+proof fn lemma_moved_nothing_lost(t: Look, u: Look, ids: Items, next: u64, p: Place, to: Place)
+    requires
+        good(t, ids, next), has_moved(relocated(ids, p, to), ids, p, to),
+        forall|f: u64, i: u64| #[trigger] u(piece_key(f, i)) == t(piece_key(f, i)), forall|f: u64| #[trigger] u(note_key(f)) == t(note_key(f)),
+    ensures no_piece_lost(u, relocated(ids, p, to)),
+{
+    let new = relocated(ids, p, to);
+    assert forall|f: u64, i: u64| (#[trigger] u(piece_key(f, i))) is Some implies u(note_key(f)) is Some || is_file(new, f) by {
+        assert(t(piece_key(f, i)) is Some);
+        if t(note_key(f)) is None {
+            let q = choose|q: Place| #[trigger] ids.contains_key(q) && !ids[q].is_folder && ids[q].id == f;
+            assert(new.contains_key(place_after(p, to, q)));
+        }
+    }
+}
+
+/// We know about every entry.
+proof fn lemma_moved_known(t: Look, u: Look, ids: Items, next: u64, p: Place, to: Place, f: u64, n: Name)
+    requires
+        good(t, ids, next), p.len() > 0, to.len() > 0, ids.contains_key(p), !ids.contains_key(to), !is_in(p, to), good_name(to.last()),
+        ids.contains_key(to.drop_last()), ids[to.drop_last()].is_folder,
+        u(entry_key(ids[p.drop_last()].id, p.last())) is None,
+        u(entry_key(ids[to.drop_last()].id, to.last())) matches Some(v) && item_in(v) == Some(ids[p]),
+        forall|f: u64, n: Name| !(f == ids[p.drop_last()].id && n == p.last()) && !(f == ids[to.drop_last()].id && n == to.last())
+            ==> #[trigger] u(entry_key(f, n)) == t(entry_key(f, n)),
+        forall|f: u64, i: u64| #[trigger] u(piece_key(f, i)) == t(piece_key(f, i)),
+        forall|f: u64| #[trigger] u(note_key(f)) == t(note_key(f)),
+        has_moved(relocated(ids, p, to), ids, p, to), u(entry_key(f, n)) is Some,
+    ensures exists|q: Place| #[trigger] relocated(ids, p, to).contains_key(q) && relocated(ids, p, to)[q].is_folder && relocated(ids, p, to)[q].id == f
+        && relocated(ids, p, to).contains_key(q.push(n)),
+{
+    let new = relocated(ids, p, to);
+    let above = to.drop_last();
+    if f == ids[above].id && n == to.last() {
+        assert(above.push(n) =~= to);
+        lemma_in_folder(p, to);
+        assert(place_after(p, to, above) == above);
+        assert(new.contains_key(above));
+        assert(place_after(p, to, p) =~= to) by { assert(p.subrange(0, p.len() as int) =~= p); }
+    } else {
+        assert(t(entry_key(f, n)) is Some);
+        let q = choose|q: Place| #[trigger] ids.contains_key(q) && ids[q].is_folder && ids[q].id == f && ids.contains_key(q.push(n));
+        let x = q.push(n);
+        assert(x.drop_last() =~= q && x.last() == n);
+        assert(x != p);
+        lemma_in_folder(p, x);
+        if is_in(p, q) { assert(x.skip(p.len() as int) =~= q.skip(p.len() as int).push(n)); }
+        assert(place_after(p, to, x) =~= place_after(p, to, q).push(n));
+        assert(new.contains_key(place_after(p, to, q)));
+    }
+}
+
+/// One entry after that. (Alone, as the solver finds this hard.)
+proof fn lemma_moved_entry(t: Look, u: Look, ids: Items, next: u64, p: Place, to: Place, q: Place)
+    requires
+        good(t, ids, next), p.len() > 0, to.len() > 0, q.len() > 0, ids.contains_key(p), !is_in(p, to), good_name(to.last()),
+        ids.contains_key(to.drop_last()), ids[to.drop_last()].is_folder, forall|x: Place| #[trigger] ids.contains_key(x) ==> !is_in(to, x),
+        relocated(ids, p, to).contains_key(q),
+        u(entry_key(ids[to.drop_last()].id, to.last())) matches Some(v) && item_in(v) == Some(ids[p]),
+        forall|f: u64, n: Name| !(f == ids[p.drop_last()].id && n == p.last()) && !(f == ids[to.drop_last()].id && n == to.last())
+            ==> #[trigger] u(entry_key(f, n)) == t(entry_key(f, n)),
+    ensures entry_ok(u, relocated(ids, p, to), q),
+{
+    let new = relocated(ids, p, to);
+    let (up, old) = (q.drop_last(), place_before(p, to, q));
+    assert(!ids.contains_key(to)) by { assert(to.subrange(0, to.len() as int) =~= to); }
+    lemma_relocated(ids, p, to, q);
+    lemma_relocated(ids, p, to, up);
+    lemma_entry(u, new, q);
+    lemma_entry(t, ids, p);
+    lemma_in_folder(to, q);
+    lemma_in_folder(p, q);
+    lemma_in_folder(p, to);
+    if q == to {
+        assert(!is_in(to, up)) by { if is_in(to, up) { assert(up.len() >= to.len()); } }
+        assert(old =~= p) by { assert(q.skip(to.len() as int) =~= seq![]); }
+        assert(is_in(to, q));
+    } else {
+        lemma_entry(t, ids, old);
+        if is_in(to, q) {
+            assert(q.skip(to.len() as int).drop_last() =~= up.skip(to.len() as int));
+            assert(old.drop_last() =~= place_before(p, to, up));
+            assert(old.last() == q.last());
+            assert(is_in(p, old.drop_last())) by { assert(old.drop_last().subrange(0, p.len() as int) =~= p); }
+            assert(old.drop_last().len() >= p.len());
+        }
+        // It has another key than the two that have changed.
+        let there = old.drop_last();
+        assert(old =~= there.push(old.last()));
+        if ids[there].id == ids[p.drop_last()].id && old.last() == p.last() {
+            assert(there == p.drop_last());
+            assert(p =~= there.push(p.last()));
+            assert(old == p);
+            assert(is_in(p, p)) by { assert(p.subrange(0, p.len() as int) =~= p); }
+            assert(false);
+        }
+        if ids[there].id == ids[to.drop_last()].id && old.last() == to.last() {
+            assert(there == to.drop_last());
+            assert(to =~= there.push(to.last()));
+            assert(false);
+        }
+    }
+}
+
+/// Numbers that nobody uses stay free.
+proof fn lemma_moved_unused(t: Look, ids: Items, next: u64, p: Place, to: Place)
+    requires good(t, ids, next), !ids.contains_key(to), !is_in(p, to),
+    ensures forall|f: u64| is_unused(ids, f) ==> #[trigger] is_unused(relocated(ids, p, to), f),
+{
+    lemma_files_are_tree(t, ids, next);
+    assert forall|x: Place| #[trigger] ids.contains_key(x) implies !is_in(to, x) by {
+        if is_in(to, x) { assert(files_of(t, ids).contains_key(x)); lemma_way_there(files_of(t, ids), to, x); }
+    }
+    assert forall|f: u64| is_unused(ids, f) implies #[trigger] is_unused(relocated(ids, p, to), f) by {
+        assert forall|q: Place| #[trigger] relocated(ids, p, to).contains_key(q) implies relocated(ids, p, to)[q].id != f by { lemma_relocated(ids, p, to, q); }
+    }
 }
 
 /// More at the end of a file: piece `i` gets longer, or is new.
@@ -1621,6 +1829,15 @@ impl Reply {
     }
 }
 
+proof fn lemma_up_is_there<D: Device>(v: Volume<D>, p: Place)
+    requires v.ok(), !v.failed(), v.ids@.contains_key(p), p.len() > 0,
+    ensures v.ids@.contains_key(p.drop_last()),
+{
+    lemma_files_are_tree(v.look(), v.ids@, v.next);
+    assert(v.files().contains_key(p));
+    assert(is_folder(v.files(), p.drop_last()));
+}
+
 impl<D: Device> Volume<D> {
     /// EXACTLY WHAT THE SPECIFICATION SAYS. The answer is the one from `serve`, and the files
     /// afterwards too. At every moment in between, a power failure leaves one or the other.
@@ -1844,6 +2061,114 @@ impl<D: Device> Volume<D> {
             if !self.failed() {
                 if r is Ok { lemma_keys(); lemma_puts(t, cs@); }
                 lemma_keeps(*self, v0, id);
+            }
+        }
+        r?;
+        Ok(Reply::Done)
+    }
+
+    /// Is this thing, which is at `p`, what the path leads to, or a folder on the way? All of that has to be there.
+    fn is_on_the_way(&mut self, item: Item, path: &[u8], p: Ghost<Place>) -> (r: Result<bool, Problem>)
+        requires
+            old(self).ok(), !old(self).failed(), item_at(old(self).ids@, p@) == Some(item), p@.len() > 0,
+            old(self).ids@.contains_key(names_of(path@)),
+        ensures
+            final(self).same(*old(self)), r matches Err(e) ==> e == Problem::Disk && final(self).failed(),
+            r matches Ok(x) ==> !final(self).failed() && x == is_in(p@, names_of(path@)),
+        decreases path@.len(),
+    {
+        hide(names_of);
+        let ghost (v0, here) = (*self, names_of(path@));
+        let now = self.find(path)?;
+        assert(here.subrange(0, here.len() as int) =~= here);
+        if let Some(now) = now {
+            if now.id == item.id {
+                assert(v0.ids@.contains_key(here) && v0.ids@.contains_key(p@));
+                return Ok(true);
+            }
+        }
+        let Some((b, c)) = split(path) else { return Ok(false) };
+        let ghost v1 = *self;
+        let up = vstd::slice::slice_subrange(path, 0, b);
+        proof {
+            assert(up@ =~= path@.take(b as int));
+            assert(here.drop_last() =~= names_of(up@));
+            lemma_up_is_there(v0, here);
+            lemma_in_folder(p@, here);
+        }
+        let r = self.is_on_the_way(item, up, p);
+        proof { lemma_same_joined(*self, v1, v0); }
+        r
+    }
+
+    /// Give something another place, with everything in it. That takes only one change, however much it is.
+    pub fn move_to(&mut self, path: &[u8], to: &[u8]) -> (r: Result<Reply, Problem>)
+        requires old(self).ok(), !old(self).failed(),
+        ensures
+            final(self).did(*old(self), names_of(path@), Request::Move { to: to@ }, r), final(self).keeps(*old(self), old(self).next),
+    {
+        let ghost (v0, p, n, t) = (*self, names_of(path@), names_of(to@), self.look());
+        proof { lemma_nothing_happened(v0); lemma_quiet_is_safe(v0, v0); lemma_keeps(v0, v0, v0.next); }
+        let Some((b, c)) = split(path) else { return Ok(Reply::WrongKind) };
+        let ghost up = names_of(path@.take(b as int));
+        assert(p.drop_last() =~= up && p.last() == path@.subrange(b as int, c as int));
+        let r = self.find_both(path, b, c);
+        let ghost v1 = *self;
+        proof { lemma_quiet_is_safe(v1, v0); if !self.failed() { lemma_keeps(v1, v0, v0.next); } }
+        let Some((folder, item)) = r? else { return Ok(Reply::NotFound) };
+        let Some(item) = item else { return Ok(Reply::NotFound) };
+        let Some((d, e)) = split(to) else { return Ok(Reply::WrongKind) };
+        let ghost above = names_of(to@.take(d as int));
+        assert(n.drop_last() =~= above && n.last() == to@.subrange(d as int, e as int));
+        let r = self.find_both(to, d, e);
+        let ghost v2 = *self;
+        proof { lemma_same_joined(v2, v1, v0); lemma_quiet_is_safe(v2, v0); if !self.failed() { lemma_keeps(v2, v0, v0.next); } }
+        let Some((new_folder, there)) = r? else { return Ok(Reply::NotFound) };
+        if there.is_some() { return Ok(Reply::WrongKind); }
+        assert(v0.ids@.contains_key(p) && !v0.ids@.contains_key(n) && v0.ids@.contains_key(above));
+        let r = self.is_on_the_way(item, vstd::slice::slice_subrange(to, 0, d), Ghost(p));
+        let ghost v3 = *self;
+        proof {
+            assert(to@.subrange(0, d as int) =~= to@.take(d as int));
+            lemma_same_joined(v3, v2, v0);
+            lemma_quiet_is_safe(v3, v0);
+            if !self.failed() { lemma_keeps(v3, v0, v0.next); }
+            lemma_in_folder(p, n);
+        }
+        if r? { return Ok(Reply::WrongKind); }
+        if e - d > LONGEST_NAME { return Ok(Reply::BadName); }
+        let mut cs: Vec<Change> = Vec::new();
+        let key = entry_key_of(folder.id, vstd::slice::slice_subrange(path, b, c));
+        let new_key = entry_key_of(new_folder.id, vstd::slice::slice_subrange(to, d, e));
+        proof {
+            lemma_child(t, v0.ids@, v0.next, up, p.last());
+            assert(up.push(p.last()) =~= p);
+            lemma_entry_key_len(folder.id, p.last());
+            lemma_entry_key_len(new_folder.id, n.last());
+        }
+        cs.push(Change { key, value: None });
+        cs.push(Change { key: new_key, value: Some(item_bytes(item)) });
+        let ghost ids = relocated(v0.ids@, p, n);
+        proof {
+            let u = puts(t, cs@);
+            lemma_keys();
+            lemma_puts(t, cs@);
+            assert(above.push(n.last()) =~= n);
+            // These are two different entries.
+            if folder.id == new_folder.id && p.last() == n.last() { assert(up == above); assert(p == n); }
+            lemma_moved(t, u, v0.ids@, v0.next, p, n);
+        }
+        let next = self.next;
+        let r = self.change(&cs, next, Ghost(ids));
+        proof {
+            lemma_safe_joined(self.history(), v3.history(), v0.history(), v0.files(), files_of(puts(t, cs@), ids));
+            if !self.failed() {
+                if r is Ok {
+                    lemma_keys();
+                    lemma_puts(t, cs@);
+                    lemma_moved_unused(t, v0.ids@, v0.next, p, n);
+                }
+                lemma_keeps(*self, v0, v0.next);
             }
         }
         r?;

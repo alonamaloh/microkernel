@@ -124,6 +124,8 @@ pub const REMOVE: u64 = 6;
 pub const MAKE_FOLDER: u64 = 7;
 pub const NARROW: u64 = 8;
 pub const WITHDRAW: u64 = 9;
+/// The new path comes after the old one, and the second number is its length.
+pub const MOVE: u64 = 10;
 pub const PATH_AT: usize = 32;
 
 /// Larger answers are errors. These are the same numbers as in `FileError`.
@@ -138,7 +140,7 @@ pub const NOT_ALLOWED: u64 = 0x8000_0000_0000_0008;
 pub const TOO_MANY: u64 = 0x8000_0000_0000_0009;
 
 /// Four numbers of 8 bytes: what it is, two more for that, and the length of a path. Then comes the
-/// path, and for `LIST` perhaps a name.
+/// path, and for `LIST` perhaps a name, or for `MOVE` another path.
 pub struct Asked {
     pub what: u64,
     pub a: u64,
@@ -153,7 +155,7 @@ pub open spec fn has_path(s: Seq<u8>) -> bool { word(s, 24) <= s.len() - PATH_AT
 
 pub open spec fn after_in(s: Seq<u8>) -> Option<Name> {
     let from = PATH_AT + word(s, 24);
-    if word(s, 0) == LIST && word(s, 8) == 1 && word(s, 16) <= s.len() - from { Some(s.subrange(from, from + word(s, 16))) } else { None }
+    if (word(s, 0) == LIST && word(s, 8) == 1 || word(s, 0) == MOVE) && word(s, 16) <= s.len() - from { Some(s.subrange(from, from + word(s, 16))) } else { None }
 }
 
 impl Asked {
@@ -236,6 +238,15 @@ pub struct Front<D: Device> {
     pub clients: Vec<Client>,
 }
 
+/// Does the buffer have entries of the right folder now, in their order, and this is how many?
+pub open spec fn has_listed<D: Device>(was: Server<D>, badge: u64, s: Seq<u8>, s2: Seq<u8>, value: u64) -> bool {
+    forall|i: int| #[trigger] was.table.is_at(badge, i) ==> {
+        let answer = serve_by(was.files(), was.table@.handles[i], path_in(s), Request::List, true).1;
+        answer matches Answer::Entries(e) && exists|l: Seq<Found>| #[trigger] is_part_of(l, e, after_in(s)) && value == l.len()
+            && list_bytes(l).len() <= s2.len() && s2.take(list_bytes(l).len() as int) == list_bytes(l)
+    }
+}
+
 impl<D: Device> Front<D> {
     pub open spec fn is_client(self, c: int, badge: u64) -> bool { 0 <= c < self.clients@.len() && self.clients@[c].badge == Some(badge) }
 
@@ -277,15 +288,12 @@ impl<D: Device> Front<D> {
             else if what == READ { plain(Request::Read { from: a as nat, count: if b < BUFFER { b as nat } else { BUFFER as nat } }) }
             else if what == REMOVE { plain(Request::Remove) }
             else if what == MAKE_FOLDER { plain(Request::MakeFolder) }
+            else if what == MOVE { match after_in(s) { Some(to) => plain(Request::Move { to }), None => new.quiet(was) && value == BAD_REQUEST } }
             else if what == BEGIN { new.quiet(was) && (value == 0 ==> (new.news@[c] matches Some(n) && n.data@.len() == 0)) }
             else if what == APPEND { new.quiet(was) && (value == 0 ==> was.news@[c] is Some && (new.news@[c] matches Some(n) && n.data@ == was.news@[c]->0.data@ + path)) }
             else if what == COMMIT { match was.news@[c] { Some(n) => plain(Request::Write { data: n.data@ }), None => new.quiet(was) && value != 0 } }
             else if what == LIST {
-                new.quiet(was) && (value < FAILED ==> forall|i: int| #[trigger] was.table.is_at(badge, i) ==> {
-                    let answer = serve_by(was.files(), was.table@.handles[i], path, Request::List, true).1;
-                    answer matches Answer::Entries(e) && exists|l: Seq<Found>| #[trigger] is_part_of(l, e, after_in(s)) && value == l.len()
-                        && list_bytes(l).len() <= s2.len() && s2.take(list_bytes(l).len() as int) == list_bytes(l)
-                })
+                new.quiet(was) && (value < FAILED ==> has_listed(was, badge, s, s2, value))
             }
             // These change only rights. The files stay as they are.
             else if what == NARROW {
@@ -479,7 +487,7 @@ fn read_request<P: Post>(post: &P, c: usize) -> (r: Option<Asked>)
     if length > (BUFFER - PATH_AT) as u64 { return None; }
     let end = PATH_AT + length as usize;
     let path = post.read(c, PATH_AT, end);
-    let after = if what == LIST && a == 1 && b <= (BUFFER - end) as u64 { Some(post.read(c, end, end + b as usize)) } else { None };
+    let after = if (what == LIST && a == 1 || what == MOVE) && b <= (BUFFER - end) as u64 { Some(post.read(c, end, end + b as usize)) } else { None };
     Some(Asked { what, a, b, path, after })
 }
 
@@ -521,6 +529,24 @@ fn put_reply<P: Post>(post: &mut P, c: usize, r: &Result<Reply, Problem>) -> (va
         Err(Problem::Full) => FULL,
         Err(_) => DISK,
     }
+}
+
+/// What `collect` has found is what `list` has to say.
+proof fn lemma_listed<D: Device>(was: Server<D>, badge: u64, s: Seq<u8>, s2: Seq<u8>, count: u64, place: int, l: Seq<Found>)
+    requires
+        was.table.is_at(badge, place), count == l.len(), list_bytes(l).len() <= s2.len(), s2.take(list_bytes(l).len() as int) == list_bytes(l),
+        ({
+            let answer = serve_by(was.files(), was.table@.handles[place], path_in(s), Request::List, true).1;
+            begins(l, answer, after_in(s)) && (count == 0 ==> (answer matches Answer::Entries(e) && is_next_entry(e, after_in(s), None)))
+        }),
+        inv(was.table@),
+    ensures has_listed(was, badge, s, s2, count),
+{
+    hide(serve_by);
+    reveal(is_chain);
+    lemma_one_place(was.table, badge, place);
+    let e = serve_by(was.files(), was.table@.handles[place], path_in(s), Request::List, true).1->Entries_0;
+    assert(is_part_of(l, e, after_in(s)));
 }
 
 /// Nobody gets more than they have asked for.
@@ -567,14 +593,49 @@ impl<D: Device> Front<D> {
         if q.what == LIST { return self.list(post, c, badge, q); }
         if q.what == NARROW { return self.narrow(post, c, badge, q); }
         if q.what == WITHDRAW { return self.withdraw(post, c, badge, q); }
+        if q.what == MOVE { return self.give_place(post, c, badge, q); }
         self.plain(post, c, badge, q)
+    }
+
+    /// Something gets another place.
+    fn give_place<P: Post>(&mut self, post: &mut P, c: usize, badge: u64, q: &Asked) -> (value: u64)
+        requires
+            old(self).ok(), old(self).is_client(c as int, badge), old(post).ok(), old(post).count() == old(self).clients@.len(),
+            old(post).buffer(c as int) matches Some(s) && s.len() == BUFFER && q.is_in(s), q.what == MOVE,
+        ensures
+            final(self).ok(), still_ours(*final(post), *old(post), c as int),
+            final(self).carried_out(*old(self), c as int, badge, old(post).buffer(c as int)->0, final(post).buffer(c as int)->0, value),
+    {
+        let ghost (f0, s) = (*self, post.buffer(c as int)->0);
+        let Some(to) = &q.after else {
+            proof { lemma_nothing_happened(self.server.volume); }
+            return BAD_REQUEST;
+        };
+        let to = copy_of(to.as_slice(), 0, to.len());
+        assert(to@ =~= after_in(s)->0);
+        let r = self.server.ask(badge, q.path.as_slice(), &Ask::Move { to });
+        proof {
+            lemma_still_ok(*self, f0, c as int, badge);
+            let i = choose|i: int| #[trigger] f0.server.table.is_at(badge, i);
+            assert(f0.is_client(c as int, badge) && f0.server.table.is_at(badge, i));
+            if r is Ok && r->Ok_0 is Data {
+                lemma_data_is_short(f0.server.files(), f0.server.table@.handles[i], path_in(s), Request::Move { to: after_in(s)->0 });
+            }
+        }
+        let value = put_reply(post, c, &r);
+        proof {
+            let done = post.buffer(c as int)->0;
+            assert(says(value, done, r));
+            assert(self.carried_out(f0, c as int, badge, s, done, value));
+        }
+        value
     }
 
     fn plain<P: Post>(&mut self, post: &mut P, c: usize, badge: u64, q: &Asked) -> (value: u64)
         requires
             old(self).ok(), old(self).is_client(c as int, badge), old(post).ok(), old(post).count() == old(self).clients@.len(),
             old(post).buffer(c as int) matches Some(s) && s.len() == BUFFER && q.is_in(s),
-            q.what != LIST, q.what != NARROW, q.what != WITHDRAW,
+            q.what != LIST, q.what != NARROW, q.what != WITHDRAW, q.what != MOVE,
         ensures
             final(self).ok(), still_ours(*final(post), *old(post), c as int),
             final(self).carried_out(*old(self), c as int, badge, old(post).buffer(c as int)->0, final(post).buffer(c as int)->0, value),
@@ -763,16 +824,8 @@ impl<D: Device> Front<D> {
                 proof {
                     let s2 = post.buffer(c as int)->0;
                     assert(s2.take(bytes@.len() as int) =~= list_bytes(l@));
-                    reveal(is_chain);
-                    lemma_one_place(f0.server.table, badge, place);
-                    assert forall|i: int| #[trigger] f0.server.table.is_at(badge, i) implies ({
-                        let answer = serve_by(f0.server.files(), f0.server.table@.handles[i], path_in(s), Request::List, true).1;
-                        answer matches Answer::Entries(e) && exists|l: Seq<Found>| #[trigger] is_part_of(l, e, after_in(s)) && count == l.len()
-                            && list_bytes(l).len() <= s2.len() && s2.take(list_bytes(l).len() as int) == list_bytes(l)
-                    }) by {
-                        let e = serve_by(f0.server.files(), f0.server.table@.handles[place], path_in(s), Request::List, true).1->Entries_0;
-                        assert(is_part_of(l@, e, after_in(s)));
-                    }
+                    lemma_listed(f0.server, badge, s, s2, count, place, l@);
+                    assert(self.carried_out(f0, c as int, badge, s, s2, count));
                 }
                 count
             }

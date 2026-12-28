@@ -605,15 +605,38 @@ impl Shell {
         }
     }
 
-    /// `move FROM TO`: first there are two, so nothing gets lost if the power fails. Only for files.
+    /// `move FROM TO`: a file or a folder. If there is a folder already, then it goes in there.
     fn move_file(&mut self, argument: &str) -> Result<(), FileError> {
         let (from, to) = argument.split_once(' ').ok_or(FileError::NotFound)?;
-        // Then the copy would be the only one.
-        if Self::is_same_file(from, to.trim()) {
+        let to = to.trim();
+        let (files, path) = self.at(to)?;
+        // Longer than any line, so nothing gets lost.
+        let mut place = Text::<{ 2 * user::line::LONGEST }>::new(to);
+        if files.size(path) == Ok(None) {
+            place.add("/");
+            place.add(from.trim_end_matches('/').rsplit(['/', ':']).next().unwrap_or(""));
+        }
+        let to = place.as_str();
+        if !from.starts_with(EXCHANGE) && !to.starts_with(EXCHANGE) {
+            // Only one change, also for the largest folder.
+            let (files, _) = self.at(from)?;
+            let result = files.move_to(from, to);
+            if result == Err(FileError::WrongKind) {
+                println!("there is something with this name already, or it is in what you want to move: nothing has changed");
+                return Ok(());
+            }
+            return result;
+        }
+        // Here, there are two at first, so nothing gets lost if the power fails. This works only for files.
+        // If both were the same, then the copy would be the only one.
+        if Self::is_same_file(from, to) {
             println!("both names are the same, but for large and small letters: nothing has changed");
             return Ok(());
         }
-        self.copy(argument)?;
+        let mut both = Text::<{ 4 * user::line::LONGEST }>::new(from);
+        both.add(" ");
+        both.add(to);
+        self.copy(both.as_str())?;
         self.at(from).and_then(|(files, path)| files.remove(path))
     }
 
@@ -677,7 +700,7 @@ fn help() {
     println!("show FILE       shows a text");
     println!("write FILE TEXT makes a file with this line");
     println!("copy FILE NEW   copies a file");
-    println!("move FILE NEW   gives a file another name or place");
+    println!("move FILE NEW   gives a file or folder another name or place");
     println!("folder NAME     makes a folder");
     println!("remove FILE     deletes a file or an empty folder");
     println!("fat:FILE        is on the second disk, for exchanging files with other computers");

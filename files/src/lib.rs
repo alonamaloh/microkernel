@@ -112,6 +112,9 @@ pub ghost enum Request {
     /// Delete a file, or a folder with nothing in it.
     Remove,
     MakeFolder,
+    /// Give a file or folder another place, with everything that is in it. There must be nothing yet. This is a path too, seen
+    /// from the same handle.
+    Move { to: Seq<u8> },
 }
 
 /// What one can see of something without opening it. `None` for a folder, or the length.
@@ -143,7 +146,24 @@ pub open spec fn entries(t: Tree, p: Place) -> IMap<Name, Outside> {
 
 pub open spec fn is_empty(t: Tree, p: Place) -> bool { forall|n: Name| !#[trigger] t.contains_key(p.push(n)) }
 
-pub open spec fn is_change(r: Request) -> bool { r is Write || r is Remove || r is MakeFolder }
+pub open spec fn is_change(r: Request) -> bool { r is Write || r is Remove || r is MakeFolder || r is Move }
+
+/// Everything in `p` is in `to` now, and has the same names there.
+pub open spec fn relocated<V>(t: Map<Place, V>, p: Place, to: Place) -> Map<Place, V> {
+    Map::new(
+        t.dom().filter(|q: Place| !is_in(p, q)).union(t.dom().filter(|q: Place| is_in(p, q)).map(|q: Place| to + q.skip(p.len() as int))),
+        |q: Place| t[place_before(p, to, q)])
+}
+
+/// Where this was before that.
+pub open spec fn place_before(p: Place, to: Place, q: Place) -> Place { if is_in(to, q) { p + q.skip(to.len() as int) } else { q } }
+
+pub open spec fn place_after(p: Place, to: Place, q: Place) -> Place { if is_in(p, q) { to + q.skip(p.len() as int) } else { q } }
+
+/// Can this request change something at place `q`, if it is about `p`?
+pub open spec fn is_touched(p: Place, r: Request, q: Place) -> bool {
+    match r { Request::Move { to } => is_in(p, q) || is_in(names_of(to), q), _ => q == p }
+}
 
 pub open spec fn part_of(data: Seq<u8>, from: nat, count: nat) -> Seq<u8> {
     let start = if from <= data.len() { from as int } else { data.len() as int };
@@ -178,6 +198,17 @@ pub open spec fn serve(t: Tree, p: Place, r: Request, has_room: bool) -> (Tree, 
                 else if p.last().len() > LONGEST_NAME { (t, Answer::BadName) }
                 else if !has_room { (t, Answer::Full) }
                 else { (t.insert(p, Node::Folder), Answer::Done) },
+            Request::Move { to } => {
+                let n = names_of(to);
+                if !t.contains_key(p) { (t, Answer::NotFound) }
+                else if n.len() == 0 { (t, Answer::WrongKind) }
+                else if !is_folder(t, n.drop_last()) { (t, Answer::NotFound) }
+                // Nothing can get into itself.
+                else if t.contains_key(n) || is_in(p, n) { (t, Answer::WrongKind) }
+                else if n.last().len() > LONGEST_NAME { (t, Answer::BadName) }
+                else if !has_room { (t, Answer::Full) }
+                else { (relocated(t, p, n), Answer::Done) }
+            },
             _ =>
                 if !t.contains_key(p) { (t, Answer::NotFound) }
                 else if is_folder(t, p) && !is_empty(t, p) { (t, Answer::WrongKind) }
@@ -214,11 +245,18 @@ pub open spec fn serve_by(t: Tree, h: Handle, path: Seq<u8>, r: Request, has_roo
     let full = join(h.place(), path);
     // Nobody can take away what their own handle stands for.
     let is_itself = names_of(full) == top(h);
-    if !is_plain(path) || full.len() > LONGEST || is_change(r) && !h.changes() || is_itself && (r is Remove || r is MakeFolder) {
+    if !is_plain(path) || full.len() > LONGEST || is_change(r) && !h.changes() || is_itself && (r is Remove || r is MakeFolder || r is Move)
+        || (r matches Request::Move { to } && (!is_plain(to) || join(h.place(), to).len() > LONGEST))
+    {
         (t, Answer::NotAllowed)
     } else {
-        serve(t, names_of(full), r, has_room)
+        serve(t, names_of(full), seen_from(h, r), has_room)
     }
+}
+
+/// The same with complete paths.
+pub open spec fn seen_from(h: Handle, r: Request) -> Request {
+    match r { Request::Move { to } => Request::Move { to: join(h.place(), to) }, _ => r }
 }
 
 /// At this place, both disks have the same, or both have nothing.
@@ -243,7 +281,21 @@ pub proof fn theorem_changes(v: State, i: int, a: int, t: Tree, path: Seq<u8>, r
     lemma_join(h.place(), path);
     theorem_never_wider(v, i, a, full);
     lemma_names_within(v.handles[a].place(), full);
-    lemma_serve_keeps_tree(t, names_of(full), r, has_room);
+    lemma_serve_keeps_tree(t, names_of(full), seen_from(h, r), has_room);
+    if let Request::Move { to } = r {
+        lemma_join(h.place(), to);
+        theorem_never_wider(v, i, a, join(h.place(), to));
+        lemma_names_within(v.handles[a].place(), join(h.place(), to));
+    }
+    let after = serve_by(t, h, path, r, has_room).0;
+    assert forall|p: Place| !is_in(top(v.handles[a]), p) implies #[trigger] same_at(after, t, p) by {
+        if is_touched(names_of(full), seen_from(h, r), p) {
+            if is_in(names_of(full), p) { lemma_in_in(top(v.handles[a]), names_of(full), p); }
+            if let Request::Move { to } = r {
+                if is_in(names_of(join(h.place(), to)), p) { lemma_in_in(top(v.handles[a]), names_of(join(h.place(), to)), p); }
+            }
+        }
+    }
 }
 
 /// NOBODY LEARNS ANYTHING ELSE. Take any two disks that are the same in what handle `a` stands
@@ -266,7 +318,12 @@ pub proof fn theorem_answers(v: State, i: int, a: int, t: Tree, u: Tree, path: S
     lemma_join(h.place(), path);
     theorem_never_wider(v, i, a, full);
     lemma_names_within(v.handles[a].place(), full);
-    lemma_same_answers(t, u, top(v.handles[a]), names_of(full), r, has_room);
+    if let Request::Move { to } = r {
+        lemma_join(h.place(), to);
+        theorem_never_wider(v, i, a, join(h.place(), to));
+        lemma_names_within(v.handles[a].place(), join(h.place(), to));
+    }
+    lemma_same_answers(t, u, top(v.handles[a]), names_of(full), seen_from(h, r), has_room);
 }
 
 /// NOBODY ELSE INTERFERES. If two handles stand for things that have nothing to do with each
@@ -296,6 +353,114 @@ pub proof fn theorem_apart(v: State, i: int, j: int, t: Tree, path: Seq<u8>, r: 
 }
 
 // -------------------------------------------------------------- 4. Proofs
+
+pub proof fn lemma_in_in(a: Place, b: Place, c: Place)
+    requires is_in(a, b), is_in(b, c),
+    ensures is_in(a, c),
+{
+    assert(c.subrange(0, a.len() as int) =~= b.subrange(0, a.len() as int));
+}
+
+/// Something directly in a folder is in the same as that, unless it is that itself.
+pub proof fn lemma_in_folder(a: Place, q: Place)
+    requires q.len() > 0,
+    ensures is_in(a, q) <==> is_in(a, q.drop_last()) || a == q,
+{
+    if a.len() < q.len() {
+        assert(q.drop_last().subrange(0, a.len() as int) =~= q.subrange(0, a.len() as int));
+    } else {
+        assert(q.subrange(0, q.len() as int) =~= q);
+    }
+}
+
+/// Everything that is in something needs that.
+pub proof fn lemma_way_there(t: Tree, p: Place, q: Place)
+    requires is_tree(t), t.contains_key(q), is_in(p, q),
+    ensures t.contains_key(p),
+    decreases q.len(),
+{
+    if q != p {
+        if q.len() == 0 { assert(p =~= q); }
+        lemma_in_folder(p, q);
+        lemma_way_there(t, p, q.drop_last());
+    }
+}
+
+/// `to` and what comes after it.
+pub proof fn lemma_moved_names(p: Place, to: Place, q: Place)
+    ensures
+        is_in(p, q) ==> is_in(to, to + q.skip(p.len() as int)) && (to + q.skip(p.len() as int)).skip(to.len() as int) == q.skip(p.len() as int)
+            && p + q.skip(p.len() as int) == q,
+{
+    if is_in(p, q) {
+        let x = to + q.skip(p.len() as int);
+        assert(x.subrange(0, to.len() as int) =~= to);
+        assert(x.skip(to.len() as int) =~= q.skip(p.len() as int));
+        assert(p + q.skip(p.len() as int) =~= q.subrange(0, p.len() as int) + q.skip(p.len() as int));
+        assert(q.subrange(0, p.len() as int) + q.skip(p.len() as int) =~= q);
+    }
+}
+
+/// What `relocated` has.
+pub proof fn lemma_relocated<V>(t: Map<Place, V>, p: Place, to: Place, q: Place)
+    requires !t.contains_key(to), !is_in(p, to), forall|x: Place| #[trigger] t.contains_key(x) ==> !is_in(to, x),
+    ensures ({
+        let (new, old) = (relocated(t, p, to), place_before(p, to, q));
+        &&& new.contains_key(q) <==> t.contains_key(old) && (is_in(to, q) || !is_in(p, q))
+        &&& new.contains_key(q) ==> new[q] == t[old]
+        // And the other way round.
+        &&& t.contains_key(q) ==> new.contains_key(place_after(p, to, q)) && place_before(p, to, place_after(p, to, q)) == q
+    }),
+{
+    let new = relocated(t, p, to);
+    let inside = t.dom().filter(|q: Place| is_in(p, q));
+    let f = |q: Place| to + q.skip(p.len() as int);
+    lemma_moved_names(p, to, q);
+    lemma_moved_names(to, p, q);
+    if is_in(to, q) {
+        let old = p + q.skip(to.len() as int);
+        if t.contains_key(old) { assert(inside.contains(old) && f(old) == q); assert(inside.map(f).contains(q)); }
+        if new.contains_key(q) {
+            assert(inside.map(f).contains(q));
+            let x = choose|x: Place| inside.contains(x) && f(x) == q;
+            lemma_moved_names(p, to, x);
+            assert(x == old);
+        }
+    } else if inside.map(f).contains(q) {
+        let x = choose|x: Place| inside.contains(x) && f(x) == q;
+        lemma_moved_names(p, to, x);
+    }
+    if t.contains_key(q) && is_in(p, q) { assert(inside.contains(q)); assert(inside.map(f).contains(f(q))); }
+}
+
+/// Moving something keeps everything in folders, and changes nothing elsewhere.
+proof fn lemma_move_keeps_tree(t: Tree, p: Place, to: Place)
+    requires is_tree(t), t.contains_key(p), p.len() > 0, to.len() > 0, is_folder(t, to.drop_last()), !t.contains_key(to), !is_in(p, to),
+    ensures
+        is_tree(relocated(t, p, to)), forall|q: Place| !is_in(p, q) && !is_in(to, q) ==> #[trigger] same_at(relocated(t, p, to), t, q),
+        forall|x: Place| #[trigger] t.contains_key(x) ==> !is_in(to, x),
+{
+    let new = relocated(t, p, to);
+    assert forall|x: Place| #[trigger] t.contains_key(x) implies !is_in(to, x) by { if is_in(to, x) { lemma_way_there(t, to, x); } }
+    assert forall|q: Place| !is_in(p, q) && !is_in(to, q) implies #[trigger] same_at(new, t, q) by { lemma_relocated(t, p, to, q); }
+    assert(same_at(new, t, seq![]));
+    assert forall|q: Place| #[trigger] new.contains_key(q) && q.len() > 0 implies is_folder(new, q.drop_last()) by {
+        let up = q.drop_last();
+        lemma_relocated(t, p, to, q);
+        lemma_relocated(t, p, to, up);
+        lemma_in_folder(to, q);
+        lemma_in_folder(p, q);
+        if q == to {
+            lemma_in_folder(p, to);
+            lemma_in_folder(to, to);
+            if is_in(to, up) { assert(up.len() >= to.len()); }
+        } else if is_in(to, q) {
+            let old = place_before(p, to, q);
+            assert(q.skip(to.len() as int).drop_last() =~= up.skip(to.len() as int));
+            assert(old.drop_last() =~= place_before(p, to, up));
+        }
+    }
+}
 
 /// Seen from a handle, names are added to its own.
 pub proof fn lemma_joined_names(place: Seq<u8>, path: Seq<u8>)
@@ -399,9 +564,13 @@ pub proof fn lemma_serve_keeps_tree(t: Tree, p: Place, r: Request, has_room: boo
     requires is_tree(t),
     ensures
         is_tree(serve(t, p, r, has_room).0),
-        forall|q: Place| q != p ==> #[trigger] same_at(serve(t, p, r, has_room).0, t, q),
+        forall|q: Place| !is_touched(p, r, q) ==> #[trigger] same_at(serve(t, p, r, has_room).0, t, q),
 {
     let after = serve(t, p, r, has_room).0;
+    if let Request::Move { to } = r {
+        if after != t { lemma_move_keeps_tree(t, p, names_of(to)); }
+        return;
+    }
     if after != t {
         assert forall|q: Place| #[trigger] after.contains_key(q) && q.len() > 0 implies
             is_folder(after, q.drop_last())
@@ -420,7 +589,7 @@ pub proof fn lemma_serve_keeps_tree(t: Tree, p: Place, r: Request, has_room: boo
 proof fn lemma_same_answers(t: Tree, u: Tree, top: Place, p: Place, r: Request, has_room: bool)
     requires
         is_tree(t), is_tree(u), is_in(top, p), part(t, top) == part(u, top),
-        hint(t, top, has_room) == hint(u, top, has_room),
+        hint(t, top, has_room) == hint(u, top, has_room), r matches Request::Move { to } ==> is_in(top, names_of(to)),
     ensures ({
         let (t2, answer) = serve(t, p, r, has_room);
         let (u2, answer2) = serve(u, p, r, has_room);
@@ -454,6 +623,36 @@ proof fn lemma_same_answers(t: Tree, u: Tree, top: Place, p: Place, r: Request, 
         assert(is_folder(t, p.drop_last()) == is_folder(u, p.drop_last()));
     }
     let (t2, u2) = (serve(t, p, r, has_room).0, serve(u, p, r, has_room).0);
+    if let Request::Move { to } = r {
+        let n = names_of(to);
+        assert(same_at(t, u, n));
+        if n.len() > 0 {
+            lemma_in_folder(top, n);
+            assert(is_in(top, n.drop_last()) ==> same_at(t, u, n.drop_last()));
+            assert(is_folder(t, n.drop_last()) == is_folder(u, n.drop_last()));
+        }
+        if t2 != t || u2 != u {
+            lemma_move_keeps_tree(t, p, n);
+            lemma_move_keeps_tree(u, p, n);
+            assert forall|q: Place| is_in(top, q) implies #[trigger] same_at(t2, u2, q) by {
+                lemma_relocated(t, p, n, q);
+                lemma_relocated(u, p, n, q);
+                let old = place_before(p, n, q);
+                if is_in(n, q) {
+                    assert(old.subrange(0, p.len() as int) =~= p);
+                    lemma_in_in(top, p, old);
+                }
+                assert(same_at(t, u, old));
+            }
+            if top.len() > 0 {
+                let up = top.drop_last();
+                assert forall|x: Place| is_in(top, x) implies !is_in(x, up) by { assert(x.len() >= top.len()); }
+                assert(same_at(t2, t, up) && same_at(u2, u, up));
+            }
+        }
+        lemma_same_part(t2, u2, top);
+        return;
+    }
     assert forall|q: Place| is_in(top, q) implies #[trigger] same_at(t2, u2, q) by { assert(same_at(t, u, q)); }
     lemma_same_part(t2, u2, top);
     if top.len() > 0 {

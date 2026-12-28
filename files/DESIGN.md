@@ -118,6 +118,7 @@ This is layer 4.
   through the tree. The cache makes up for most of that: 1 MB is read in about 20 ms, and written in 100.
 - A new file is written under a number that no folder mentions, with a note that it is unfinished. One
   last change gives it a name, and takes that from the old file, if there is one.
+- Moving something only changes its entry, however large it is: a folder keeps its number, and so everything in it stays.
 - What nobody needs any more gets such a note too, and is removed afterwards, bit by bit. If the power
   fails before that is done, we go on with it at the next start. So no space is lost.
 - Some blocks have to be kept in reserve, since removing something also needs room at first.

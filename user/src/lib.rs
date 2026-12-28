@@ -1286,6 +1286,9 @@ pub mod file_request {
     /// End the handle with this number, and all that were made from it. It has to come from
     /// ours.
     pub const WITHDRAW: u64 = 9;
+    /// Give this another place, with everything in it, at once. The new path comes after the old one, and the second number
+    /// is its length. There must be nothing yet. Only our own file system can do this.
+    pub const MOVE: u64 = 10;
 
     /// Larger answers are errors: this and the numbers in `FileError`.
     pub const FAILED: u64 = 1 << 63;
@@ -1482,6 +1485,17 @@ impl Files {
     /// Delete a file or an empty folder.
     pub fn remove(&mut self, path: &str) -> Result<(), FileError> {
         self.ask(file_request::REMOVE, 0, 0, path).map(|_| ())
+    }
+
+    /// Give a file or a folder another name or place, with everything in it. Nothing may be there yet. The server
+    /// for the second disk does not know this.
+    pub fn move_to(&mut self, path: &str, to: &str) -> Result<(), FileError> {
+        let mut both = [0; 2 * file_request::LONGEST_PATH];
+        let all = path.len() + to.len();
+        if path.len().max(to.len()) > file_request::LONGEST_PATH { return Err(FileError::BadName); }
+        both[..path.len()].copy_from_slice(path.as_bytes());
+        both[path.len()..all].copy_from_slice(to.as_bytes());
+        self.ask_for(file_request::MOVE, 0, to.len() as u64, path.len(), &both[..all]).map(|_| ())
     }
 
     pub fn make_folder(&mut self, path: &str) -> Result<(), FileError> {

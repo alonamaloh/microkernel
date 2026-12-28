@@ -74,6 +74,8 @@ cp target/disk.img "$disk" && cp target/exchange.img "$exchange"
     # What one program prints, another reads. The editor waits for the size of the screen, which looks like keys.
     printf 'primes 3000 > new/count.txt\rshow new/count.txt\rfind Welcome welcome.txt | find text > new/one.txt\rshow new/one.txt\r'
     printf 'write new/edit.txt it has changed\redit +new/edit.txt\r\033[24;80Redited: \023\021move new/edit.txt new//edit.txt\rmove new/edit.txt moved.txt\rmove new/edit.txt x\rshow moved.txt\r'
+    # Folders, with everything in them, and into a folder that is there. But not into themselves.
+    printf 'folder a\rfolder a/b\rwrite a/b/c.txt deep inside\rmove a z\rshow z/b/c.txt\rmove z z/b/z\rmove moved.txt z/b\rshow z/b/moved.txt\rlist z/b\r'
     wait_for '^\[3\] edited: it has changed'
     # A program that takes all of the disk that it can get. There is still room for what the user writes.
     # (Emulated, this takes too long.)
@@ -140,7 +142,7 @@ for line in 'Welcome! This text is a file on the disk.' 'there is no such file' 
     ${greedy:+'I took [0-9]* MB, and [1-9][0-9]* helpers'} 'I can borrow memory' 'I can get random numbers' '4 helpers worked in my memory' '4 threads shared a heap' 'everything works' \
     '9592 prime numbers below 100000, found by 3 threads in [0-9]* ms' \
     '\[1\] primes  *[0-9]* KB  *1 threads  *primes' '\[1\] primes continues in the background' \
-    '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' ${full:+'I got [4-6][0-9] MB of the disk, and no more' 'there is still room'} 'completed by Tab' 'an old lineb' 'edited: it has changed' '430 prime numbers below 3000, .*' \
+    '[0-9]* is right, after [0-9]* tries!' 'goodbye' 'this is a note' 'it has changed' ${full:+'I got [4-6][0-9] MB of the disk, and no more' 'there is still room'} 'completed by Tab' 'an old lineb' 'edited: it has changed' 'deep inside' 'there is something with this name already, or .*' '  *[0-9]*  moved.txt' '430 prime numbers below 3000, .*' \
     'this is not the right kind of file' ' *[0-9]*  A long name.program' \
     ' *[0-9]*  hello' 'This file is on the second disk, .*' '            new/'; do
     grep -q "^\[3\] $line\$" <<<"$output" || missing="$missing no line: $line."

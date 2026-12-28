@@ -57,7 +57,7 @@ const _: () = {
     assert!(r::CONNECT == front::CONNECT && r::REQUEST == front::REQUEST && r::COLLECT == front::COLLECT);
     assert!(r::LOOK == front::LOOK && r::READ == front::READ && r::LIST == front::LIST && r::BEGIN == front::BEGIN);
     assert!(r::APPEND == front::APPEND && r::COMMIT == front::COMMIT && r::REMOVE == front::REMOVE);
-    assert!(r::MAKE_FOLDER == front::MAKE_FOLDER && r::NARROW == front::NARROW && r::WITHDRAW == front::WITHDRAW);
+    assert!(r::MAKE_FOLDER == front::MAKE_FOLDER && r::NARROW == front::NARROW && r::WITHDRAW == front::WITHDRAW && r::MOVE == front::MOVE);
     assert!(r::PATH_AT == front::PATH_AT && FILE_BUFFER_PAGES * PAGE_SIZE == BUFFER && r::FAILED == front::FAILED);
     assert!(r::FAILED + e::Disk as u64 == front::DISK && r::FAILED + e::NotFound as u64 == front::NOT_FOUND);
     assert!(r::FAILED + e::WrongKind as u64 == front::WRONG_KIND && r::FAILED + e::BadRequest as u64 == front::BAD_REQUEST);

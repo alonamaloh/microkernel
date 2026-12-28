@@ -55,6 +55,8 @@ fn check_files() {
         assert_eq!(ours.read(path, 0, &mut buffer), Err(FileError::NotAllowed), "{path}");
         assert_eq!(ours.write(path, b"x"), Err(FileError::NotAllowed), "{path}");
         assert_eq!(ours.remove(path), Err(FileError::NotAllowed), "{path}");
+        assert_eq!(ours.move_to(path, "mine"), Err(FileError::NotAllowed), "{path}");
+        assert_eq!(ours.move_to("a note", path), Err(FileError::NotAllowed), "{path}");
         assert_eq!(ours.narrow(path, false, false, 8), Err(FileError::NotAllowed), "{path}");
         assert_eq!(ours.list(path, |_, _| {}), Err(FileError::NotAllowed), "{path}");
     }
@@ -64,7 +66,15 @@ fn check_files() {
     }
     for path in ["", "/", "//"] {
         assert_eq!(ours.remove(path), Err(FileError::NotAllowed), "{path}");
+        assert_eq!(ours.move_to(path, "mine"), Err(FileError::NotAllowed), "{path}");
     }
+    // A folder takes everything along, but does not fit into itself.
+    assert_eq!(ours.move_to("inside", "inside/deeper still"), Err(FileError::WrongKind));
+    assert_eq!(ours.move_to("a note", "inside/deeper"), Err(FileError::WrongKind));
+    assert_eq!(ours.move_to("inside", "elsewhere"), Ok(()));
+    assert_eq!(ours.read("elsewhere/deeper", 0, &mut buffer), Ok(3));
+    assert_eq!(ours.size("inside"), Err(FileError::NotFound));
+    assert_eq!(ours.move_to("elsewhere", "inside"), Ok(()));
     // Somebody else's handles, which are those with small numbers, are not ours to end.
     for number in 0..5000 {
         assert_eq!(ours.withdraw(number), Err(FileError::NotAllowed), "{number}");
